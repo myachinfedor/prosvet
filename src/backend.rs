@@ -10,7 +10,7 @@ use crate::strategies::{self, Strategy};
 use crate::util;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -339,10 +339,7 @@ fn spawn_native(
             &[exe.display().to_string()],
         ));
     }
-    if let Some(parent) = log_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let out = File::create(log_path)
+    let out = open_engine_log(log_path)
         .map_err(|e| crate::i18n::fmt_t("лог: {}", &[e.to_string()]))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     use std::os::windows::process::CommandExt;
@@ -408,6 +405,21 @@ struct EngineCtl {
     apex_tunnel: bool,
 }
 
+/// Лог движка дописывается между перезапусками (чтобы диагностика видела
+/// и сессию со встроенным WARP после возврата в обычный режим). При росте
+/// больше ~2 МБ старый лог удаляется.
+fn open_engine_log(log_path: &Path) -> std::io::Result<File> {
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(md) = std::fs::metadata(log_path) {
+        if md.len() > 2_000_000 {
+            let _ = std::fs::remove_file(log_path);
+        }
+    }
+    OpenOptions::new().create(true).append(true).open(log_path)
+}
+
 fn service_key(m: &std::collections::BTreeMap<String, String>) -> String {
     m.iter()
         .filter(|(_, v)| !v.is_empty())
@@ -460,10 +472,7 @@ fn spawn_engine(
 ) -> Result<Child, String> {
     let args = strategies::hybrid_args(paths, strat, service_overrides, game_filter)?;
     let mut cmd = strategies::winws2_command_args(paths, &args)?;
-    if let Some(parent) = log_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let out = File::create(log_path)
+    let out = open_engine_log(log_path)
         .map_err(|e| crate::i18n::fmt_t("лог: {}", &[e.to_string()]))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     use std::os::windows::process::CommandExt;

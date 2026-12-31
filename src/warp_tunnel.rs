@@ -184,10 +184,7 @@ pub fn load_or_register(data_dir: &Path) -> Result<WarpConfig, String> {
 /// Процессы Apex Legends / EA App / Easy Anti-Cheat, чей трафик заворачивается
 /// в WARP. Остальные процессы не затрагиваются.
 pub fn is_apex_exe(exe_lower: &str) -> bool {
-    matches!(
-        exe_lower,
-        "r5apex.exe" | "r5apex_dx12.exe" | "r5apex_d3d12.exe"
-    )
+    exe_lower.starts_with("r5apex")
 }
 
 pub fn is_target_process(info: &ProcInfo) -> bool {
@@ -202,6 +199,9 @@ pub fn is_target_process(info: &ProcInfo) -> bool {
                 | "eawebviewhost.exe"
                 | "eacefsubprocess.exe"
                 | "start_protected_game.exe"
+                | "epiconlineservices.exe"
+                | "eosoverlayrenderer.exe"
+                | "eosoverlayhost.exe"
         )
         || exe.starts_with("easyanticheat")
     {
@@ -213,7 +213,13 @@ pub fn is_target_process(info: &ProcInfo) -> bool {
             || l.contains("\\electronic arts\\")
             || l.contains("\\origin games\\")
             || l.contains("\\ea games\\")
-            || l.contains("\\easyanticheat\\")
+            || l.contains("\\easyanticheat")
+            || l.contains("\\eaanticheat")
+            || l.contains("\\eadesktop\\")
+            || l.contains("\\origin\\")
+            || l.contains("\\epic games\\")
+            || l.contains("\\epiconline")
+            || l.contains("\\eosoverlay")
         {
             return true;
         }
@@ -356,8 +362,10 @@ pub struct WarpTunnel {
     wg_buf: Vec<u8>,
     udp_buf: Vec<u8>,
     ready: bool,
+    ready_logged: bool,
     fail_open: bool,
     fail_logged: bool,
+    last_stats: Instant,
     first_tx: Option<Instant>,
     last_tx: Option<Instant>,
     last_rx: Option<Instant>,
@@ -425,8 +433,10 @@ impl WarpTunnel {
                 wg_buf: vec![0u8; 65535],
                 udp_buf: vec![0u8; 65535],
                 ready: false,
+                ready_logged: false,
                 fail_open: false,
                 fail_logged: false,
+                last_stats: now,
                 first_tx: None,
                 last_tx: None,
                 last_rx: None,
@@ -573,6 +583,13 @@ impl WarpTunnel {
                     }
                 }
             }
+            if self.ready && !self.ready_logged {
+                self.ready_logged = true;
+                println!(
+                    "warp-tunnel: handshake ok, tunnel ready (tunneled={}, inbound={})",
+                    self.tunneled_packets, self.inbound_packets
+                );
+            }
             if flush {
                 loop {
                     match self.tunn.decapsulate(None, &[], &mut self.wg_buf) {
@@ -610,9 +627,14 @@ impl WarpTunnel {
                 .first_tx
                 .map(|t| !self.ready && t.elapsed() >= HANDSHAKE_TIMEOUT)
                 .unwrap_or(false);
+            // Только при активной отправке (не в простое меню): если прямо
+            // сейчас шлём пакеты, а ответов нет 25 с — считаем связь мёртвой.
             let link_dead = match (self.last_tx, self.last_rx) {
-                (Some(tx), Some(rx)) => tx > rx && rx.elapsed() >= DEAD_TIMEOUT,
-                (Some(tx), None) => tx.elapsed() >= HANDSHAKE_TIMEOUT,
+                (Some(tx), Some(rx)) => {
+                    tx > rx
+                        && rx.elapsed() >= DEAD_TIMEOUT
+                        && tx.elapsed() <= Duration::from_secs(5)
+                }
                 _ => false,
             };
             if handshake_dead || link_dead {
@@ -620,11 +642,22 @@ impl WarpTunnel {
                 if !self.fail_logged {
                     self.fail_logged = true;
                     println!(
-                        "warp-tunnel: WARP no response (tunneled={}, inbound={}, ready={}) -> fail-open, Apex traffic goes direct",
-                        self.tunneled_packets, self.inbound_packets, self.ready
+                        "warp-tunnel: WARP no response (tunneled={}, inbound={}, ready={}, handshake_dead={}, link_dead={}) -> fail-open, Apex traffic goes direct",
+                        self.tunneled_packets, self.inbound_packets, self.ready, handshake_dead, link_dead
                     );
                 }
             }
+        }
+        if self.last_stats.elapsed() >= Duration::from_secs(10) {
+            self.last_stats = now;
+            println!(
+                "warp-tunnel: stats tunneled={} inbound={} ready={} fail_open={} nat={}",
+                self.tunneled_packets,
+                self.inbound_packets,
+                self.ready,
+                self.fail_open,
+                self.nat.len()
+            );
         }
         if self.last_prune.elapsed() >= Duration::from_secs(30) {
             self.last_prune = now;

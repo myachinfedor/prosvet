@@ -183,7 +183,7 @@ pub fn run_intercept(
 ) -> Result<InterceptStats, String> {
     use crate::flow::FlowTable;
     use crate::planner::{flow_key_of, plan_packet, PacketCtx, Plan};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     // Режим встроенного WARP для Apex Legends: broad-фильтр + тот же хэндл,
     // трафик целевых процессов уходит в туннель, остальные пакеты идут через
     // обычный DPI-планировщик ниже.
@@ -277,6 +277,7 @@ pub fn run_intercept(
     // Нужен и для Discord Voice, и для жёсткого щита native (protected_skipped).
     let mut proc_cache: HashMap<u32, (Option<crate::procs::ProcInfo>, u64)> = HashMap::new();
     let mut last_report_ms: u64 = 0;
+    let mut tunnel_procs_logged: HashSet<String> = HashSet::new();
     loop {
         if let Some(w) = warp.as_mut() {
             w.poll_inbound(&handle);
@@ -326,6 +327,15 @@ pub fn run_intercept(
                         .map(crate::warp_tunnel::is_target_process)
                         .unwrap_or(false);
                     if target {
+                        if let Some(pi) = proc_info.as_ref() {
+                            let log_key = format!("{}#{}", pi.exe_lower(), pi.pid);
+                            if tunnel_procs_logged.insert(log_key) {
+                                println!(
+                                    "warp-tunnel: target process {} pid={}",
+                                    pi.name, pi.pid
+                                );
+                            }
+                        }
                         if key.dst.is_ipv6() {
                             // Целевой процесс ходит по IPv6 — не пускаем его
                             // мимо WARP, приложение быстро откатится на IPv4.

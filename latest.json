@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.7",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.7/Prosvet.exe",
-    "sha256":  "f6a7d5aaf13ccc57c756cbb974114214feeb211737c4778769a80e75776006f9",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.7/Prosvet-cli.exe",
-    "sha256_cli":  "4201fdfd41598c6f1e6dffc5e536c83c0146a4124fe79ae84290befabcb80445",
-    "notes":  "Prosvet 1.0.7: built-in Cloudflare WARP (WireGuard) for Apex/EA traffic only with fail-open, no external WARP app required"
+    "version":  "1.0.8",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.8/Prosvet.exe",
+    "sha256":  "1e2f12a348a152b46d17ad01ad24020b935b81bd26dd61c961d9b4b7eae046e1",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.8/Prosvet-cli.exe",
+    "sha256_cli":  "ccb6d2e407487709ce8054fdf7687d395086b08297c107c28b5ab1a9a61ef725",
+    "notes":  "Prosvet 1.0.8: built-in WARP no longer fails open while idle in menu; tunnel logs kept across restarts; broader Apex/EA/EAC/EOS process matching"
 }
