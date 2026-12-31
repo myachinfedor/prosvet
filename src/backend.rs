@@ -348,6 +348,10 @@ fn spawn_native(
     let mut cmd = Command::new(&exe);
     cmd.args(["intercept", &rt])
         .env("PROSVET_TLS_PROFILE", preset.tls_profile)
+        .env(
+            "PROSVET_META_PROFILE_FILE",
+            paths.data_dir.join("meta_profile.txt"),
+        )
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(out))
         .stderr(std::process::Stdio::from(err))

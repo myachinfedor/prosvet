@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.4",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.4/Prosvet.exe",
-    "sha256":  "1779e8b81d901b36560a0e05092452f8ba25494f527850f98d76dcaaf7a2c707",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.4/Prosvet-cli.exe",
-    "sha256_cli":  "13c7c5c0901a62bfa18a037bac0ede469aae507b724db72dde218e7e8dabb6dd",
-    "notes":  "Prosvet 1.0.4: fixed Meta (Instagram/Facebook/WhatsApp) on other providers: full Flowseal ALT13 TLS profile for Meta"
+    "version":  "1.0.5",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.5/Prosvet.exe",
+    "sha256":  "5e23c417dbb1a8be8c5c5a033884d402cf67146367dc197a39e9c653f8358f1e",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.5/Prosvet-cli.exe",
+    "sha256_cli":  "4597c6e058122a10340becc226c8a0d6ab7b6ecca94cf239abbfb8c855a53651",
+    "notes":  "Prosvet 1.0.5: Meta TLS profile auto-selection (ALT13/ALT/ALT10/ALT11/ALT14) for Instagram/Facebook/WhatsApp on any provider"
 }

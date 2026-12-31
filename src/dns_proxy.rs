@@ -226,6 +226,16 @@ fn resolve_meta_a(q: &[u8], host: &str) -> Option<(Vec<u8>, Duration)> {
             }
         }
     }
+    // Если edge ещё не найден (или устарел) — запускаем общий поиск с
+    // перебором TLS-профилей Meta и синтетическим A-ответом на рабочий IP.
+    if crate::doh::cached_meta_edge(host).is_none() {
+        let _ = crate::doh::resolve_a_uncached(host);
+        if let Some(ip) = crate::doh::cached_meta_edge(host) {
+            if let Some(resp) = build_a_response(q, ip, 300) {
+                return Some((resp, ttl));
+            }
+        }
+    }
     let mut last_resp: Option<Vec<u8>> = None;
     // 1) первый ответ doh.sb (нужен для CNAME-цепочки и canonical)
     if let Ok(resp) = forward_wire_one(q, UPSTREAMS[0], Duration::from_secs(3)) {

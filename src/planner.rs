@@ -18,7 +18,9 @@ use crate::native::{
 };
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Официальные IP-диапазоны дата-центров Telegram (IPv4). Нужны для распознавания
 /// MTProto-потоков (у них нет SNI/Host) и применения профиля Telegram.
@@ -1403,11 +1405,129 @@ fn plan_tcp(
 /// + fake stun2 ×5, затем оригинальный пакет (проверено live-тестом).
 /// `opts.tls_profile` выбирает альтернативу для native-автопилота:
 /// Sochi (только sochi), Split (фрагментация ClientHello) и FakeSplit.
-/// Полный Domain TLS ALT13 (стандартный Flowseal) для доменов Meta:
-/// fake tls_sochi_park ×5 + fake stun2 ×5 + hostfakesplit host=mail.ru ×5
-/// (tcp_ts=-600000), затем оригинальный ClientHello. Именно в таком виде
-/// правило работает в zapret/Flowseal ALT13; урезанный вариант без
-/// hostfakesplit на части провайдеров не проходит DPI для Meta.
+/// Набор TLS-профилей для доменов Meta, которые перебираются при поиске
+/// рабочего edge и затем применяются ко всем соединениям Meta.
+/// 0 — Flowseal ALT13 (sochi+stun2+hostfakesplit mail.ru);
+/// 1 — Flowseal ALT (stun2+tls_google2+fakedsplit);
+/// 2 — ALT10 (stun+tls_4pda);
+/// 3 — ALT11 (stun2+tls_sferum+multisplit);
+/// 4 — ALT14 (stun2+sochi с tcp_seq/ack + multidisorder).
+pub const META_TLS_PROFILES: usize = 5;
+
+fn meta_profile_index() -> usize {
+    static CACHE: OnceLock<Mutex<(usize, Instant)>> = OnceLock::new();
+    let m = CACHE.get_or_init(|| Mutex::new((usize::MAX, Instant::now() - Duration::from_secs(1))));
+    if let Ok(g) = m.lock() {
+        if g.0 != usize::MAX && g.1.elapsed() < Duration::from_millis(300) {
+            return g.0;
+        }
+    }
+    let path: Option<PathBuf> = std::env::var_os("PROSVET_META_PROFILE_FILE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Prosvet").join("meta_profile.txt"))
+        });
+    let idx = path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|i| i % META_TLS_PROFILES)
+        .unwrap_or(0);
+    if let Ok(mut g) = m.lock() {
+        *g = (idx, Instant::now());
+    }
+    idx
+}
+
+fn meta_actions(idx: usize) -> Vec<LuaAction> {
+    let fo = |ts: Option<i32>| FoolingSpec {
+        tcp_ts: ts,
+        ..Default::default()
+    };
+    let fake = |blob: &str, repeats: usize, ts: Option<i32>| LuaAction::Fake {
+        blob: blob.to_string(),
+        repeats,
+        tls_mod_sni: None,
+        tls_mod_rnd: false,
+        fooling: fo(ts),
+        payload_all: false,
+    };
+    match idx % META_TLS_PROFILES {
+        1 => vec![
+            fake("stun2", 6, Some(-600_000)),
+            fake("tls_google2", 6, Some(-600_000)),
+            LuaAction::FakeDSplit {
+                pos: vec!["2".into()],
+                seqovl: 0,
+                seqovl_pattern: None,
+                pattern: None,
+                repeats: 6,
+                nofake1: false,
+                nofake2: false,
+                nofake3: false,
+                nofake4: false,
+                fooling: fo(Some(-600_000)),
+                payload_all: false,
+            },
+        ],
+        2 => vec![
+            fake("stun", 6, Some(-600_000)),
+            fake("tls_4pda", 6, Some(-600_000)),
+        ],
+        3 => vec![
+            fake("stun2", 8, Some(-600_000)),
+            fake("tls_sferum", 8, Some(-600_000)),
+            LuaAction::Split {
+                pos: vec!["1".into()],
+                seqovl: 661,
+                pattern: Some("tls_sferum".into()),
+                fooling: fo(Some(-600_000)),
+                disorder: false,
+                payload_all: false,
+            },
+        ],
+        4 => vec![
+            FakeActionExt::seq_ack_fake("stun2", 3, -10_000, -66_000),
+            FakeActionExt::seq_ack_fake("tls_sochi_park", 6, -10_000, -66_000),
+            LuaAction::Split {
+                pos: vec!["1".into(), "midsld".into()],
+                seqovl: 0,
+                pattern: None,
+                fooling: FoolingSpec::default(),
+                disorder: true,
+                payload_all: false,
+            },
+        ],
+        _ => vec![
+            fake("tls_sochi_park", 5, Some(-600_000)),
+            fake("stun2", 5, Some(-600_000)),
+            LuaAction::HostFakeSplit {
+                host: "mail.ru".into(),
+                midhost: None,
+                repeats: 5,
+                fooling: fo(Some(-600_000)),
+            },
+        ],
+    }
+}
+
+struct FakeActionExt;
+impl FakeActionExt {
+    fn seq_ack_fake(blob: &str, repeats: usize, seq: i32, ack: i32) -> LuaAction {
+        LuaAction::Fake {
+            blob: blob.to_string(),
+            repeats,
+            tls_mod_sni: None,
+            tls_mod_rnd: false,
+            fooling: FoolingSpec {
+                tcp_seq: seq,
+                tcp_ack: ack,
+                ..Default::default()
+            },
+            payload_all: false,
+        }
+    }
+}
+
 fn build_meta_tls(
     pkt: &[u8],
     payload: &[u8],
@@ -1416,38 +1536,9 @@ fn build_meta_tls(
     key: &FlowKey,
     now_ms: u64,
 ) -> Plan {
-    let fo = FoolingOpts {
-        ttl: Some(opts.fake_ttl),
-        tcp_ts_delta: Some(opts.tcp_ts),
-        ip_id_zero: false,
-    };
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    push_blob_fakes(&mut out, pkt, &blobs.sochi, 5, &fo);
-    push_blob_fakes(&mut out, pkt, &blobs.stun2, 5, &fo);
-    if let Some(m) = sni_markers(payload) {
-        let mut rng = Rng::new(flow_seed(opts, key, now_ms));
-        let hf = hostfakesplit_packets(
-            pkt,
-            (m.host, m.endhost),
-            "mail.ru",
-            None,
-            5,
-            &fo,
-            &mut rng,
-        );
-        if !hf.is_empty() {
-            if out.is_empty() {
-                return Plan::Send(hf);
-            }
-            out.extend(hf);
-            return Plan::Send(out);
-        }
-    }
-    if out.is_empty() {
-        Plan::Pass
-    } else {
-        Plan::FakesThenPass(out)
-    }
+    let idx = meta_profile_index();
+    let actions = meta_actions(idx);
+    exec_actions(pkt, payload, &actions, blobs, opts, key, now_ms).unwrap_or(Plan::Pass)
 }
 
 /// Встроенный fallback Discord Media (ALT13): fake tls_google ×7 (tcp_ts=-600000)
@@ -1942,6 +2033,9 @@ mod tests {
     fn blobs_for_tests() -> Alt13Blobs {
         let mut extra = std::collections::BTreeMap::new();
         extra.insert("tls_google".to_string(), (0..120u8).collect());
+        extra.insert("stun".to_string(), vec![0x33; 20]);
+        extra.insert("tls_4pda".to_string(), (0..90u8).collect());
+        extra.insert("tls_sferum".to_string(), (0..110u8).collect());
         Alt13Blobs {
             zero4: vec![0, 0, 0, 0],
             sochi: vec![0x16, 0x03, 0x01, 0x00, 0x03, 0x01, 0x02, 0x00],
@@ -2964,6 +3058,33 @@ mod tests {
         let mut table2 = FlowTable::new(100, 60_000);
         let c2 = ctx(&routing, &blobs, &opts);
         assert_eq!(plan_packet(&pkt2, &mut table2, &c2, 1000), (Plan::Pass, Profile::None));
+    }
+
+    #[test]
+    fn all_meta_profiles_build_valid_packets() {
+        let blobs = blobs_for_tests();
+        let opts = PlanOpts::default();
+        let hello = build_client_hello("www.instagram.com", "h2");
+        let pkt = build_tcp_packet_on(50100, 443, &hello, false);
+        let key = flow_key_of(&pkt).unwrap();
+        for idx in 0..META_TLS_PROFILES {
+            let plan = exec_actions(&pkt, &hello, &meta_actions(idx), &blobs, &opts, &key, 1000);
+            match plan {
+                Some(Plan::Send(pkts)) => {
+                    assert!(!pkts.is_empty(), "profile {} empty", idx);
+                    for p in &pkts {
+                        assert!(checksums_valid(p), "profile {} bad checksum", idx);
+                    }
+                }
+                Some(Plan::FakesThenPass(pkts)) => {
+                    assert!(!pkts.is_empty(), "profile {} empty", idx);
+                    for p in &pkts {
+                        assert!(checksums_valid(p), "profile {} bad checksum", idx);
+                    }
+                }
+                other => panic!("profile {} expected Send/FakesThenPass, got {:?}", idx, other),
+            }
+        }
     }
 
     #[test]

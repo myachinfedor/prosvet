@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -385,6 +386,26 @@ fn persist_path(dir: &Path) -> PathBuf {
     dir.join("meta_edges.json")
 }
 
+fn meta_profile_path(dir: &Path) -> PathBuf {
+    dir.join("meta_profile.txt")
+}
+
+/// Выбранный рабочий TLS-профиль для Meta (номер из `planner::META_TLS_PROFILES`).
+pub fn current_meta_profile(dir: &Path) -> usize {
+    std::fs::read_to_string(meta_profile_path(dir))
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|i| i % crate::planner::META_TLS_PROFILES)
+        .unwrap_or(0)
+}
+
+/// Сохранить рабочий TLS-профиль Meta: native-движок читает файл и применяет
+/// этот профиль ко всем соединениям Meta, пока не найдётся лучший.
+pub fn set_meta_profile(dir: &Path, idx: usize) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(meta_profile_path(dir), (idx % crate::planner::META_TLS_PROFILES).to_string());
+}
+
 fn load_meta_persist(dir: &Path, g: &mut MetaCache) {
     let Ok(text) = std::fs::read_to_string(persist_path(dir)) else {
         return;
@@ -558,6 +579,17 @@ pub fn remember_meta_edge(host: &str, ip: Ipv4Addr) {
 /// соединения с doh.sb, чтобы первые запросы браузера отвечали быстро.
 /// Уже проверенные (в т.ч. сохранённые на диске) edge-IP пропускаются.
 pub fn warm_meta_edges() {
+    static WARM_RUNNING: AtomicBool = AtomicBool::new(false);
+    struct WarmGuard;
+    impl Drop for WarmGuard {
+        fn drop(&mut self) {
+            WARM_RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+    if WARM_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _guard = WarmGuard;
     const HOSTS: &[&str] = &[
         "web.whatsapp.com",
         "static.whatsapp.net",
@@ -605,8 +637,9 @@ pub fn resolve_a_uncached(host: &str) -> Result<(Vec<Ipv4Addr>, u64), String> {
         // 4 батча по 8 параллельных запросов (5 к doh.sb + по 1 к остальным
         // резолверам): пул Meta ротируется, рабочий 57.144.x появляется лишь
         // в части ответов; 20 выборок из doh.sb дают высокую вероятность его
-        // найти даже на другом провайдере. Кандидатов проверяем параллельно.
-        for _batch in 0..4 {
+        // найти даже на другом провайдере.
+        let mut candidates: Vec<Ipv4Addr> = Vec::new();
+        for _batch in 0..3 {
             let fetched: Vec<(Vec<Ipv4Addr>, u64, String)> = std::thread::scope(|s| {
                 let hs: Vec<_> = (0..8)
                     .map(|i| {
@@ -622,7 +655,6 @@ pub fn resolve_a_uncached(host: &str) -> Result<(Vec<Ipv4Addr>, u64), String> {
                 last_err = "DoH недоступен".into();
                 break;
             }
-            let mut candidates: Vec<Ipv4Addr> = Vec::new();
             for (ips, _ttl, canonical) in &fetched {
                 remember_meta_canon(host, canonical);
                 for ip in ips {
@@ -636,11 +668,32 @@ pub fn resolve_a_uncached(host: &str) -> Result<(Vec<Ipv4Addr>, u64), String> {
             if let Some(ip) = cached_meta_edge(host) {
                 return Ok((vec![ip], META_TTL_SECS));
             }
+        }
+        // Перебираем TLS-профили Meta: на разных провайдерах DPI пропускает
+        // разные профили Flowseal (ALT13, ALT, ALT10, ALT11, ALT14). Рабочий
+        // номер сохраняем в meta_profile.txt — native-движок применяет его ко
+        // всем соединениям Meta (включая браузер), а не только к пробе.
+        if !candidates.is_empty() {
+            // Перебор профилей сериализуем между хостами: файл профиля общий
+            // для native-движка, нельзя двум потокам перезаписывать его разными
+            // номерами и оставить браузер с нерабочим профилем.
+            static PROFILE_TRIAL: Mutex<()> = Mutex::new(());
+            let _trial = PROFILE_TRIAL.lock();
             candidates.sort_by_key(|ip| meta_ip_priority(*ip));
-            let ok = filter_tls_reachable_parallel(host, &candidates, 1200);
-            if let Some(ip) = ok.first().copied() {
-                remember_meta_edge(host, ip);
-                return Ok((vec![ip], META_TTL_SECS));
+            let dir = meta_cache_state().lock().ok().and_then(|g| g.dir.clone());
+            let start = dir.as_deref().map(current_meta_profile).unwrap_or(0);
+            for off in 0..crate::planner::META_TLS_PROFILES {
+                let idx = (start + off) % crate::planner::META_TLS_PROFILES;
+                if let Some(d) = &dir {
+                    set_meta_profile(d, idx);
+                }
+                // даём native-движку (отдельный процесс) перечитать профиль
+                std::thread::sleep(Duration::from_millis(350));
+                let ok = filter_tls_reachable_parallel(host, &candidates, 1200);
+                if let Some(ip) = ok.first().copied() {
+                    remember_meta_edge(host, ip);
+                    return Ok((vec![ip], META_TTL_SECS));
+                }
             }
         }
         // Достижимый IP найти не удалось (или doh.sb недоступен) — отдаём
