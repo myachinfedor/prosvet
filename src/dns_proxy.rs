@@ -251,12 +251,17 @@ fn resolve_meta_a(q: &[u8], host: &str) -> Option<(Vec<u8>, Duration)> {
             last_resp = Some(resp);
         }
     }
-    // 4) один батч из 4 параллельных запросов к doh.sb (пул IP ротируется):
-    //    вместе с первым ответом это 5 кандидатов — с запасом для 50/50 пула
-    for _batch in 0..1 {
+    // 4) до 4 батчей по 7 параллельных запросов (4 к doh.sb + по 1 к
+    //    NextDNS/dns.google/cloudflare): пул A-записей Meta ротируется, и
+    //    рабочий 57.144.x может не попасть в первые несколько ответов.
+    //    Вместе с первым запросом это до 29 выборок.
+    for _batch in 0..4 {
         let responses: Vec<Vec<u8>> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..4)
-                .map(|_| s.spawn(|| forward_wire_one(q, UPSTREAMS[0], Duration::from_secs(3))))
+            let hs: Vec<_> = (0..7)
+                .map(|i| {
+                    let url = if i < 4 { UPSTREAMS[0] } else { UPSTREAMS[i - 3] };
+                    s.spawn(move || forward_wire_one(q, url, Duration::from_secs(3)))
+                })
                 .collect();
             hs.into_iter()
                 .filter_map(|h| h.join().ok().and_then(|r| r.ok()))
@@ -288,6 +293,7 @@ fn resolve_meta_a(q: &[u8], host: &str) -> Option<(Vec<u8>, Duration)> {
                 }
             }
         }
+        ips.sort_by_key(|ip| crate::doh::meta_ip_priority(*ip));
         let ok = crate::doh::filter_tls_reachable_parallel(host, &ips, 1200);
         if let Some(ip) = ok.first().copied() {
             let mut resp = responses

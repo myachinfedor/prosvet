@@ -120,12 +120,13 @@ pub fn sniff_timed(
 pub const SNIFF_FILTER: &str = "outbound and (tcp.DstPort == 443 or udp.DstPort == 443)";
 
 /// Фильтр для перехвата (native-режим, flags=0): исходящие порты ALT13 +
-/// DoT/DoQ (853), Telegram MTProto (5222) и голос Discord.
-pub const INTERCEPT_FILTER: &str = "outbound and (tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 8443 or tcp.DstPort == 853 or tcp.DstPort == 5222 or udp.DstPort == 443 or udp.DstPort == 853 or (udp.DstPort >= 19294 and udp.DstPort <= 19344) or (udp.DstPort >= 50000 and udp.DstPort <= 50100))";
+/// Discord Media (2053,2083,2087,2096,8443), DoT/DoQ (853), Telegram MTProto
+/// (5222) и голос Discord.
+pub const INTERCEPT_FILTER: &str = "outbound and (tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443 or tcp.DstPort == 853 or tcp.DstPort == 5222 or udp.DstPort == 443 or udp.DstPort == 853 or (udp.DstPort >= 19294 and udp.DstPort <= 19344) or (udp.DstPort >= 50000 and udp.DstPort <= 50100))";
 
 /// Фильтр второго (SNIFF) хэндла для autottl: входящие ответы серверов,
 /// по их TTL/Hop Limit оценивается число хопов до сервера (orig_ttl - incoming_ttl).
-pub const INBOUND_TTL_FILTER: &str = "inbound and (tcp.SrcPort == 443 or udp.SrcPort == 443 or tcp.SrcPort == 853 or udp.SrcPort == 853 or tcp.SrcPort == 5222)";
+pub const INBOUND_TTL_FILTER: &str = "inbound and (tcp.SrcPort == 443 or udp.SrcPort == 443 or tcp.SrcPort == 2053 or tcp.SrcPort == 2083 or tcp.SrcPort == 2087 or tcp.SrcPort == 2096 or tcp.SrcPort == 8443 or tcp.SrcPort == 853 or udp.SrcPort == 853 or tcp.SrcPort == 5222)";
 
 #[derive(Debug, Default, Clone)]
 pub struct InterceptStats {

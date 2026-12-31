@@ -196,6 +196,19 @@ pub fn is_meta_host(host: &str) -> bool {
     })
 }
 
+/// Приоритет кандидатов Meta: рабочие 57.144.x проверяем/выбираем первыми,
+/// затем прочие диапазоны, в конце заведомо проблемные 31.13.x / 157.240.x.
+pub fn meta_ip_priority(ip: Ipv4Addr) -> u8 {
+    let o = ip.octets();
+    if o[0] == 57 && o[1] == 144 {
+        0
+    } else if (o[0] == 31 && o[1] == 13) || (o[0] == 157 && o[1] == 240) {
+        2
+    } else {
+        1
+    }
+}
+
 /// Верификатор сертификата для пробы доступности: нам нужен только сам факт
 /// завершения TLS-рукопожатия (ServerHello/Finished), а не проверка цепочки.
 /// SChannel/native-tls для этого не подходит: на этом ПК он тратит секунды на
@@ -589,19 +602,24 @@ pub fn resolve_a_uncached(host: &str) -> Result<(Vec<Ipv4Addr>, u64), String> {
             return Ok((vec![ip], META_TTL_SECS));
         }
         let mut last_err = String::new();
-        // 2 батча по 4 параллельных запроса к doh.sb: каждый ответ содержит
-        // случайный IP из пула Meta; проверяем кандидатов параллельно.
-        for _batch in 0..2 {
+        // 4 батча по 8 параллельных запросов (5 к doh.sb + по 1 к остальным
+        // резолверам): пул Meta ротируется, рабочий 57.144.x появляется лишь
+        // в части ответов; 20 выборок из doh.sb дают высокую вероятность его
+        // найти даже на другом провайдере. Кандидатов проверяем параллельно.
+        for _batch in 0..4 {
             let fetched: Vec<(Vec<Ipv4Addr>, u64, String)> = std::thread::scope(|s| {
-                let hs: Vec<_> = (0..4)
-                    .map(|_| s.spawn(|| fetch_ips(host, &urls[0])))
+                let hs: Vec<_> = (0..8)
+                    .map(|i| {
+                        let url = if i < 5 { &urls[0] } else { &urls[i - 4] };
+                        s.spawn(move || fetch_ips(host, url))
+                    })
                     .collect();
                 hs.into_iter()
                     .filter_map(|h| h.join().ok().and_then(|r| r.ok()))
                     .collect()
             });
             if fetched.is_empty() {
-                last_err = "doh.sb недоступен".into();
+                last_err = "DoH недоступен".into();
                 break;
             }
             let mut candidates: Vec<Ipv4Addr> = Vec::new();
@@ -618,10 +636,11 @@ pub fn resolve_a_uncached(host: &str) -> Result<(Vec<Ipv4Addr>, u64), String> {
             if let Some(ip) = cached_meta_edge(host) {
                 return Ok((vec![ip], META_TTL_SECS));
             }
+            candidates.sort_by_key(|ip| meta_ip_priority(*ip));
             let ok = filter_tls_reachable_parallel(host, &candidates, 1200);
             if let Some(ip) = ok.first().copied() {
                 remember_meta_edge(host, ip);
-                return Ok((ok, META_TTL_SECS));
+                return Ok((vec![ip], META_TTL_SECS));
             }
         }
         // Достижимый IP найти не удалось (или doh.sb недоступен) — отдаём

@@ -259,6 +259,12 @@ pub fn is_discord_sni(sni: &str) -> bool {
     SUFFIXES.iter().any(|x| s == *x || s.ends_with(&format!(".{}", x)))
 }
 
+/// `--hostlist-domains=discord.media` из правила Discord Media.
+pub fn is_discord_media_sni(sni: &str) -> bool {
+    let s = sni.trim().trim_end_matches('.').to_ascii_lowercase();
+    s == "discord.media" || s.ends_with(".discord.media")
+}
+
 pub fn is_telegram_sni(sni: &str) -> bool {
     const SUFFIXES: &[&str] = &[
         "telegram.org",
@@ -1101,7 +1107,7 @@ fn plan_tcp(
     ctx: &PacketCtx,
     now_ms: u64,
 ) -> (Plan, Profile) {
-    if !matches!(key.dport, 80 | 443 | 5222 | 8443 | 853) {
+    if !matches!(key.dport, 80 | 443 | 5222 | 8443 | 853 | 2053 | 2083 | 2087 | 2096) {
         return (Plan::Pass, Profile::None);
     }
     let Some(payload) = tcp_payload(pkt) else {
@@ -1173,7 +1179,7 @@ fn plan_tcp(
         return (Plan::Pass, Profile::None);
     }
 
-    if !matches!(key.dport, 80 | 443 | 8443) {
+    if !matches!(key.dport, 80 | 443 | 8443 | 2053 | 2083 | 2087 | 2096) {
         return (Plan::Pass, Profile::None);
     }
 
@@ -1206,13 +1212,40 @@ fn plan_tcp(
         if crate::lists::is_protected_domain(sni) || routing.exclude.matches(sni) {
             return (Plan::Pass, Profile::None);
         }
+        // Discord Media (демонстрация экрана / стрим / видео): отдельные порты
+        // 2053,2083,2087,2096,8443 и hostlist-domains=discord.media. В ALT13 —
+        // fake tls_google ×7 + multisplit pos=1 seqovl=681 pattern=tls_google.
+        // Без этого правила демонстрация экрана в Discord не загружается.
+        let media_port = matches!(key.dport, 2053 | 2083 | 2087 | 2096 | 8443);
+        if media_port && is_discord_media_sni(sni) {
+            if let Some(plan) = strategy_plan(
+                pkt,
+                payload,
+                "Discord Media",
+                "discord",
+                PayloadKind::Tls,
+                blobs,
+                opts,
+                key,
+                now_ms,
+            ) {
+                return (plan, Profile::DomainTls);
+            }
+            if let Some(plan) = build_discord_media(pkt, payload, blobs, opts) {
+                return (plan, Profile::DomainTls);
+            }
+        }
+        if !matches!(key.dport, 80 | 443 | 8443) {
+            return (Plan::Pass, Profile::None);
+        }
         let on443 = key.dport == 443;
         let is_googlevideo = on443 && routing.googlevideo.matches(sni);
         let is_youtube = on443 && !is_googlevideo && routing.google.matches(sni);
         let is_general = routing.general.matches(sni);
         let is_discord = is_discord_sni(sni);
         let is_telegram = is_telegram_sni(sni);
-        if !(is_googlevideo || is_youtube || is_general || is_discord || is_telegram || ip_fallback) {
+        let is_meta = crate::doh::is_meta_host(sni);
+        if !(is_googlevideo || is_youtube || is_general || is_discord || is_telegram || is_meta || ip_fallback) {
             return (Plan::Pass, Profile::None);
         }
         // Группа native-матрицы → эффективный TLS-профиль (override или глобальный).
@@ -1226,6 +1259,18 @@ fn plan_tcp(
             "general"
         };
         let prof = opts.profile_for(group);
+
+        // Meta (Instagram/Facebook/WhatsApp/Threads): всегда встроенный профиль
+        // native-пресета (по умолчанию ALT13 — fake tls_sochi_park ×5 + stun2 ×5).
+        // Flowseal-стратегии без fake-TLS (например ALT9: hostfakesplit ozon с
+        // tcp_md5) на части провайдеров не пробивают TLS Meta, из-за чего
+        // Instagram/Facebook/WhatsApp перестают открываться после автопилота.
+        if is_meta {
+            let plan = build_domain_tls(pkt, payload, blobs, opts, opts.profile_for("general"));
+            if !matches!(plan, Plan::Pass) {
+                return (plan, Profile::DomainTls);
+            }
+        }
 
         // 1) Выбранная Flowseal-стратегия в native-виде (действия из general*.bat).
         if is_googlevideo {
@@ -1315,6 +1360,9 @@ fn plan_tcp(
         return (plan, profile);
     }
 
+    if !matches!(key.dport, 80 | 443 | 8443) {
+        return (Plan::Pass, Profile::None);
+    }
     if let Some(host) = parse_http_host(payload) {
         if crate::lists::is_protected_domain(&host) || routing.exclude.matches(&host) {
             return (Plan::Pass, Profile::None);
@@ -1350,6 +1398,40 @@ fn plan_tcp(
 /// + fake stun2 ×5, затем оригинальный пакет (проверено live-тестом).
 /// `opts.tls_profile` выбирает альтернативу для native-автопилота:
 /// Sochi (только sochi), Split (фрагментация ClientHello) и FakeSplit.
+/// Встроенный fallback Discord Media (ALT13): fake tls_google ×7 (tcp_ts=-600000)
+/// + multisplit pos=1 seqovl=681 seqovl_pattern=tls_google. Используется, если
+/// в выбранной Flowseal-стратегии нет профиля `Discord Media`.
+fn build_discord_media(
+    pkt: &[u8],
+    payload: &[u8],
+    blobs: &Alt13Blobs,
+    opts: &PlanOpts,
+) -> Option<Plan> {
+    let pattern = blobs.get("tls_google")?;
+    let fo = FoolingOpts {
+        ttl: Some(opts.fake_ttl),
+        tcp_ts_delta: Some(opts.tcp_ts),
+        ip_id_zero: false,
+    };
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    if let Some(f) = fake_from_blob(pkt, pattern) {
+        let f = fo.apply(&f);
+        for _ in 0..7 {
+            out.push(f.clone());
+        }
+    }
+    let frags = ipv4_tcp_multisplit(pkt, &[1], 681, pattern);
+    if frags.is_empty() {
+        if out.is_empty() {
+            return None;
+        }
+        return Some(Plan::FakesThenPass(out));
+    }
+    out.extend(frags);
+    let _ = payload;
+    Some(Plan::Send(out))
+}
+
 fn push_blob_fakes(
     out: &mut Vec<Vec<u8>>,
     pkt: &[u8],
@@ -1806,6 +1888,8 @@ mod tests {
     }
 
     fn blobs_for_tests() -> Alt13Blobs {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("tls_google".to_string(), (0..120u8).collect());
         Alt13Blobs {
             zero4: vec![0, 0, 0, 0],
             sochi: vec![0x16, 0x03, 0x01, 0x00, 0x03, 0x01, 0x02, 0x00],
@@ -1813,7 +1897,7 @@ mod tests {
             tls_google2: (0..64u8).collect(),
             quic_google: vec![0xc3, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00],
             active_discord: vec![0x42; 32],
-            extra: Default::default(),
+            extra,
         }
     }
 
@@ -2800,6 +2884,64 @@ mod tests {
                 }
             }
             other => panic!("SIMPLE FAKE expected FakesThenPass, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn discord_media_uses_media_profile_on_alt_ports() {
+        let routing = routing_with("discord.media\n", "");
+        let blobs = blobs_for_tests();
+        let opts = PlanOpts::default();
+        let hello = build_client_hello("discord.media", "h2");
+        let pkt = build_tcp_packet_on(50000, 2053, &hello, false);
+        let mut table = FlowTable::new(100, 60_000);
+        let c = ctx(&routing, &blobs, &opts);
+        match plan_packet(&pkt, &mut table, &c, 1000) {
+            (Plan::Send(pkts), Profile::DomainTls) => {
+                // 7 fake tls_google + минимум 2 фрагмента multisplit
+                assert!(pkts.len() >= 9, "got {} packets", pkts.len());
+                for p in &pkts {
+                    assert!(checksums_valid(p), "Discord Media packet checksum");
+                }
+            }
+            other => panic!("Discord Media expected Send, got {:?}", other),
+        }
+        // не-discord.media SNI на порту 2053 не трогаем
+        let hello2 = build_client_hello("example.org", "h2");
+        let pkt2 = build_tcp_packet_on(50001, 2053, &hello2, false);
+        let mut table2 = FlowTable::new(100, 60_000);
+        let c2 = ctx(&routing, &blobs, &opts);
+        assert_eq!(plan_packet(&pkt2, &mut table2, &c2, 1000), (Plan::Pass, Profile::None));
+    }
+
+    #[test]
+    fn meta_uses_builtin_fake_tls_instead_of_hostfakesplit_strategy() {
+        let routing = routing_with("instagram.com\n", "");
+        let blobs = blobs_for_tests();
+        let mut opts = PlanOpts::default();
+        let args: Vec<String> = [
+            "--name=Domain TLS",
+            "--filter-tcp=80,443",
+            "--payload=tls_client_hello",
+            "--lua-desync=hostfakesplit:host=ozon.ru:tcp_ts=-600000:tcp_md5:repeats=4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        opts.strategy = Some(crate::native_strategy::NativeStrategy::parse(&args));
+        let hello = build_client_hello("www.instagram.com", "h2");
+        let pkt = build_tcp_packet_on(50002, 443, &hello, false);
+        let mut table = FlowTable::new(100, 60_000);
+        let c = ctx(&routing, &blobs, &opts);
+        match plan_packet(&pkt, &mut table, &c, 1000) {
+            (Plan::FakesThenPass(f), Profile::DomainTls) => {
+                // ALT13 built-in: fake sochi×5 + fake stun2×5 (не hostfakesplit)
+                assert_eq!(f.len(), 10);
+                for p in &f {
+                    assert!(checksums_valid(p), "Meta fake TLS checksum");
+                }
+            }
+            other => panic!("Meta expected built-in FakesThenPass, got {:?}", other),
         }
     }
 }

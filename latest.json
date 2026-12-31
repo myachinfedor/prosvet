@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.1",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.1/Prosvet.exe",
-    "sha256":  "eaf12ec6423982546bdd6957c2696e0c4c44bccfe43a98105ad40bceb989fd00",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.1/Prosvet-cli.exe",
-    "sha256_cli":  "f2d7afa6da84321accb8bdd512df43734f3ffa882e3b5b683927c9875987bebe",
-    "notes":  "Prosvet 1.0.1: fixed Discord voice, embedded non-editable update URL, robust DoH bootstrap"
+    "version":  "1.0.2",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.2/Prosvet.exe",
+    "sha256":  "a58bc395969bc36dd0a65f07cbede523e5fc203685ba511c48a8bb5f7651b6d3",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.2/Prosvet-cli.exe",
+    "sha256_cli":  "b2c752e04877317e90e3fbb66d0c1e04de991deff7c3d9037a78e642ef1dfcd9",
+    "notes":  "Prosvet 1.0.2: fixed Discord screen share (Discord Media ports 2053/2083/2087/2096/8443), fixed Instagram/Facebook/WhatsApp on other providers (Meta TLS profile independent of Flowseal strategy + broader Meta edge discovery)"
 }
