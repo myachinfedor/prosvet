@@ -544,6 +544,7 @@ pub fn fmt_t(template: &'static str, args: &[String]) -> String {
         "движок завершился (код {}): {}" => "engine exited (code {}): {}",
         "Диагностика: {}" => "Diagnostics: {}",
         "Ошибка диагностики: {}" => "Diagnostics error: {}",
+        "Автообновление: {}" => "Auto-update: {}",
         other => other,
         }
     };

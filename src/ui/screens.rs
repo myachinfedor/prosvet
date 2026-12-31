@@ -2353,24 +2353,17 @@ impl App {
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                dim_label(ui, crate::i18n::t("Автообновление:"), 11.5, p.dim);
-                let cfg_url = cfg.update_url_or_default();
-                let mut url = cfg_url.clone();
-                let resp = text_edit(
+                dim_label(
                     ui,
-                    &p,
-                    &mut url,
-                    crate::i18n::t("URL манифеста (https://.../latest.json)"),
-                    340.0,
+                    &crate::i18n::fmt_t(
+                        "Автообновление: {}",
+                        &["GitHub · myachinfedor/prosvet".to_string()],
+                    ),
+                    11.5,
+                    p.dim,
                 );
-                if resp.changed() && url != cfg_url {
-                    self.set_cfg(|c| c.update_url = url);
-                }
                 if btn(ui, &p, crate::i18n::t("Проверить обновления"), false, true, true) {
-                    let u = std::env::var("PROSVET_UPDATE_URL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| cfg.update_url_or_default());
+                    let u = crate::update::DEFAULT_UPDATE_URL.to_string();
                     match crate::update::fetch_manifest(&u) {
                         Ok(m) => {
                             if crate::update::is_newer(&m.version, crate::VERSION) {

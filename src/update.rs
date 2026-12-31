@@ -258,6 +258,14 @@ mod tests {
     }
 
     #[test]
+    fn default_update_url_is_embedded_github_manifest() {
+        assert_eq!(
+            DEFAULT_UPDATE_URL,
+            "https://raw.githubusercontent.com/myachinfedor/prosvet/main/latest.json"
+        );
+    }
+
+    #[test]
     fn sha256_vector() {
         assert_eq!(
             sha256_hex(b"abc"),
