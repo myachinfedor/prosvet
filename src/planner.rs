@@ -1260,12 +1260,17 @@ fn plan_tcp(
         };
         let prof = opts.profile_for(group);
 
-        // Meta (Instagram/Facebook/WhatsApp/Threads): всегда встроенный профиль
-        // native-пресета (по умолчанию ALT13 — fake tls_sochi_park ×5 + stun2 ×5).
-        // Flowseal-стратегии без fake-TLS (например ALT9: hostfakesplit ozon с
-        // tcp_md5) на части провайдеров не пробивают TLS Meta, из-за чего
-        // Instagram/Facebook/WhatsApp перестают открываться после автопилота.
+        // Meta (Instagram/Facebook/WhatsApp/Threads): всегда полный профиль
+        // Flowseal ALT13 — fake tls_sochi_park ×5 + stun2 ×5 + hostfakesplit
+        // host=mail.ru ×5. Flowseal-стратегии без fake-TLS (например ALT9:
+        // hostfakesplit ozon с tcp_md5) и урезанный fake без hostfakesplit на
+        // части провайдеров не пробивают TLS Meta, из-за чего
+        // Instagram/Facebook/WhatsApp не открываются после автопилота.
         if is_meta {
+            let plan = build_meta_tls(pkt, payload, blobs, opts, key, now_ms);
+            if !matches!(plan, Plan::Pass) {
+                return (plan, Profile::DomainTls);
+            }
             let plan = build_domain_tls(pkt, payload, blobs, opts, opts.profile_for("general"));
             if !matches!(plan, Plan::Pass) {
                 return (plan, Profile::DomainTls);
@@ -1398,6 +1403,53 @@ fn plan_tcp(
 /// + fake stun2 ×5, затем оригинальный пакет (проверено live-тестом).
 /// `opts.tls_profile` выбирает альтернативу для native-автопилота:
 /// Sochi (только sochi), Split (фрагментация ClientHello) и FakeSplit.
+/// Полный Domain TLS ALT13 (стандартный Flowseal) для доменов Meta:
+/// fake tls_sochi_park ×5 + fake stun2 ×5 + hostfakesplit host=mail.ru ×5
+/// (tcp_ts=-600000), затем оригинальный ClientHello. Именно в таком виде
+/// правило работает в zapret/Flowseal ALT13; урезанный вариант без
+/// hostfakesplit на части провайдеров не проходит DPI для Meta.
+fn build_meta_tls(
+    pkt: &[u8],
+    payload: &[u8],
+    blobs: &Alt13Blobs,
+    opts: &PlanOpts,
+    key: &FlowKey,
+    now_ms: u64,
+) -> Plan {
+    let fo = FoolingOpts {
+        ttl: Some(opts.fake_ttl),
+        tcp_ts_delta: Some(opts.tcp_ts),
+        ip_id_zero: false,
+    };
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    push_blob_fakes(&mut out, pkt, &blobs.sochi, 5, &fo);
+    push_blob_fakes(&mut out, pkt, &blobs.stun2, 5, &fo);
+    if let Some(m) = sni_markers(payload) {
+        let mut rng = Rng::new(flow_seed(opts, key, now_ms));
+        let hf = hostfakesplit_packets(
+            pkt,
+            (m.host, m.endhost),
+            "mail.ru",
+            None,
+            5,
+            &fo,
+            &mut rng,
+        );
+        if !hf.is_empty() {
+            if out.is_empty() {
+                return Plan::Send(hf);
+            }
+            out.extend(hf);
+            return Plan::Send(out);
+        }
+    }
+    if out.is_empty() {
+        Plan::Pass
+    } else {
+        Plan::FakesThenPass(out)
+    }
+}
+
 /// Встроенный fallback Discord Media (ALT13): fake tls_google ×7 (tcp_ts=-600000)
 /// + multisplit pos=1 seqovl=681 seqovl_pattern=tls_google. Используется, если
 /// в выбранной Flowseal-стратегии нет профиля `Discord Media`.
@@ -2934,14 +2986,14 @@ mod tests {
         let mut table = FlowTable::new(100, 60_000);
         let c = ctx(&routing, &blobs, &opts);
         match plan_packet(&pkt, &mut table, &c, 1000) {
-            (Plan::FakesThenPass(f), Profile::DomainTls) => {
-                // ALT13 built-in: fake sochi×5 + fake stun2×5 (не hostfakesplit)
-                assert_eq!(f.len(), 10);
-                for p in &f {
-                    assert!(checksums_valid(p), "Meta fake TLS checksum");
+            (Plan::Send(pkts), Profile::DomainTls) => {
+                // ALT13 Flowseal: fake sochi×5 + stun2×5 + hostfakesplit mail.ru
+                assert!(pkts.len() > 10, "got {} packets", pkts.len());
+                for p in &pkts {
+                    assert!(checksums_valid(p), "Meta TLS packet checksum");
                 }
             }
-            other => panic!("Meta expected built-in FakesThenPass, got {:?}", other),
+            other => panic!("Meta expected full ALT13 Send, got {:?}", other),
         }
     }
 }

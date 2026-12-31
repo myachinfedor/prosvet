@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.3",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.3/Prosvet.exe",
-    "sha256":  "c447448f5ef4906a8b0c9b161eb7c02831223b581bb4f2eb27ab97b913642fd5",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.3/Prosvet-cli.exe",
-    "sha256_cli":  "afcabc7fec71e238400cbaf717fd97a3b48008016a730102ac9b18a31aa1873d",
-    "notes":  "Prosvet 1.0.3: fixed tray menu (works while window minimized/hidden), reliable auto-update apply on exit"
+    "version":  "1.0.4",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.4/Prosvet.exe",
+    "sha256":  "1779e8b81d901b36560a0e05092452f8ba25494f527850f98d76dcaaf7a2c707",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.4/Prosvet-cli.exe",
+    "sha256_cli":  "13c7c5c0901a62bfa18a037bac0ede469aae507b724db72dde218e7e8dabb6dd",
+    "notes":  "Prosvet 1.0.4: fixed Meta (Instagram/Facebook/WhatsApp) on other providers: full Flowseal ALT13 TLS profile for Meta"
 }
