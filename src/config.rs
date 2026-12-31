@@ -55,6 +55,9 @@ pub struct Config {
     pub mica: bool,
     /// Закрытие окна (X) сворачивает приложение в трей, не выключая обход
     pub close_to_tray: bool,
+    /// Автоматически включать Cloudflare WARP (1.1.1.1) на время Apex Legends
+    /// (только если установлен warp-cli.exe) и выключать после выхода.
+    pub apex_warp: bool,
     pub autostart: bool,
     pub start_minimized: bool,
     pub lists_auto_update: bool,
@@ -100,6 +103,7 @@ impl Default for Config {
             compact: false,
             mica: true,
             close_to_tray: true,
+            apex_warp: true,
             autostart: false,
             start_minimized: false,
             lists_auto_update: true,

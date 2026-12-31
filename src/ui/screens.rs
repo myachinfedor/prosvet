@@ -2232,6 +2232,19 @@ impl App {
                 self.set_cfg(|c| c.game_filter = gf);
                 self.toast(Some(crate::i18n::t("Game Filter применён — обход перезапущен при необходимости").into()));
             }
+            let mut aw = cfg.apex_warp;
+            setting_row(
+                ui,
+                &p,
+                crate::i18n::t("WARP для Apex Legends"),
+                crate::i18n::t("Автоматически включать Cloudflare WARP (1.1.1.1) при запуске Apex Legends и выключать после выхода. Нужен установленный WARP (warp-cli.exe); остальные приложения не затрагиваются."),
+                |ui| {
+                    if switch(ui, &p, &mut aw) {}
+                },
+            );
+            if aw != cfg.apex_warp {
+                self.set_cfg(|c| c.apex_warp = aw);
+            }
             let modes = ["compat", "native"];
             let mode_sel = if cfg.engine_mode == "native" { 1 } else { 0 };
             let mut mode_new: Option<&str> = None;

@@ -545,6 +545,15 @@ pub fn fmt_t(template: &'static str, args: &[String]) -> String {
         "Диагностика: {}" => "Diagnostics: {}",
         "Ошибка диагностики: {}" => "Diagnostics error: {}",
         "Автообновление: {}" => "Auto-update: {}",
+        "WARP для Apex Legends" => "WARP for Apex Legends",
+        "Автоматически включать Cloudflare WARP (1.1.1.1) при запуске Apex Legends и выключать после выхода. Нужен установленный WARP (warp-cli.exe); остальные приложения не затрагиваются." => "Automatically enable Cloudflare WARP (1.1.1.1) when Apex Legends starts and disable it after exit. Requires installed WARP (warp-cli.exe); other apps are unaffected.",
+        "WARP для Apex включён" => "WARP for Apex enabled",
+        "WARP для Apex выключен" => "WARP for Apex disabled",
+        "Не удалось включить WARP для Apex" => "Failed to enable WARP for Apex",
+        "WARP не найден" => "WARP not found",
+        "Установите Cloudflare WARP (1.1.1.1), чтобы Apex Legends работал через WARP" => "Install Cloudflare WARP (1.1.1.1) so Apex Legends can connect through WARP",
+        "WARP подключён на время игры — Apex Legends сможет подключиться к серверам EA" => "WARP connected for the game — Apex Legends can reach EA servers",
+        "Игра закрыта — WARP отключён, остальные приложения работают как обычно" => "Game closed — WARP disconnected, other apps work as usual",
         other => other,
         }
     };

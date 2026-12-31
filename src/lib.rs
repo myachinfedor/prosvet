@@ -20,7 +20,8 @@ pub mod theme;
 pub mod ui;
 pub mod update;
 pub mod util;
+pub mod warp;
 pub mod windivert;
 
 pub const APP_NAME: &str = "РџСЂРѕСЃРІРµС‚";
-pub const VERSION: &str = "1.0.5";
+pub const VERSION: &str = "1.0.6";

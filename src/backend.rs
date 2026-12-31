@@ -2752,17 +2752,127 @@ impl Backend {
             let (p, c, s) = (paths.clone(), cfg.clone(), snap.clone());
             std::thread::spawn(move || controller_loop(p, c, s, rx, tx_work, shutdown_done_work))
         };
-        // process monitor
+        // process monitor + авто-WARP для Apex Legends
         {
             let (tx2, c2) = (tx.clone(), cfg.clone());
-            std::thread::spawn(move || loop {
-                let c = c2.lock().map(|g| g.clone()).unwrap_or_default();
-                let procs = procs::enumerate_processes();
-                let hits = shield::running_protected(&procs, &c);
-                if tx2.send(Cmd::ShieldUpdate(hits)).is_err() {
-                    break;
+            let warp_marker = paths.data_dir.join("warp_auto.flag");
+            std::thread::spawn(move || {
+                // Если прошлый запуск упал с включённым нами WARP — вернуть как было.
+                if warp_marker.exists() {
+                    let _ = crate::warp::disconnect();
+                    let _ = std::fs::remove_file(&warp_marker);
                 }
-                std::thread::sleep(Duration::from_millis(1000));
+                let mut warp_auto = false;
+                let mut warp_next_check = Instant::now();
+                let mut warp_fail_notified = false;
+                let mut warp_nomissing_notified = false;
+                loop {
+                    let c = c2.lock().map(|g| g.clone()).unwrap_or_default();
+                    let procs = procs::enumerate_processes();
+                    let hits = shield::running_protected(&procs, &c);
+                    if tx2.send(Cmd::ShieldUpdate(hits)).is_err() {
+                        break;
+                    }
+                    if !c.apex_warp {
+                        if warp_auto {
+                            let _ = crate::warp::disconnect();
+                            let _ = std::fs::remove_file(&warp_marker);
+                            warp_auto = false;
+                            let _ = tx2.send(Cmd::PushEvent(
+                                1,
+                                crate::i18n::t("WARP для Apex выключен").into(),
+                                crate::i18n::t("Игра закрыта — WARP отключён, остальные приложения работают как обычно").into(),
+                            ));
+                        }
+                        warp_fail_notified = false;
+                        warp_nomissing_notified = false;
+                    } else {
+                        let apex = procs.iter().any(|p| crate::warp::is_apex_exe(&p.exe_lower()));
+                        if apex {
+                            if crate::warp::find_cli().is_none() {
+                                if !warp_nomissing_notified {
+                                    let _ = tx2.send(Cmd::PushEvent(
+                                        2,
+                                        crate::i18n::t("WARP не найден").into(),
+                                        crate::i18n::t("Установите Cloudflare WARP (1.1.1.1), чтобы Apex Legends работал через WARP").into(),
+                                    ));
+                                    warp_nomissing_notified = true;
+                                }
+                            } else {
+                                warp_nomissing_notified = false;
+                                if Instant::now() >= warp_next_check {
+                                    if warp_auto {
+                                        if !matches!(
+                                            crate::warp::status(),
+                                            crate::warp::WarpStatus::Connected
+                                                | crate::warp::WarpStatus::Connecting
+                                        ) {
+                                            if let Err(e) = crate::warp::connect() {
+                                                if !warp_fail_notified {
+                                                    let _ = tx2.send(Cmd::PushEvent(
+                                                        3,
+                                                        crate::i18n::t("Не удалось включить WARP для Apex").into(),
+                                                        e,
+                                                    ));
+                                                    warp_fail_notified = true;
+                                                }
+                                            }
+                                        }
+                                        warp_next_check = Instant::now() + Duration::from_secs(10);
+                                    } else {
+                                        // Уже включён пользователем — не трогаем и не выключаем после игры.
+                                        if matches!(
+                                            crate::warp::status(),
+                                            crate::warp::WarpStatus::Connected
+                                                | crate::warp::WarpStatus::Connecting
+                                        ) {
+                                            warp_next_check = Instant::now() + Duration::from_secs(10);
+                                        } else {
+                                            match crate::warp::connect() {
+                                                Ok(_) => {
+                                                    warp_auto = true;
+                                                    let _ = std::fs::write(&warp_marker, "1");
+                                                    warp_fail_notified = false;
+                                                    let _ = tx2.send(Cmd::PushEvent(
+                                                        1,
+                                                        crate::i18n::t("WARP для Apex включён").into(),
+                                                        crate::i18n::t("WARP подключён на время игры — Apex Legends сможет подключиться к серверам EA").into(),
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    if !warp_fail_notified {
+                                                        let _ = tx2.send(Cmd::PushEvent(
+                                                            3,
+                                                            crate::i18n::t("Не удалось включить WARP для Apex").into(),
+                                                            e,
+                                                        ));
+                                                        warp_fail_notified = true;
+                                                    }
+                                                }
+                                            }
+                                            warp_next_check = Instant::now() + Duration::from_secs(15);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            warp_nomissing_notified = false;
+                            warp_fail_notified = false;
+                            if warp_auto {
+                                let _ = crate::warp::disconnect();
+                                let _ = std::fs::remove_file(&warp_marker);
+                                warp_auto = false;
+                                let _ = tx2.send(Cmd::PushEvent(
+                                    1,
+                                    crate::i18n::t("WARP для Apex выключен").into(),
+                                    crate::i18n::t("Игра закрыта — WARP отключён, остальные приложения работают как обычно").into(),
+                                ));
+                            }
+                            warp_next_check = Instant::now();
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1000));
+                }
             });
         }
         // lists auto-update at startup when stale (> 6h)

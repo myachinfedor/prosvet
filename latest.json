@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.5",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.5/Prosvet.exe",
-    "sha256":  "5e23c417dbb1a8be8c5c5a033884d402cf67146367dc197a39e9c653f8358f1e",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.5/Prosvet-cli.exe",
-    "sha256_cli":  "4597c6e058122a10340becc226c8a0d6ab7b6ecca94cf239abbfb8c855a53651",
-    "notes":  "Prosvet 1.0.5: Meta TLS profile auto-selection (ALT13/ALT/ALT10/ALT11/ALT14) for Instagram/Facebook/WhatsApp on any provider"
+    "version":  "1.0.6",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.6/Prosvet.exe",
+    "sha256":  "ea49068f937109a56f3b3fa4ba628769c0bc259235c30151724ce385f19aa3ee",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.6/Prosvet-cli.exe",
+    "sha256_cli":  "041f3ea3c874b7975320c57b9d84f5a790898b9e2f7b22db551c5f81a7b6668f",
+    "notes":  "Prosvet 1.0.6: auto Cloudflare WARP for Apex Legends (only while r5apex.exe runs, if WARP installed)"
 }
