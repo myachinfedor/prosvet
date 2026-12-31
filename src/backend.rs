@@ -14,6 +14,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -1892,6 +1893,7 @@ fn controller_loop(
     snap: Arc<Mutex<Snapshot>>,
     rx: Receiver<Cmd>,
     tx: Sender<Cmd>,
+    shutdown_done: Arc<AtomicBool>,
 ) {
     let log_path = paths.logs().join("engine.log");
     let mut ctl = EngineCtl {
@@ -2617,6 +2619,52 @@ fn controller_loop(
     }
     tg.stop();
     stop_child(&mut ctl);
+    shutdown_done.store(true, Ordering::SeqCst);
+}
+
+/// Потокобезопасный пульт управления backend для фонового обработчика трея
+/// (меню трея должно работать, даже когда окно свёрнуто/скрыто и egui не
+/// перерисовывается).
+#[derive(Clone)]
+pub struct BackendControl {
+    snap: Arc<Mutex<Snapshot>>,
+    tx: Sender<Cmd>,
+    shutdown_done: Arc<AtomicBool>,
+}
+
+impl BackendControl {
+    pub fn is_elevated(&self) -> bool {
+        self.snap.lock().map(|s| s.elevated).unwrap_or(false)
+    }
+    pub fn is_active(&self) -> bool {
+        self.snap
+            .lock()
+            .map(|s| s.status.is_active())
+            .unwrap_or(false)
+    }
+    pub fn start(&self) {
+        let _ = self.tx.send(Cmd::Start);
+    }
+    pub fn stop(&self) {
+        let _ = self.tx.send(Cmd::Stop);
+    }
+    pub fn pause_hour(&self) {
+        let _ = self.tx.send(Cmd::PauseHour);
+    }
+    pub fn push_event(&self, kind: u8, title: &str, detail: &str) {
+        let _ = self
+            .tx
+            .send(Cmd::PushEvent(kind, title.to_string(), detail.to_string()));
+    }
+    /// Остановить движок/Telegram-прокси и дождаться завершения контроллера.
+    pub fn shutdown_and_wait(&self, timeout: Duration) {
+        let _ = self.tx.send(Cmd::Stop);
+        let _ = self.tx.send(Cmd::Shutdown);
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline && !self.shutdown_done.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
 }
 
 pub struct Backend {
@@ -2625,6 +2673,7 @@ pub struct Backend {
     snap: Arc<Mutex<Snapshot>>,
     tx: Sender<Cmd>,
     ctrl: Option<JoinHandle<()>>,
+    shutdown_done: Arc<AtomicBool>,
 }
 
 impl Backend {
@@ -2693,9 +2742,11 @@ impl Backend {
         let snap = Arc::new(Mutex::new(initial));
         let (tx, rx) = mpsc::channel();
         let tx_work = tx.clone();
+        let shutdown_done = Arc::new(AtomicBool::new(false));
+        let shutdown_done_work = shutdown_done.clone();
         let ctrl = {
             let (p, c, s) = (paths.clone(), cfg.clone(), snap.clone());
-            std::thread::spawn(move || controller_loop(p, c, s, rx, tx_work))
+            std::thread::spawn(move || controller_loop(p, c, s, rx, tx_work, shutdown_done_work))
         };
         // process monitor
         {
@@ -2728,6 +2779,16 @@ impl Backend {
             snap,
             tx,
             ctrl: Some(ctrl),
+            shutdown_done,
+        }
+    }
+
+    /// Пульт для фонового меню трея.
+    pub fn control(&self) -> BackendControl {
+        BackendControl {
+            snap: self.snap.clone(),
+            tx: self.tx.clone(),
+            shutdown_done: self.shutdown_done.clone(),
         }
     }
 

@@ -2331,13 +2331,14 @@ dependencies = [
 
 [[package]]
 name = "prosvet"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "eframe",
  "egui_extras",
  "image",
  "native-tls",
+ "raw-window-handle",
  "ring",
  "rustls",
  "serde",

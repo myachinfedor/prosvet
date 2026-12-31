@@ -1,6 +1,10 @@
 //! Иконка в системном трее (tray-icon + muda): меню действий и всплывающая
 //! подсказка со статусом. События меню и кликов опрашиваются из egui-update.
 
+use crate::backend::BackendControl;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -13,6 +17,154 @@ pub enum TrayAction {
     Autopilot,
     Compat,
     Quit,
+}
+
+impl TrayAction {
+    fn from_menu_id(id: &str) -> Option<TrayAction> {
+        match id {
+            "show" => Some(TrayAction::Show),
+            "toggle" => Some(TrayAction::Toggle),
+            "pause" => Some(TrayAction::PauseHour),
+            "check" => Some(TrayAction::Check),
+            "autopilot" => Some(TrayAction::Autopilot),
+            "compat" => Some(TrayAction::Compat),
+            "quit" => Some(TrayAction::Quit),
+            _ => None,
+        }
+    }
+}
+
+/// Канал в фоновый обработчик меню трея (работает независимо от перерисовки egui).
+static SERVICE_TX: OnceLock<Mutex<mpsc::Sender<TrayAction>>> = OnceLock::new();
+/// Очередь действий, которым нужен контекст UI (вкладка/окно).
+static UI_QUEUE: OnceLock<Mutex<Vec<TrayAction>>> = OnceLock::new();
+
+fn send_service(a: TrayAction) {
+    if let Some(m) = SERVICE_TX.get() {
+        if let Ok(tx) = m.lock() {
+            let _ = tx.send(a);
+        }
+    }
+}
+
+fn queue_ui(a: TrayAction) {
+    if let Some(q) = UI_QUEUE.get() {
+        if let Ok(mut g) = q.lock() {
+            g.push(a);
+        }
+    }
+}
+
+fn drain_ui() -> Vec<TrayAction> {
+    UI_QUEUE
+        .get()
+        .and_then(|q| q.lock().ok().map(|mut g| std::mem::take(&mut *g)))
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+mod w32 {
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        pub fn SetForegroundWindow(hwnd: isize) -> i32;
+        pub fn IsIconic(hwnd: isize) -> i32;
+    }
+    pub const SW_SHOW: i32 = 5;
+    pub const SW_RESTORE: i32 = 9;
+}
+
+/// Показать/восстановить главное окно напрямую через Win32: egui-команды
+/// не доходят, пока свёрнутое/скрытое окно не перерисуется, а меню трея
+/// должно работать сразу.
+pub fn show_main_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        if w32::IsIconic(hwnd) != 0 {
+            w32::ShowWindow(hwnd, w32::SW_RESTORE);
+        } else {
+            w32::ShowWindow(hwnd, w32::SW_SHOW);
+        }
+        w32::SetForegroundWindow(hwnd);
+    }
+}
+
+fn quit_now(ctrl: &BackendControl, data_dir: &Path) {
+    // Скачанное обновление применяем ДО выхода: PowerShell ждёт завершения
+    // нашего pid, заменяет exe и перезапускает Просвет.
+    if crate::update::read_staged(data_dir).is_some() {
+        let _ = crate::update::spawn_apply(data_dir, std::process::id(), ctrl.is_active());
+    }
+    ctrl.shutdown_and_wait(Duration::from_secs(5));
+    std::process::exit(0);
+}
+
+/// Запустить фоновый обработчик меню/иконки трея. Вызывается один раз при
+/// старте приложения. Обработчик не зависит от `App::update`: при свёрнутом
+/// или скрытом окне egui может не перерисовываться, но события меню приходят
+/// через оконный message loop, и действия должны срабатывать сразу.
+pub fn init_service(ctrl: BackendControl, ctx: eframe::egui::Context, hwnd: isize, data_dir: PathBuf) {
+    if SERVICE_TX.get().is_some() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel::<TrayAction>();
+    if SERVICE_TX.set(Mutex::new(tx)).is_err() {
+        return;
+    }
+    std::thread::spawn(move || {
+        while let Ok(act) = rx.recv() {
+            match act {
+                TrayAction::Show => {
+                    show_main_window(hwnd);
+                    queue_ui(TrayAction::Show);
+                    ctx.request_repaint();
+                }
+                TrayAction::Toggle => {
+                    if ctrl.is_active() {
+                        ctrl.stop();
+                    } else if ctrl.is_elevated() {
+                        ctrl.start();
+                    } else {
+                        match crate::procs::relaunch_elevated(&["--elevated", "--start"]) {
+                            Ok(()) => {
+                                ctrl.shutdown_and_wait(Duration::from_secs(3));
+                                std::process::exit(0);
+                            }
+                            Err(e) => ctrl.push_event(
+                                3,
+                                crate::i18n::t("Нужны права администратора"),
+                                &format!("{}", e),
+                            ),
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                TrayAction::PauseHour => {
+                    ctrl.pause_hour();
+                    ctx.request_repaint();
+                }
+                TrayAction::Check => {
+                    show_main_window(hwnd);
+                    queue_ui(TrayAction::Check);
+                    ctx.request_repaint();
+                }
+                TrayAction::Autopilot => {
+                    show_main_window(hwnd);
+                    queue_ui(TrayAction::Autopilot);
+                    ctx.request_repaint();
+                }
+                TrayAction::Compat => {
+                    show_main_window(hwnd);
+                    queue_ui(TrayAction::Compat);
+                    ctx.request_repaint();
+                }
+                TrayAction::Quit => quit_now(&ctrl, &data_dir),
+            }
+        }
+    });
 }
 
 pub struct Tray {
@@ -111,6 +263,18 @@ impl Tray {
             .with_menu_on_left_click(true)
             .build()
             .ok()?;
+        // Обработчики вызываются из оконного message loop (muda/tray-icon),
+        // а не из egui-update: меню работает и при свёрнутом/скрытом окне.
+        MenuEvent::set_event_handler(Some(Arc::new(|ev: MenuEvent| {
+            if let Some(a) = TrayAction::from_menu_id(ev.id.0.as_str()) {
+                send_service(a);
+            }
+        })));
+        TrayIconEvent::set_event_handler(Some(|ev: TrayIconEvent| {
+            if let TrayIconEvent::DoubleClick { .. } = ev {
+                send_service(TrayAction::Show);
+            }
+        }));
         Some(Tray {
             icon: tray,
             last_tooltip: crate::i18n::t("Просвет").into(),
@@ -124,29 +288,8 @@ impl Tray {
         }
     }
 
-    /// События меню и двойного клика по иконке (неблокирующе).
+    /// Действия трея, которым нужен UI-контекст (вкладка/окно).
     pub fn poll_actions() -> Vec<TrayAction> {
-        let mut out = Vec::new();
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            let a = match ev.id.0.as_str() {
-                "show" => Some(TrayAction::Show),
-                "toggle" => Some(TrayAction::Toggle),
-                "pause" => Some(TrayAction::PauseHour),
-                "check" => Some(TrayAction::Check),
-                "autopilot" => Some(TrayAction::Autopilot),
-                "compat" => Some(TrayAction::Compat),
-                "quit" => Some(TrayAction::Quit),
-                _ => None,
-            };
-            if let Some(a) = a {
-                out.push(a);
-            }
-        }
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::DoubleClick { .. } = ev {
-                out.push(TrayAction::Show);
-            }
-        }
-        out
+        drain_ui()
     }
 }

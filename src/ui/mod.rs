@@ -141,6 +141,14 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+fn main_window_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(w)) => w.hwnd.get() as isize,
+        _ => 0,
+    }
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: LaunchOpts) -> App {
         setup_fonts(&cc.egui_ctx);
@@ -199,6 +207,13 @@ impl App {
             hotkey_down: false,
             lang_used,
         };
+        let hwnd = main_window_hwnd(cc);
+        tray::init_service(
+            app.backend.control(),
+            cc.egui_ctx.clone(),
+            hwnd,
+            app.backend.paths.data_dir.clone(),
+        );
         app.tray = tray::Tray::new();
         if let Ok(t) = std::env::var("PROSVET_TAB") {
             app.tab = match t.as_str() {
@@ -920,7 +935,12 @@ impl Drop for App {
         // Если обновление скачано и проверено (кнопка «Проверить обновления»),
         // применяем его после завершения процесса и перезапускаем Просвет.
         if crate::update::read_staged(&self.backend.paths.data_dir).is_some() {
-            let _ = crate::update::spawn_apply(&self.backend.paths.data_dir, std::process::id());
+            let active = self.backend.snapshot().status.is_active();
+            let _ = crate::update::spawn_apply(
+                &self.backend.paths.data_dir,
+                std::process::id(),
+                active,
+            );
         }
         // Backend::drop останавливает движок и контроллер
     }

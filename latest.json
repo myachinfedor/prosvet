@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.2",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.2/Prosvet.exe",
-    "sha256":  "a58bc395969bc36dd0a65f07cbede523e5fc203685ba511c48a8bb5f7651b6d3",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.2/Prosvet-cli.exe",
-    "sha256_cli":  "b2c752e04877317e90e3fbb66d0c1e04de991deff7c3d9037a78e642ef1dfcd9",
-    "notes":  "Prosvet 1.0.2: fixed Discord screen share (Discord Media ports 2053/2083/2087/2096/8443), fixed Instagram/Facebook/WhatsApp on other providers (Meta TLS profile independent of Flowseal strategy + broader Meta edge discovery)"
+    "version":  "1.0.3",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.3/Prosvet.exe",
+    "sha256":  "7054eb83aea0cdd3c94bcb75c9251410d7b67dd2692caaa2e5ee8825a5a8d8e1",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.3/Prosvet-cli.exe",
+    "sha256_cli":  "8cb7efc192ddde96bdb63eb86e504a469aa10b72ab1e32f9049f064a9287686b",
+    "notes":  "Prosvet 1.0.3: fixed tray menu (works while window minimized/hidden), reliable auto-update apply on exit"
 }

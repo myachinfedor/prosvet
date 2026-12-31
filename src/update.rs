@@ -178,9 +178,11 @@ fn ps_escape(s: &str) -> String {
 }
 
 /// Запустить отложенное применение обновления: PowerShell ждёт завершения
-/// процесса pid, копирует .new поверх exe в папке приложения, перезапускает
-/// Просвет и удаляет папку update.
-pub fn spawn_apply(data_dir: &Path, pid: u32) -> Result<(), String> {
+/// процесса pid, копирует .new поверх exe в папке приложения (с повторами,
+/// если файл ещё занят), перезапускает Просвет и удаляет папку update только
+/// после успешной замены. `start_bypass` — перезапустить с `--start`, если
+/// обход был включён до выхода.
+pub fn spawn_apply(data_dir: &Path, pid: u32, start_bypass: bool) -> Result<(), String> {
     let Some(st) = read_staged(data_dir) else {
         return Err("нет загруженного обновления".into());
     };
@@ -189,36 +191,59 @@ pub fn spawn_apply(data_dir: &Path, pid: u32) -> Result<(), String> {
     }
     let dir = update_dir(data_dir);
     let script_path = dir.join("apply_update.ps1");
+    let log_path = data_dir.join("update_apply.log");
+    let workdir = Path::new(&st.exe_target)
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     let mut ps = String::new();
     ps.push_str("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n");
-    ps.push_str("$ErrorActionPreference = 'SilentlyContinue'\n");
+    ps.push_str("$ErrorActionPreference = 'Continue'\n");
     ps.push_str(&format!(
-        "try {{ Wait-Process -Id {} -Timeout 60 }} catch {{}}\n",
+        "$log = '{}'\n",
+        ps_escape(&log_path.display().to_string())
+    ));
+    ps.push_str("function Log($m) { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) -Encoding UTF8 }\n");
+    ps.push_str(&format!("Log 'apply start pid={}'\n", pid));
+    // Ждём завершения основного процесса (не дольше 60 с) без Wait-Process:
+    // он есть не во всех PowerShell 5.1 и исключение прерывало бы скрипт.
+    ps.push_str(&format!(
+        "for ($i = 0; $i -lt 240; $i++) {{ if (-not (Get-Process -Id {} -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 250 }}\n",
         pid
     ));
-    ps.push_str("Start-Sleep -Milliseconds 400\n");
+    ps.push_str("Start-Sleep -Milliseconds 500\n");
+    // Замена exe с повторами: файл может ещё удерживаться антивирусом/системой.
+    ps.push_str("$ok = $false\n");
     ps.push_str(&format!(
-        "Copy-Item -LiteralPath '{}' -Destination '{}' -Force\n",
+        "for ($i = 0; $i -lt 30 -and -not $ok; $i++) {{ try {{ Copy-Item -LiteralPath '{}' -Destination '{}' -Force -ErrorAction Stop; $ok = $true }} catch {{ Start-Sleep -Milliseconds 300 }} }}\n",
         ps_escape(&st.exe_new),
         ps_escape(&st.exe_target)
     ));
+    ps.push_str("Log ('exe copied=' + $ok)\n");
     if st.cli_present {
+        ps.push_str("$clok = $false\n");
         ps.push_str(&format!(
-            "if (Test-Path -LiteralPath '{}') {{ Copy-Item -LiteralPath '{}' -Destination '{}' -Force }}\n",
-            ps_escape(&st.cli_new),
+            "for ($i = 0; $i -lt 30 -and -not $clok; $i++) {{ try {{ Copy-Item -LiteralPath '{}' -Destination '{}' -Force -ErrorAction Stop; $clok = $true }} catch {{ Start-Sleep -Milliseconds 300 }} }}\n",
             ps_escape(&st.cli_new),
             ps_escape(&st.cli_target)
         ));
+        ps.push_str("Log ('cli copied=' + $clok)\n");
     }
+    ps.push_str("if ($ok) {\n");
+    let args = if start_bypass { " -ArgumentList '--start'" } else { "" };
     ps.push_str(&format!(
-        "Start-Process -FilePath '{}'\n",
-        ps_escape(&st.exe_target)
+        "  Start-Process -FilePath '{}' -WorkingDirectory '{}'{}\n",
+        ps_escape(&st.exe_target),
+        ps_escape(&workdir),
+        args
     ));
-    ps.push_str("Start-Sleep -Milliseconds 500\n");
+    ps.push_str("  Log 'restarted'\n");
+    ps.push_str("  Start-Sleep -Milliseconds 700\n");
     ps.push_str(&format!(
-        "Remove-Item -LiteralPath '{}' -Recurse -Force\n",
+        "  Remove-Item -LiteralPath '{}' -Recurse -Force -ErrorAction SilentlyContinue\n",
         ps_escape(&dir.display().to_string())
     ));
+    ps.push_str("} else { Log 'exe copy failed; update left staged' }\n");
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(ps.as_bytes());
     std::fs::write(&script_path, bytes).map_err(|e| e.to_string())?;

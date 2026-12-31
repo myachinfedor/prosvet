@@ -1,6 +1,6 @@
 [package]
 name = "prosvet"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "Prosvet ??? DPI bypass helper for Windows 10/11"
 license = "MIT"
@@ -39,6 +39,7 @@ ring = "0.17"
 # Проверка TLS-доступности IP (ClientHello с SNI) при выборе Meta-адресов в DoH
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tray-icon = { version = "0.27", default-features = false }
+raw-window-handle = "0.6"
 window-vibrancy = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
