@@ -83,6 +83,15 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
+/// Для скачивания exe (несколько мегабайт): общий таймаут 15 с слишком мал
+/// на медленном/ограниченном провайдере, поэтому отдельный агент с запасом.
+fn download_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(180))
+        .user_agent(concat!("Prosvet/", env!("CARGO_PKG_VERSION")))
+        .build()
+}
+
 pub fn fetch_manifest(url: &str) -> Result<Manifest, String> {
     let url = url.trim();
     if url.is_empty() {
@@ -104,7 +113,7 @@ pub fn fetch_manifest(url: &str) -> Result<Manifest, String> {
 }
 
 fn download(url: &str) -> Result<Vec<u8>, String> {
-    let resp = agent()
+    let resp = download_agent()
         .get(url)
         .call()
         .map_err(|e| format!("скачивание {}: {}", url, e))?;
@@ -141,7 +150,7 @@ pub fn staged_file(data_dir: &Path) -> PathBuf {
 
 pub fn read_staged(data_dir: &Path) -> Option<Staged> {
     let s = std::fs::read_to_string(staged_file(data_dir)).ok()?;
-    serde_json::from_str(&s).ok()
+    serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()
 }
 
 /// Скачать файлы обновления, проверить SHA-256 и сохранить в data_dir/update.
@@ -296,5 +305,19 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn staged_json_with_bom_is_read() {
+        let dir = std::env::temp_dir().join(format!("prosvet_staged_bom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(update_dir(&dir)).unwrap();
+        let json = "{\"version\":\"1.2.3\",\"exe_target\":\"a\",\"exe_new\":\"b\",\"cli_target\":\"c\",\"cli_new\":\"d\",\"cli_present\":false}";
+        let mut data = vec![0xEF, 0xBB, 0xBF];
+        data.extend_from_slice(json.as_bytes());
+        std::fs::write(staged_file(&dir), data).unwrap();
+        let st = read_staged(&dir).expect("staged with BOM");
+        assert_eq!(st.version, "1.2.3");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

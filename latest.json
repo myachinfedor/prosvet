@@ -1,8 +1,8 @@
 {
     "version":  "1.0.3",
     "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.3/Prosvet.exe",
-    "sha256":  "7054eb83aea0cdd3c94bcb75c9251410d7b67dd2692caaa2e5ee8825a5a8d8e1",
+    "sha256":  "c447448f5ef4906a8b0c9b161eb7c02831223b581bb4f2eb27ab97b913642fd5",
     "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.3/Prosvet-cli.exe",
-    "sha256_cli":  "8cb7efc192ddde96bdb63eb86e504a469aa10b72ab1e32f9049f064a9287686b",
+    "sha256_cli":  "afcabc7fec71e238400cbaf717fd97a3b48008016a730102ac9b18a31aa1873d",
     "notes":  "Prosvet 1.0.3: fixed tray menu (works while window minimized/hidden), reliable auto-update apply on exit"
 }
