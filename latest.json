@@ -1,8 +1,8 @@
 {
     "version":  "1.0.1",
     "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.1/Prosvet.exe",
-    "sha256":  "71e80d2160fa3968802161b4fe4a19c54425626c383c8fbb12baaf595b939795",
+    "sha256":  "eaf12ec6423982546bdd6957c2696e0c4c44bccfe43a98105ad40bceb989fd00",
     "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.1/Prosvet-cli.exe",
-    "sha256_cli":  "52dd1d27ded23fd636d584a5231d3abce2431f9c53e168f36ee59b66b3cd5681",
-    "notes":  "Prosvet 1.0.1: fixed Discord voice (Discord IP Discovery detection), embedded non-editable update URL (GitHub manifest)"
+    "sha256_cli":  "f2d7afa6da84321accb8bdd512df43734f3ffa882e3b5b683927c9875987bebe",
+    "notes":  "Prosvet 1.0.1: fixed Discord voice, embedded non-editable update URL, robust DoH bootstrap"
 }

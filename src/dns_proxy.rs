@@ -348,6 +348,7 @@ fn wire_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .resolver(crate::doh::DohResolver)
             .timeout(Duration::from_secs(5))
             .user_agent(concat!("Prosvet/", env!("CARGO_PKG_VERSION")))
             .build()

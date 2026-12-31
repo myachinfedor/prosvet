@@ -60,12 +60,50 @@ pub fn resolve_a(host: &str) -> Result<Vec<Ipv4Addr>, String> {
     Ok(ips)
 }
 
+/// Резолвер DoH-хостов по зашитым IP: системный DNS указывает на локальный
+/// прокси 127.0.0.1:53, поэтому резолв имени DoH-сервера через системный DNS
+/// замыкается сам на себя (первый запрос после перезапуска зависает навсегда).
+/// Имена нужны для SNI/проверки сертификата, а IP берём из статической таблицы;
+/// для остальных хостов — обычный системный резолвер.
+pub struct DohResolver;
+
+impl ureq::Resolver for DohResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        let (host, port) = match netloc.rsplit_once(':') {
+            Some((h, p)) if p.parse::<u16>().is_ok() => (
+                h.trim_start_matches('[').trim_end_matches(']'),
+                p.parse::<u16>().unwrap_or(443),
+            ),
+            _ => (netloc, 443u16),
+        };
+        let ips: &[&str] = match host.to_ascii_lowercase().as_str() {
+            "doh.sb" => &["45.11.45.11", "185.222.222.222"],
+            "dns.nextdns.io" => &["217.146.2.63", "135.181.102.167"],
+            "dns.google" => &["8.8.8.8", "8.8.4.4"],
+            "cloudflare-dns.com" => &["1.1.1.1", "1.0.0.1"],
+            _ => &[],
+        };
+        if !ips.is_empty() {
+            return Ok(ips
+                .iter()
+                .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+                .map(|ip| std::net::SocketAddr::new(ip, port))
+                .collect());
+        }
+        use std::net::ToSocketAddrs;
+        netloc.to_socket_addrs().map(|it| it.collect())
+    }
+}
+
 /// Общий HTTP-агент с keep-alive: TLS-рукопожатие до doh.sb (~0.7 с) делается
-/// один раз на соединение, а повторные запросы идут ~0.3 с.
+/// один раз на соединение, а повторные запросы идут ~0.3 с. Резолвер — по
+/// зашитым IP DoH-серверов (см. `DohResolver`), чтобы не зависеть от
+/// локального DNS, который сам пересылает запросы в этот агент.
 fn doh_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .resolver(DohResolver)
             .timeout(Duration::from_millis(2500))
             .user_agent(concat!("Prosvet/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -940,5 +978,17 @@ mod tests {
         init_meta_cache(&dir);
         assert_eq!(cached_meta_edge("static.whatsapp.net"), Some(ip));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doh_resolver_maps_upstream_hosts_without_system_dns() {
+        let addrs = <DohResolver as ureq::Resolver>::resolve(&DohResolver, "doh.sb:443").unwrap();
+        assert_eq!(addrs[0], "45.11.45.11:443".parse().unwrap());
+        let addrs = <DohResolver as ureq::Resolver>::resolve(&DohResolver, "dns.nextdns.io:443").unwrap();
+        assert_eq!(addrs[0], "217.146.2.63:443".parse().unwrap());
+        let addrs = <DohResolver as ureq::Resolver>::resolve(&DohResolver, "dns.google:443").unwrap();
+        assert!(addrs.iter().any(|a| a.ip() == std::net::IpAddr::from([8, 8, 8, 8])));
+        let addrs = <DohResolver as ureq::Resolver>::resolve(&DohResolver, "cloudflare-dns.com:443").unwrap();
+        assert!(addrs.iter().any(|a| a.ip() == std::net::IpAddr::from([1, 1, 1, 1])));
     }
 }
