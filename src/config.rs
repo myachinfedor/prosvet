@@ -97,7 +97,7 @@ impl Default for Config {
             tg_proxy_default_domains: true,
             tg_proxy_h2: true,
             tg_proxy_cf_plain: true,
-            update_url: String::new(),
+            update_url: crate::update::DEFAULT_UPDATE_URL.into(),
             lang: "ru".into(),
             theme: "dark".into(),
             compact: false,
@@ -120,6 +120,16 @@ pub struct Paths {
 }
 
 impl Config {
+    /// URL манифеста обновлений: из конфига, либо вшитый по умолчанию.
+    pub fn update_url_or_default(&self) -> String {
+        let u = self.update_url.trim();
+        if u.is_empty() {
+            crate::update::DEFAULT_UPDATE_URL.to_string()
+        } else {
+            u.to_string()
+        }
+    }
+
     /// Однократная миграция старого конфига: если DoH уже был включён, а
     /// локальный DNS-прокси (фильтр Meta, иначе WhatsApp/Instagram/Facebook
     /// «то работают, то нет») ещё выключен — включаем его. После миграции
@@ -267,6 +277,17 @@ mod tests {
         assert!(c.tg_proxy_h2);
         assert!(c.tg_proxy_cf_plain);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_url_defaults_to_embedded_manifest() {
+        let mut c = Config::default();
+        assert_eq!(c.update_url, crate::update::DEFAULT_UPDATE_URL);
+        assert!(c.update_url.contains("myachinfedor/prosvet"));
+        c.update_url = "  ".into();
+        assert_eq!(c.update_url_or_default(), crate::update::DEFAULT_UPDATE_URL);
+        c.update_url = "https://example.com/latest.json".into();
+        assert_eq!(c.update_url_or_default(), "https://example.com/latest.json");
     }
 
     #[test]

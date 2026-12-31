@@ -1041,7 +1041,26 @@ pub fn sni_markers(payload: &[u8]) -> Option<SniMarkers> {
 }
 
 fn looks_like_stun(payload: &[u8]) -> bool {
-    payload.len() >= 20 && payload[4..8] == [0x21, 0x12, 0xA4, 0x42]
+    // Критерии zapret2 IsStunMessage: старшие 2 бита типа 0, длина кратна 4,
+    // magic cookie и длина сообщения не больше фактического остатка.
+    payload.len() >= 20
+        && (payload[0] & 0xC0) == 0
+        && (payload[3] & 3) == 0
+        && payload[4..8] == [0x21, 0x12, 0xA4, 0x42]
+        && u16::from_be_bytes([payload[2], payload[3]]) as usize <= payload.len() - 20
+}
+
+/// Discord IP Discovery request (аналог zapret2 `discord_ip_discovery`):
+/// 74 байта, type=0x0001, length=70, SSRC (4 байта), 64 нулевых байта адреса,
+/// 2 байта порта. Именно этот пакет Discord шлёт перед голосовым соединением;
+/// без fake-обхода DPI режет голос Discord.
+fn looks_like_discord_ip_discovery(payload: &[u8]) -> bool {
+    payload.len() == 74
+        && payload[0] == 0
+        && payload[1] == 1
+        && payload[2] == 0
+        && payload[3] == 70
+        && payload[8..72].iter().all(|b| *b == 0)
 }
 
 /// Решение по пакету. `table` обновляется: desync выполняется ровно один раз
@@ -1705,7 +1724,8 @@ fn plan_udp(pkt: &[u8], key: &FlowKey, ctx: &PacketCtx, now_ms: u64) -> (Plan, P
         .src_exe
         .map(|e| e.to_ascii_lowercase().contains("discord"))
         .unwrap_or(false);
-    if opts.discord_voice && voice_port && is_discord && looks_like_stun(payload) && !blobs.active_discord.is_empty() {
+    let is_voice_payload = looks_like_stun(payload) || looks_like_discord_ip_discovery(payload);
+    if opts.discord_voice && voice_port && is_discord && is_voice_payload && !blobs.active_discord.is_empty() {
         if let Some(plan) = strategy_plan(
             pkt,
             payload,
@@ -2141,6 +2161,47 @@ mod tests {
             }
             other => panic!("expected FakesThenPass(DiscordVoice), got {:?}", other),
         }
+    }
+
+    #[test]
+    fn discord_ip_discovery_request_is_detected() {
+        let routing = NativeRouting::default();
+        let blobs = blobs_for_tests();
+        let opts = PlanOpts::default();
+        // Реальный Discord IP Discovery request: 74 байта, type=1, len=70,
+        // SSRC в 4..8, адрес (8..72) нулевой.
+        let mut disc = vec![0u8; 74];
+        disc[0] = 0;
+        disc[1] = 1;
+        disc[2] = 0;
+        disc[3] = 70;
+        disc[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+        let pkt = udp_packet(50001, 50002, [162, 159, 1, 1], &disc);
+        let mut table = FlowTable::new(100, 60_000);
+        let c_none = ctx(&routing, &blobs, &opts);
+        assert_eq!(plan_packet(&pkt, &mut table, &c_none, 1000), (Plan::Pass, Profile::None));
+        let c_disc = PacketCtx {
+            routing: &routing,
+            blobs: &blobs,
+            opts: &opts,
+            src_exe: Some("Discord.exe"),
+            protected: false,
+        };
+        let pkt2 = udp_packet(50003, 50002, [162, 159, 1, 1], &disc);
+        match plan_packet(&pkt2, &mut table, &c_disc, 1000) {
+            (Plan::FakesThenPass(fakes), Profile::DiscordVoice) => {
+                assert_eq!(fakes.len(), 5);
+                for f in &fakes {
+                    assert_eq!(&f[28..], &blobs.active_discord[..]);
+                }
+            }
+            other => panic!("expected FakesThenPass(DiscordVoice), got {:?}", other),
+        }
+        // не-запрос (нулевой адрес не тот / длина не 74) не считается voice
+        let mut bad = disc.clone();
+        bad[10] = 1;
+        let pkt3 = udp_packet(50004, 50002, [162, 159, 1, 1], &bad);
+        assert_eq!(plan_packet(&pkt3, &mut table, &c_disc, 1000), (Plan::Pass, Profile::None));
     }
 
     #[test]

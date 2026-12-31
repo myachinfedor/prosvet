@@ -404,7 +404,7 @@ fn main() {
             let url = std::env::var("PROSVET_UPDATE_URL")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| cfg.update_url.clone());
+                .unwrap_or_else(|| cfg.update_url_or_default());
             let sub = args.get(1).map(|s| s.as_str()).unwrap_or("check");
             match sub {
                 "check" => match prosvet::update::fetch_manifest(&url) {

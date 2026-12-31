@@ -9,6 +9,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Вшитый по умолчанию адрес манифеста автообновления (файл `latest.json` в
+/// ветке `main` GitHub-репозитория). Обновляется при каждом релизе.
+pub const DEFAULT_UPDATE_URL: &str =
+    "https://raw.githubusercontent.com/myachinfedor/prosvet/main/latest.json";
+
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct Manifest {
     pub version: String,

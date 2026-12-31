@@ -2633,7 +2633,13 @@ impl Backend {
         crate::doh::init_meta_cache(&paths.data_dir);
         lists::ensure_user_files(&paths);
         let mut cfg = config::load(&paths.data_dir);
-        if cfg.migrate() {
+        let mut cfg_dirty = cfg.migrate();
+        // Вшиваем ссылку на манифест автообновления в старые конфиги с пустым update_url.
+        if cfg.update_url.trim().is_empty() {
+            cfg.update_url = crate::update::DEFAULT_UPDATE_URL.into();
+            cfg_dirty = true;
+        }
+        if cfg_dirty {
             let _ = config::save(&paths.data_dir, &cfg);
         }
         let (library, library_errors) = strategies::load_library(&paths, cfg.game_filter);
