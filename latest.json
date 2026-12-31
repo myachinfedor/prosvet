@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.6",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.6/Prosvet.exe",
-    "sha256":  "ea49068f937109a56f3b3fa4ba628769c0bc259235c30151724ce385f19aa3ee",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.6/Prosvet-cli.exe",
-    "sha256_cli":  "041f3ea3c874b7975320c57b9d84f5a790898b9e2f7b22db551c5f81a7b6668f",
-    "notes":  "Prosvet 1.0.6: auto Cloudflare WARP for Apex Legends (only while r5apex.exe runs, if WARP installed)"
+    "version":  "1.0.7",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.7/Prosvet.exe",
+    "sha256":  "f6a7d5aaf13ccc57c756cbb974114214feeb211737c4778769a80e75776006f9",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.7/Prosvet-cli.exe",
+    "sha256_cli":  "4201fdfd41598c6f1e6dffc5e536c83c0146a4124fe79ae84290befabcb80445",
+    "notes":  "Prosvet 1.0.7: built-in Cloudflare WARP (WireGuard) for Apex/EA traffic only with fail-open, no external WARP app required"
 }

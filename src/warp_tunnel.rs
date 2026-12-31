@@ -1,0 +1,777 @@
+//! Встроенный Cloudflare WARP (WireGuard) для Apex Legends.
+//!
+//! Без установленного клиента 1.1.1.1: регистрируем бесплатное WARP-устройство
+//! через API Cloudflare, поднимаем WireGuard-туннель (`boringtun`) и заворачиваем
+//! в него только трафик процессов Apex/EA. Работает внутри native-движка поверх
+//! уже открытого WinDivert-хэндла (без TUN-драйвера и без изменения адаптеров,
+//! маршрутов и системного DNS).
+//!
+//! Fail-open: если рукопожатие WARP не завершилось за 8 с (или пропал ответ),
+//! туннель отключается и трафик Apex идёт напрямую — остальные приложения не
+//! затрагиваются.
+
+use crate::desync::recompute_checksums;
+use crate::procs::ProcInfo;
+use crate::util;
+use crate::windivert::Handle;
+use base64::Engine as _;
+use boringtun::noise::errors::WireGuardError;
+use boringtun::noise::{Tunn, TunnResult};
+use boringtun::x25519::{PublicKey, StaticSecret};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const WARP_API: &str = "https://api.cloudflareclient.com/v0a5641/reg";
+const WARP_UA: &str = "1.1.1.1/6.38.9-5641 (Android 16.0.0)";
+const WARP_CLIENT_VERSION: &str = "a-6.38.9-5641";
+const CONFIG_FILE: &str = "warp_config.json";
+const MSS_CLAMP: u16 = 1240;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+const DEAD_TIMEOUT: Duration = Duration::from_secs(25);
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct WarpConfig {
+    pub private_key: String,
+    pub peer_public_key: String,
+    pub endpoint: String,
+    pub address_v4: String,
+    pub reserved: Vec<u8>,
+    pub client_id: String,
+    pub device_id: String,
+    pub token: String,
+    pub created: u64,
+}
+
+pub fn config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(CONFIG_FILE)
+}
+
+pub fn load_config(data_dir: &Path) -> Option<WarpConfig> {
+    let text = std::fs::read_to_string(config_path(data_dir)).ok()?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+fn b64_encode(b: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(s.trim())
+        .ok()
+}
+
+fn random_private_key() -> Result<[u8; 32], String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut k = [0u8; 32];
+    rng.fill(&mut k).map_err(|_| "нет доступа к RNG".to_string())?;
+    k[0] &= 248;
+    k[31] = (k[31] & 127) | 64;
+    Ok(k)
+}
+
+fn parse_endpoint(peer: &serde_json::Value) -> String {
+    let ep = &peer["endpoint"];
+    let ports = ep["ports"].as_array();
+    let port = ports
+        .and_then(|p| p.first())
+        .and_then(|v| v.as_u64())
+        .unwrap_or(2408) as u16;
+    let host = ep["host"].as_str().unwrap_or("");
+    if !host.is_empty() {
+        if let Some((h, p)) = host.rsplit_once(':') {
+            if p.parse::<u16>().ok().filter(|x| *x != 0).is_some() {
+                return format!("{}:{}", h, p);
+            }
+            return format!("{}:{}", h, port);
+        }
+        return format!("{}:{}", host, port);
+    }
+    let v4 = ep["v4"].as_str().unwrap_or("");
+    let h = v4.split(':').next().unwrap_or("");
+    format!("{}:{}", h, port)
+}
+
+/// Зарегистрировать новый бесплатный WARP-девайс и сохранить конфиг.
+pub fn register(data_dir: &Path) -> Result<WarpConfig, String> {
+    let priv_bytes = random_private_key()?;
+    let secret = StaticSecret::from(priv_bytes);
+    let public = PublicKey::from(&secret);
+    let key_b64 = b64_encode(public.as_bytes());
+    let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let body = serde_json::json!({
+        "fcm_token": "",
+        "install_id": "",
+        "key": key_b64,
+        "locale": "en_US",
+        "model": "PC",
+        "tos": ts,
+        "serial_number": "",
+        "os_version": "16.0.0",
+        "key_type": "curve25519",
+        "tunnel_type": "wireguard",
+    });
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(25))
+        .user_agent(WARP_UA)
+        .build();
+    let resp = agent
+        .post(WARP_API)
+        .set("CF-Client-Version", WARP_CLIENT_VERSION)
+        .set("Content-Type", "application/json; charset=UTF-8")
+        .set("Accept", "application/json")
+        .send_string(&body.to_string())
+        .map_err(|e| format!("WARP API: {}", e))?;
+    let text = resp.into_string().map_err(|e| e.to_string())?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("WARP API JSON: {}", e))?;
+    let cfg_obj = &v["config"];
+    let peer = cfg_obj["peers"]
+        .as_array()
+        .and_then(|a| a.first())
+        .ok_or_else(|| "WARP API: нет peer".to_string())?;
+    let peer_public = peer["public_key"]
+        .as_str()
+        .ok_or_else(|| "WARP API: нет public_key".to_string())?
+        .to_string();
+    let endpoint = parse_endpoint(peer);
+    let address_v4 = cfg_obj["interface"]["addresses"]["v4"]
+        .as_str()
+        .unwrap_or("172.16.0.2")
+        .to_string();
+    let client_id = cfg_obj["client_id"].as_str().unwrap_or("").to_string();
+    let mut reserved = b64_decode(&client_id).unwrap_or_default();
+    reserved.resize(3, 0);
+    reserved.truncate(3);
+    let token = v["token"].as_str().unwrap_or("").to_string();
+    let device_id = v["id"].as_str().unwrap_or("").to_string();
+    let cfg = WarpConfig {
+        private_key: b64_encode(&priv_bytes),
+        peer_public_key: peer_public,
+        endpoint,
+        address_v4,
+        reserved,
+        client_id,
+        device_id,
+        token,
+        created: util::now_unix(),
+    };
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    std::fs::write(config_path(data_dir), json).map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+pub fn load_or_register(data_dir: &Path) -> Result<WarpConfig, String> {
+    if let Some(c) = load_config(data_dir) {
+        if !c.private_key.is_empty()
+            && !c.peer_public_key.is_empty()
+            && !c.endpoint.is_empty()
+            && !c.address_v4.is_empty()
+            && b64_decode(&c.private_key).map(|k| k.len() == 32).unwrap_or(false)
+            && b64_decode(&c.peer_public_key).map(|k| k.len() == 32).unwrap_or(false)
+        {
+            return Ok(c);
+        }
+    }
+    register(data_dir)
+}
+
+/// Процессы Apex Legends / EA App / Easy Anti-Cheat, чей трафик заворачивается
+/// в WARP. Остальные процессы не затрагиваются.
+pub fn is_apex_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "r5apex.exe" | "r5apex_dx12.exe" | "r5apex_d3d12.exe"
+    )
+}
+
+pub fn is_target_process(info: &ProcInfo) -> bool {
+    let exe = info.exe_lower();
+    if is_apex_exe(&exe)
+        || matches!(
+            exe.as_str(),
+            "origin.exe"
+                | "eadesktop.exe"
+                | "eabackgroundservice.exe"
+                | "ealauncher.exe"
+                | "eawebviewhost.exe"
+                | "eacefsubprocess.exe"
+                | "start_protected_game.exe"
+        )
+        || exe.starts_with("easyanticheat")
+    {
+        return true;
+    }
+    if let Some(p) = info.path.as_deref() {
+        let l = p.to_ascii_lowercase();
+        if l.contains("\\apex legends\\")
+            || l.contains("\\electronic arts\\")
+            || l.contains("\\origin games\\")
+            || l.contains("\\ea games\\")
+            || l.contains("\\easyanticheat\\")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct NatKey {
+    proto: u8,
+    local_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+}
+
+struct NatEntry {
+    local_ip: Ipv4Addr,
+    seen: Instant,
+}
+
+fn read_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([b[off], b[off + 1]])
+}
+
+fn tcp_ports(pkt: &[u8], l4: usize) -> Option<(u16, u16)> {
+    if pkt.len() < l4 + 20 {
+        return None;
+    }
+    Some((read_u16(pkt, l4), read_u16(pkt, l4 + 2)))
+}
+
+fn udp_ports(pkt: &[u8], l4: usize) -> Option<(u16, u16)> {
+    if pkt.len() < l4 + 8 {
+        return None;
+    }
+    Some((read_u16(pkt, l4), read_u16(pkt, l4 + 2)))
+}
+
+fn is_direct_dst(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || o[0] >= 224
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+}
+
+/// Ограничить TCP MSS в SYN/SYN-ACK (kind=2,len=4).
+fn clamp_tcp_mss(pkt: &mut [u8], l4: usize, max_mss: u16) {
+    if pkt.len() < l4 + 20 {
+        return;
+    }
+    let doff = ((pkt[l4 + 12] >> 4) as usize) * 4;
+    if doff < 20 || l4 + doff > pkt.len() {
+        return;
+    }
+    let mut i = l4 + 20;
+    let end = l4 + doff;
+    while i < end {
+        let kind = pkt[i];
+        if kind == 0 {
+            break;
+        }
+        if kind == 1 {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= end {
+            break;
+        }
+        let len = pkt[i + 1] as usize;
+        if len < 2 || i + len > end {
+            break;
+        }
+        if kind == 2 && len == 4 {
+            let cur = read_u16(pkt, i + 2);
+            if cur > max_mss {
+                pkt[i + 2..i + 4].copy_from_slice(&max_mss.to_be_bytes());
+            }
+            return;
+        }
+        i += len;
+    }
+}
+
+fn resolve_endpoint(s: &str) -> Result<SocketAddr, String> {
+    if let Ok(a) = s.parse::<SocketAddr>() {
+        return Ok(a);
+    }
+    if let Ok(iter) = s.to_socket_addrs() {
+        if let Some(v4) = iter.filter(|a| a.is_ipv4()).next() {
+            return Ok(v4);
+        }
+    }
+    let port = s
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(2408);
+    for ip in ["162.159.192.1", "162.159.193.1", "162.159.195.1"] {
+        if let Ok(ip4) = ip.parse::<Ipv4Addr>() {
+            return Ok(SocketAddr::new(IpAddr::V4(ip4), port));
+        }
+    }
+    Err(format!("не удалось разрешить WARP endpoint {}", s))
+}
+
+fn decode_key32(s: &str, what: &str) -> Result<[u8; 32], String> {
+    let v = b64_decode(s).ok_or_else(|| format!("{}: bad base64", what))?;
+    if v.len() != 32 {
+        return Err(format!("{}: expected 32 bytes", what));
+    }
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&v);
+    Ok(k)
+}
+
+fn send_wg(sock: &UdpSocket, ep: SocketAddr, data: &mut [u8], reserved: [u8; 3]) {
+    // Cloudflare WARP ожидает reserved-байты из config.client_id в байтах 1..4
+    // WireGuard-заголовка.
+    if data.len() >= 4 && (1..=4).contains(&data[0]) {
+        data[1] = reserved[0];
+        data[2] = reserved[1];
+        data[3] = reserved[2];
+    }
+    let _ = sock.send_to(data, ep);
+}
+
+/// Встроенный WARP-туннель, живущий внутри native-движка.
+pub struct WarpTunnel {
+    tunn: Tunn,
+    outer: UdpSocket,
+    endpoint: SocketAddr,
+    endpoint_ip: IpAddr,
+    reserved: [u8; 3],
+    warp_ip: Ipv4Addr,
+    nat: HashMap<NatKey, NatEntry>,
+    wg_buf: Vec<u8>,
+    udp_buf: Vec<u8>,
+    ready: bool,
+    fail_open: bool,
+    fail_logged: bool,
+    first_tx: Option<Instant>,
+    last_tx: Option<Instant>,
+    last_rx: Option<Instant>,
+    last_timer: Instant,
+    last_prune: Instant,
+    last_parent: Instant,
+    parent_pid: Option<u32>,
+    pub tunneled_packets: u64,
+    pub inbound_packets: u64,
+}
+
+impl WarpTunnel {
+    /// Подготовить туннель по сохранённому `warp_config.json`; вернуть фильтр
+    /// WinDivert для широкого перехвата (все исходящие TCP/UDP, кроме нашего
+    /// собственного UDP-сокета к WARP).
+    pub fn start(data_dir: &Path) -> Result<(WarpTunnel, String), String> {
+        let cfg = load_config(data_dir).ok_or_else(|| "нет warp_config.json".to_string())?;
+        let priv_bytes = decode_key32(&cfg.private_key, "private_key")?;
+        let peer_bytes = decode_key32(&cfg.peer_public_key, "peer_public_key")?;
+        let secret = StaticSecret::from(priv_bytes);
+        let peer_pub = PublicKey::from(peer_bytes);
+        let warp_ip: Ipv4Addr = cfg
+            .address_v4
+            .trim()
+            .parse()
+            .map_err(|e| format!("address_v4: {}", e))?;
+        let mut reserved = [0u8; 3];
+        for (i, b) in cfg.reserved.iter().take(3).enumerate() {
+            reserved[i] = *b;
+        }
+        let endpoint = resolve_endpoint(&cfg.endpoint)?;
+        let outer = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind: {}", e))?;
+        outer
+            .set_nonblocking(true)
+            .map_err(|e| format!("udp nonblocking: {}", e))?;
+        let local_port = outer.local_addr().map_err(|e| e.to_string())?.port();
+        let filter = format!(
+            "outbound and (tcp.DstPort != 0 or (udp.DstPort != 0 and udp.SrcPort != {}))",
+            local_port
+        );
+        let mut idx_bytes = [0u8; 4];
+        {
+            use ring::rand::SecureRandom as _;
+            let _ = ring::rand::SystemRandom::new().fill(&mut idx_bytes);
+        }
+        let tunnel_index = (u32::from_le_bytes(idx_bytes) & 0xff_ffff).max(1);
+        let tunn = Tunn::new(secret, peer_pub, None, Some(25), tunnel_index, None);
+        let parent_pid = std::env::var("PROSVET_PARENT_PID")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let now = Instant::now();
+        println!(
+            "warp-tunnel: embedded start endpoint={} warp_ip={} mss={} udp_port={}",
+            endpoint, warp_ip, MSS_CLAMP, local_port
+        );
+        Ok((
+            WarpTunnel {
+                tunn,
+                outer,
+                endpoint,
+                endpoint_ip: endpoint.ip(),
+                reserved,
+                warp_ip,
+                nat: HashMap::new(),
+                wg_buf: vec![0u8; 65535],
+                udp_buf: vec![0u8; 65535],
+                ready: false,
+                fail_open: false,
+                fail_logged: false,
+                first_tx: None,
+                last_tx: None,
+                last_rx: None,
+                last_timer: now,
+                last_prune: now,
+                last_parent: now,
+                parent_pid,
+                tunneled_packets: 0,
+                inbound_packets: 0,
+            },
+            filter,
+        ))
+    }
+
+    pub fn fail_open(&self) -> bool {
+        self.fail_open
+    }
+
+    /// Завернуть исходящий IPv4-пакет целевого процесса в WARP. true — пакет
+    /// обработан туннелем (в сеть напрямую не отправлять); false — пропустить
+    /// как обычно (не наш протокол/адрес или fail-open).
+    pub fn route_outbound(&mut self, pkt: &mut [u8]) -> bool {
+        if self.fail_open || pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+            return false;
+        }
+        let total = read_u16(pkt, 2) as usize;
+        if total < 20 || total > pkt.len() {
+            return false;
+        }
+        let pkt = &mut pkt[..total];
+        if read_u16(pkt, 6) & 0x3fff != 0 {
+            return false;
+        }
+        let proto = pkt[9];
+        if proto != 6 && proto != 17 {
+            return false;
+        }
+        let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+        if ihl < 20 || ihl > total {
+            return false;
+        }
+        let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+        let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+        if dst_ip == self.warp_ip || is_direct_dst(dst_ip) {
+            return false;
+        }
+        let ports = if proto == 6 {
+            tcp_ports(pkt, ihl)
+        } else {
+            udp_ports(pkt, ihl)
+        };
+        let Some((sport, dport)) = ports else {
+            return false;
+        };
+        self.nat.insert(
+            NatKey {
+                proto,
+                local_port: sport,
+                remote_ip: dst_ip,
+                remote_port: dport,
+            },
+            NatEntry {
+                local_ip: src_ip,
+                seen: Instant::now(),
+            },
+        );
+        pkt[12..16].copy_from_slice(&self.warp_ip.octets());
+        if proto == 6 {
+            let flags = pkt[ihl + 13];
+            if flags & 0x02 != 0 && flags & 0x10 == 0 {
+                clamp_tcp_mss(pkt, ihl, MSS_CLAMP);
+            }
+        }
+        if recompute_checksums(pkt).is_none() {
+            return false;
+        }
+        let now = Instant::now();
+        if self.first_tx.is_none() {
+            self.first_tx = Some(now);
+        }
+        self.last_tx = Some(now);
+        let res = self.tunn.encapsulate(pkt, &mut self.wg_buf);
+        match res {
+            TunnResult::WriteToNetwork(data) => {
+                send_wg(&self.outer, self.endpoint, data, self.reserved);
+                self.tunneled_packets += 1;
+                true
+            }
+            TunnResult::Done => {
+                // пакет поставлен в очередь до завершения handshake
+                self.tunneled_packets += 1;
+                true
+            }
+            TunnResult::Err(e) => {
+                eprintln!("warp-tunnel: encapsulate: {:?}", e);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Прочитать ответы WARP, расшифровать и вернуть входящие пакеты в стек.
+    pub fn poll_inbound(&mut self, handle: &Handle) {
+        if self.fail_open {
+            return;
+        }
+        loop {
+            let n = match self.outer.recv_from(&mut self.udp_buf) {
+                Ok((n, src)) => {
+                    if src.ip() != self.endpoint_ip {
+                        continue;
+                    }
+                    n
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            };
+            let now = Instant::now();
+            self.last_rx = Some(now);
+            let mut flush = false;
+            match self
+                .tunn
+                .decapsulate(Some(self.endpoint_ip), &self.udp_buf[..n], &mut self.wg_buf)
+            {
+                TunnResult::WriteToNetwork(data) => {
+                    self.ready = true;
+                    send_wg(&self.outer, self.endpoint, data, self.reserved);
+                    flush = true;
+                }
+                TunnResult::WriteToTunnelV4(inner, _) => {
+                    self.ready = true;
+                    self.inbound_packets += 1;
+                    inject_inbound(inner, handle, &mut self.nat, self.warp_ip);
+                }
+                TunnResult::WriteToTunnelV6(_, _) => {
+                    self.ready = true;
+                }
+                TunnResult::Done => {
+                    self.ready = true;
+                }
+                TunnResult::Err(e) => {
+                    if !matches!(e, WireGuardError::IncorrectPacketLength) {
+                        eprintln!("warp-tunnel: decapsulate: {:?}", e);
+                    }
+                }
+            }
+            if flush {
+                loop {
+                    match self.tunn.decapsulate(None, &[], &mut self.wg_buf) {
+                        TunnResult::WriteToNetwork(data) => {
+                            send_wg(&self.outer, self.endpoint, data, self.reserved);
+                        }
+                        TunnResult::WriteToTunnelV4(inner, _) => {
+                            self.inbound_packets += 1;
+                            inject_inbound(inner, handle, &mut self.nat, self.warp_ip);
+                        }
+                        TunnResult::Done | TunnResult::Err(_) => break,
+                        TunnResult::WriteToTunnelV6(_, _) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Таймеры/keepalive/fail-open/сторож родителя. false — движку пора выйти.
+    pub fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        if !self.fail_open && self.last_timer.elapsed() >= Duration::from_millis(100) {
+            self.last_timer = now;
+            match self.tunn.update_timers(&mut self.wg_buf) {
+                TunnResult::WriteToNetwork(data) => {
+                    send_wg(&self.outer, self.endpoint, data, self.reserved);
+                }
+                TunnResult::Err(WireGuardError::ConnectionExpired) => {}
+                TunnResult::Err(_) => {}
+                _ => {}
+            }
+        }
+        if !self.fail_open {
+            let handshake_dead = self
+                .first_tx
+                .map(|t| !self.ready && t.elapsed() >= HANDSHAKE_TIMEOUT)
+                .unwrap_or(false);
+            let link_dead = match (self.last_tx, self.last_rx) {
+                (Some(tx), Some(rx)) => tx > rx && rx.elapsed() >= DEAD_TIMEOUT,
+                (Some(tx), None) => tx.elapsed() >= HANDSHAKE_TIMEOUT,
+                _ => false,
+            };
+            if handshake_dead || link_dead {
+                self.fail_open = true;
+                if !self.fail_logged {
+                    self.fail_logged = true;
+                    println!(
+                        "warp-tunnel: WARP no response (tunneled={}, inbound={}, ready={}) -> fail-open, Apex traffic goes direct",
+                        self.tunneled_packets, self.inbound_packets, self.ready
+                    );
+                }
+            }
+        }
+        if self.last_prune.elapsed() >= Duration::from_secs(30) {
+            self.last_prune = now;
+            self.nat.retain(|_, e| e.seen.elapsed() < Duration::from_secs(600));
+        }
+        if self.last_parent.elapsed() >= Duration::from_secs(1) {
+            self.last_parent = now;
+            if let Some(pid) = self.parent_pid {
+                if pid != 0 && !crate::procs::process_alive(pid) {
+                    println!("warp-tunnel: parent process exited, stopping engine");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn inject_inbound(
+    inner: &mut [u8],
+    handle: &Handle,
+    nat: &mut HashMap<NatKey, NatEntry>,
+    warp_ip: Ipv4Addr,
+) {
+    if inner.len() < 20 || (inner[0] >> 4) != 4 {
+        return;
+    }
+    let total = read_u16(inner, 2) as usize;
+    if total < 20 || total > inner.len() {
+        return;
+    }
+    let pkt = &mut inner[..total];
+    let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+    if dst_ip != warp_ip {
+        return;
+    }
+    let proto = pkt[9];
+    if proto != 6 && proto != 17 {
+        return;
+    }
+    let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || ihl > total {
+        return;
+    }
+    let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+    let ports = if proto == 6 {
+        tcp_ports(pkt, ihl)
+    } else {
+        udp_ports(pkt, ihl)
+    };
+    let Some((remote_port, local_port)) = ports else {
+        return;
+    };
+    let key = NatKey {
+        proto,
+        local_port,
+        remote_ip: src_ip,
+        remote_port,
+    };
+    let Some(entry) = nat.get(&key) else {
+        return;
+    };
+    let local_ip = entry.local_ip;
+    pkt[16..20].copy_from_slice(&local_ip.octets());
+    if proto == 6 && pkt.len() >= ihl + 20 {
+        let flags = pkt[ihl + 13];
+        if flags & 0x12 == 0x12 {
+            clamp_tcp_mss(pkt, ihl, MSS_CLAMP);
+        }
+    }
+    if recompute_checksums(pkt).is_some() {
+        let _ = handle.send_inbound(pkt);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(name: &str, path: Option<&str>) -> ProcInfo {
+        ProcInfo {
+            pid: 1,
+            name: name.to_string(),
+            path: path.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn endpoint_parsing_variants() {
+        let peer = serde_json::json!({
+            "endpoint": {"host": "engage.cloudflareclient.com:2408", "v4": "162.159.192.3:0", "ports": [2408, 500]}
+        });
+        assert_eq!(parse_endpoint(&peer), "engage.cloudflareclient.com:2408");
+        let peer2 = serde_json::json!({
+            "endpoint": {"v4": "162.159.192.3:0", "ports": [500]}
+        });
+        assert_eq!(parse_endpoint(&peer2), "162.159.192.3:500");
+    }
+
+    #[test]
+    fn key_roundtrip() {
+        let k = random_private_key().unwrap();
+        assert_eq!(b64_decode(&b64_encode(&k)).unwrap(), k.to_vec());
+    }
+
+    #[test]
+    fn target_processes_are_detected() {
+        assert!(is_target_process(&proc("r5apex.exe", None)));
+        assert!(is_target_process(&proc("r5apex_dx12.exe", None)));
+        assert!(is_target_process(&proc(
+            "EADesktop.exe",
+            Some(r"C:\Program Files\Electronic Arts\EA Desktop\EADesktop.exe")
+        )));
+        assert!(is_target_process(&proc(
+            "launcher.exe",
+            Some(r"C:\Program Files\EA Games\Apex Legends\launcher.exe")
+        )));
+        assert!(!is_target_process(&proc(
+            "chrome.exe",
+            Some(r"C:\Program Files\Google\Chrome\chrome.exe")
+        )));
+        assert!(!is_target_process(&proc("telegram.exe", None)));
+    }
+
+    #[test]
+    fn direct_dests_are_not_tunneled() {
+        assert!(is_direct_dst(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(is_direct_dst(Ipv4Addr::new(192, 168, 0, 1)));
+        assert!(is_direct_dst(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(is_direct_dst(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(!is_direct_dst(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!is_direct_dst(Ipv4Addr::new(162, 159, 192, 1)));
+    }
+
+    #[test]
+    fn tcp_mss_clamped() {
+        let mut pkt = vec![0u8; 44];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&44u16.to_be_bytes());
+        pkt[9] = 6;
+        let l4 = 20;
+        pkt[l4 + 12] = 0x60; // doff=6 (24 bytes: 20 + MSS option 4)
+        pkt[l4 + 13] = 0x02; // SYN
+        pkt[l4 + 20] = 2;
+        pkt[l4 + 21] = 4;
+        pkt[l4 + 22..l4 + 24].copy_from_slice(&1460u16.to_be_bytes());
+        clamp_tcp_mss(&mut pkt, l4, 1240);
+        assert_eq!(read_u16(&pkt, l4 + 22), 1240);
+    }
+}

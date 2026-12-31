@@ -554,6 +554,15 @@ pub fn fmt_t(template: &'static str, args: &[String]) -> String {
         "Установите Cloudflare WARP (1.1.1.1), чтобы Apex Legends работал через WARP" => "Install Cloudflare WARP (1.1.1.1) so Apex Legends can connect through WARP",
         "WARP подключён на время игры — Apex Legends сможет подключиться к серверам EA" => "WARP connected for the game — Apex Legends can reach EA servers",
         "Игра закрыта — WARP отключён, остальные приложения работают как обычно" => "Game closed — WARP disconnected, other apps work as usual",
+        "Встроенный WARP для Apex Legends" => "Built-in WARP for Apex Legends",
+        "При запуске Apex Legends поднимать встроенный WireGuard-туннель Cloudflare WARP только для трафика Apex/EA; остальные приложения не затрагиваются. При недоступности WARP туннель сам отключается (fail-open)." => "When Apex Legends starts, bring up the built-in Cloudflare WARP WireGuard tunnel for Apex/EA traffic only; other apps are unaffected. If WARP is unreachable the tunnel fails open automatically.",
+        "Встроенный WARP для Apex включён" => "Built-in WARP for Apex enabled",
+        "Встроенный WARP для Apex выключен" => "Built-in WARP for Apex disabled",
+        "Не удалось подготовить встроенный WARP" => "Failed to prepare built-in WARP",
+        "WireGuard-туннель активен только для процессов Apex/EA; остальные приложения не затрагиваются" => "WireGuard tunnel is active only for Apex/EA processes; other apps are unaffected",
+        "Туннель остановлен; трафик снова идёт через обычный обход" => "Tunnel stopped; traffic goes through the normal bypass again",
+        "Встроенный WARP доступен только в native-режиме" => "Built-in WARP is available in native mode only",
+        "Переключите движок на native в настройках, чтобы Apex Legends работал через встроенный WARP" => "Switch the engine to native in Settings so Apex Legends can use built-in WARP",
         other => other,
         }
     };

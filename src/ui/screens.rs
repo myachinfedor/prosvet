@@ -2236,8 +2236,8 @@ impl App {
             setting_row(
                 ui,
                 &p,
-                crate::i18n::t("WARP для Apex Legends"),
-                crate::i18n::t("Автоматически включать Cloudflare WARP (1.1.1.1) при запуске Apex Legends и выключать после выхода. Нужен установленный WARP (warp-cli.exe); остальные приложения не затрагиваются."),
+                crate::i18n::t("Встроенный WARP для Apex Legends"),
+                crate::i18n::t("При запуске Apex Legends поднимать встроенный WireGuard-туннель Cloudflare WARP только для трафика Apex/EA; остальные приложения не затрагиваются. При недоступности WARP туннель сам отключается (fail-open)."),
                 |ui| {
                     if switch(ui, &p, &mut aw) {}
                 },

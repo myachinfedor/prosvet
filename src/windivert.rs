@@ -126,6 +126,17 @@ impl Handle {
     }
 
     /// Отправить (изменённый) пакет обратно в сеть с тем же WINDIVERT_ADDRESS.
+    /// Инжектировать входящий IPv4-пакет (как будто он пришёл из сети).
+    /// Контрольные суммы уже посчитаны; флаги валидности выставляем.
+    pub fn send_inbound(&self, packet: &[u8]) -> Result<(), String> {
+        let mut addr = [0u8; 128];
+        // WINDIVERT_ADDRESS offset 8: Layer=NETWORK(0), Outbound=0, IPv6=0,
+        // IPChecksum/TCPChecksum/UDPChecksum = 1.
+        let flags: u32 = (1 << 21) | (1 << 22) | (1 << 23);
+        addr[8..12].copy_from_slice(&flags.to_le_bytes());
+        self.send(packet, &addr)
+    }
+
     pub fn send(&self, packet: &[u8], addr: &[u8; 128]) -> Result<(), String> {
         let mut len = 0u32;
         let ok = unsafe {

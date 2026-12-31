@@ -301,6 +301,7 @@ enum Cmd {
     ListsDone(Result<ListStats, String>),
     ReloadLists,
     PushEvent(u8, String, String),
+    SetApexTunnel(bool),
     Shutdown,
 }
 
@@ -329,6 +330,7 @@ fn spawn_native(
     group_profiles: &str,
     strategy_file: Option<&str>,
     group_strategies: &str,
+    apex_tunnel: bool,
 ) -> Result<Child, String> {
     let exe = paths.exe_dir.join("Prosvet-cli.exe");
     if !exe.exists() {
@@ -352,6 +354,8 @@ fn spawn_native(
             "PROSVET_META_PROFILE_FILE",
             paths.data_dir.join("meta_profile.txt"),
         )
+        .env("PROSVET_DATA", &paths.data_dir)
+        .env("PROSVET_PARENT_PID", std::process::id().to_string())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(out))
         .stderr(std::process::Stdio::from(err))
@@ -382,6 +386,11 @@ fn spawn_native(
     } else {
         cmd.env("PROSVET_GROUP_STRATEGIES", group_strategies);
     }
+    if apex_tunnel {
+        cmd.env("PROSVET_APEX_TUNNEL", "1");
+    } else {
+        cmd.env_remove("PROSVET_APEX_TUNNEL");
+    }
     cmd.spawn()
         .map_err(|e| crate::i18n::fmt_t("native-режим: {}", &[e.to_string()]))
 }
@@ -396,6 +405,7 @@ struct EngineCtl {
     started: Option<Instant>,
     paused_apps: Vec<String>,
     log_path: PathBuf,
+    apex_tunnel: bool,
 }
 
 fn service_key(m: &std::collections::BTreeMap<String, String>) -> String {
@@ -583,6 +593,7 @@ fn do_start(
             "",
             Some(&strat.file),
             &group_strat_env,
+            ctl.apex_tunnel,
         )
     } else {
         spawn_engine(
@@ -1667,6 +1678,7 @@ fn run_native_autopilot(
             "",
             Some(&strat.file),
             "",
+            false,
         ) {
             Ok(mut child) => {
                 std::thread::sleep(Duration::from_millis(800));
@@ -1910,6 +1922,7 @@ fn controller_loop(
         started: None,
         paused_apps: Vec::new(),
         log_path,
+        apex_tunnel: false,
     };
 
     let health_secs: u64 = std::env::var("PROSVET_HEALTH_SEC")
@@ -2617,6 +2630,16 @@ fn controller_loop(
                 Cmd::PushEvent(kind, title, detail) => {
                     push_event_raw(&snap, kind, &title, &detail);
                 }
+                Cmd::SetApexTunnel(on) => {
+                    if ctl.apex_tunnel != on {
+                        ctl.apex_tunnel = on;
+                        if ctl.child.is_some() && ctl.native {
+                            stop_child(&mut ctl);
+                            ctl.paused_apps.clear();
+                            do_start(&mut ctl, &paths, &cfg, &snap, &library);
+                        }
+                    }
+                }
                 Cmd::Shutdown => break 'outer,
             }
         }
@@ -2752,20 +2775,17 @@ impl Backend {
             let (p, c, s) = (paths.clone(), cfg.clone(), snap.clone());
             std::thread::spawn(move || controller_loop(p, c, s, rx, tx_work, shutdown_done_work))
         };
-        // process monitor + авто-WARP для Apex Legends
+        // process monitor + встроенный WARP для Apex Legends (WireGuard внутри
+        // native-движка, только трафик Apex/EA, fail-open)
         {
-            let (tx2, c2) = (tx.clone(), cfg.clone());
-            let warp_marker = paths.data_dir.join("warp_auto.flag");
+            let (tx2, c2, s2) = (tx.clone(), cfg.clone(), snap.clone());
+            let data_dir = paths.data_dir.clone();
             std::thread::spawn(move || {
-                // Если прошлый запуск упал с включённым нами WARP — вернуть как было.
-                if warp_marker.exists() {
-                    let _ = crate::warp::disconnect();
-                    let _ = std::fs::remove_file(&warp_marker);
-                }
-                let mut warp_auto = false;
-                let mut warp_next_check = Instant::now();
-                let mut warp_fail_notified = false;
-                let mut warp_nomissing_notified = false;
+                let _ = std::fs::remove_file(data_dir.join("warp_auto.flag"));
+                let mut tunnel_on = false;
+                let mut next_try = Instant::now();
+                let mut fail_notified = false;
+                let mut non_native_notified = false;
                 loop {
                     let c = c2.lock().map(|g| g.clone()).unwrap_or_default();
                     let procs = procs::enumerate_processes();
@@ -2773,109 +2793,70 @@ impl Backend {
                     if tx2.send(Cmd::ShieldUpdate(hits)).is_err() {
                         break;
                     }
-                    if !c.apex_warp {
-                        if warp_auto {
-                            let _ = crate::warp::disconnect();
-                            let _ = std::fs::remove_file(&warp_marker);
-                            warp_auto = false;
-                            let _ = tx2.send(Cmd::PushEvent(
-                                1,
-                                crate::i18n::t("WARP для Apex выключен").into(),
-                                crate::i18n::t("Игра закрыта — WARP отключён, остальные приложения работают как обычно").into(),
-                            ));
-                        }
-                        warp_fail_notified = false;
-                        warp_nomissing_notified = false;
-                    } else {
-                        let apex = procs.iter().any(|p| crate::warp::is_apex_exe(&p.exe_lower()));
-                        if apex {
-                            if crate::warp::find_cli().is_none() {
-                                if !warp_nomissing_notified {
+                    let apex = procs
+                        .iter()
+                        .any(|p| crate::warp_tunnel::is_apex_exe(&p.exe_lower()));
+                    let active = s2
+                        .lock()
+                        .map(|s| s.status.is_active())
+                        .unwrap_or(false);
+                    let native_mode = c.engine_mode == "native";
+                    let want = apex && c.apex_warp && active && native_mode;
+                    if want {
+                        if !tunnel_on && Instant::now() >= next_try {
+                            match crate::warp_tunnel::load_or_register(&data_dir) {
+                                Ok(_) => {
+                                    let _ = tx2.send(Cmd::SetApexTunnel(true));
+                                    tunnel_on = true;
+                                    fail_notified = false;
                                     let _ = tx2.send(Cmd::PushEvent(
-                                        2,
-                                        crate::i18n::t("WARP не найден").into(),
-                                        crate::i18n::t("Установите Cloudflare WARP (1.1.1.1), чтобы Apex Legends работал через WARP").into(),
+                                        1,
+                                        crate::i18n::t("Встроенный WARP для Apex включён").into(),
+                                        crate::i18n::t("WireGuard-туннель активен только для процессов Apex/EA; остальные приложения не затрагиваются").into(),
                                     ));
-                                    warp_nomissing_notified = true;
                                 }
-                            } else {
-                                warp_nomissing_notified = false;
-                                if Instant::now() >= warp_next_check {
-                                    if warp_auto {
-                                        if !matches!(
-                                            crate::warp::status(),
-                                            crate::warp::WarpStatus::Connected
-                                                | crate::warp::WarpStatus::Connecting
-                                        ) {
-                                            if let Err(e) = crate::warp::connect() {
-                                                if !warp_fail_notified {
-                                                    let _ = tx2.send(Cmd::PushEvent(
-                                                        3,
-                                                        crate::i18n::t("Не удалось включить WARP для Apex").into(),
-                                                        e,
-                                                    ));
-                                                    warp_fail_notified = true;
-                                                }
-                                            }
-                                        }
-                                        warp_next_check = Instant::now() + Duration::from_secs(10);
-                                    } else {
-                                        // Уже включён пользователем — не трогаем и не выключаем после игры.
-                                        if matches!(
-                                            crate::warp::status(),
-                                            crate::warp::WarpStatus::Connected
-                                                | crate::warp::WarpStatus::Connecting
-                                        ) {
-                                            warp_next_check = Instant::now() + Duration::from_secs(10);
-                                        } else {
-                                            match crate::warp::connect() {
-                                                Ok(_) => {
-                                                    warp_auto = true;
-                                                    let _ = std::fs::write(&warp_marker, "1");
-                                                    warp_fail_notified = false;
-                                                    let _ = tx2.send(Cmd::PushEvent(
-                                                        1,
-                                                        crate::i18n::t("WARP для Apex включён").into(),
-                                                        crate::i18n::t("WARP подключён на время игры — Apex Legends сможет подключиться к серверам EA").into(),
-                                                    ));
-                                                }
-                                                Err(e) => {
-                                                    if !warp_fail_notified {
-                                                        let _ = tx2.send(Cmd::PushEvent(
-                                                            3,
-                                                            crate::i18n::t("Не удалось включить WARP для Apex").into(),
-                                                            e,
-                                                        ));
-                                                        warp_fail_notified = true;
-                                                    }
-                                                }
-                                            }
-                                            warp_next_check = Instant::now() + Duration::from_secs(15);
-                                        }
+                                Err(e) => {
+                                    if !fail_notified {
+                                        let _ = tx2.send(Cmd::PushEvent(
+                                            3,
+                                            crate::i18n::t("Не удалось подготовить встроенный WARP").into(),
+                                            e,
+                                        ));
+                                        fail_notified = true;
                                     }
+                                    next_try = Instant::now() + Duration::from_secs(15);
                                 }
+                            }
+                        }
+                    } else {
+                        fail_notified = false;
+                        if apex && c.apex_warp && active && !native_mode {
+                            if !non_native_notified {
+                                let _ = tx2.send(Cmd::PushEvent(
+                                    2,
+                                    crate::i18n::t("Встроенный WARP доступен только в native-режиме").into(),
+                                    crate::i18n::t("Переключите движок на native в настройках, чтобы Apex Legends работал через встроенный WARP").into(),
+                                ));
+                                non_native_notified = true;
                             }
                         } else {
-                            warp_nomissing_notified = false;
-                            warp_fail_notified = false;
-                            if warp_auto {
-                                let _ = crate::warp::disconnect();
-                                let _ = std::fs::remove_file(&warp_marker);
-                                warp_auto = false;
-                                let _ = tx2.send(Cmd::PushEvent(
-                                    1,
-                                    crate::i18n::t("WARP для Apex выключен").into(),
-                                    crate::i18n::t("Игра закрыта — WARP отключён, остальные приложения работают как обычно").into(),
-                                ));
-                            }
-                            warp_next_check = Instant::now();
+                            non_native_notified = false;
                         }
+                        if tunnel_on {
+                            let _ = tx2.send(Cmd::SetApexTunnel(false));
+                            tunnel_on = false;
+                            let _ = tx2.send(Cmd::PushEvent(
+                                1,
+                                crate::i18n::t("Встроенный WARP для Apex выключен").into(),
+                                crate::i18n::t("Туннель остановлен; трафик снова идёт через обычный обход").into(),
+                            ));
+                        }
+                        next_try = Instant::now();
                     }
                     std::thread::sleep(Duration::from_millis(1000));
                 }
             });
-        }
-        // lists auto-update at startup when stale (> 6h)
+        }        // lists auto-update at startup when stale (> 6h)
         let due = {
             let c = cfg.lock().unwrap();
             c.lists_auto_update

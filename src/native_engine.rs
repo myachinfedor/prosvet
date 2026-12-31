@@ -184,7 +184,40 @@ pub fn run_intercept(
     use crate::flow::FlowTable;
     use crate::planner::{flow_key_of, plan_packet, PacketCtx, Plan};
     use std::collections::HashMap;
-    let handle = Handle::open(dll, filter, 0)?;
+    // Режим встроенного WARP для Apex Legends: broad-фильтр + тот же хэндл,
+    // трафик целевых процессов уходит в туннель, остальные пакеты идут через
+    // обычный DPI-планировщик ниже.
+    let tunnel_mode = std::env::var("PROSVET_APEX_TUNNEL")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let mut warp: Option<crate::warp_tunnel::WarpTunnel> = None;
+    let mut tunnel_filter: Option<String> = None;
+    if tunnel_mode {
+        let data_dir = std::env::var_os("PROSVET_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("APPDATA")
+                    .map(|a| std::path::PathBuf::from(a).join("Prosvet"))
+            });
+        if let Some(dir) = data_dir {
+            match crate::warp_tunnel::WarpTunnel::start(&dir) {
+                Ok((w, f)) => {
+                    tunnel_filter = Some(f);
+                    warp = Some(w);
+                }
+                Err(e) => {
+                    println!("warp-tunnel: init failed: {} -> normal mode", e);
+                }
+            }
+        } else {
+            println!("warp-tunnel: data dir not set -> normal mode");
+        }
+    }
+    let open_filter = tunnel_filter.as_deref().unwrap_or(filter);
+    let handle = Handle::open(dll, open_filter, 0)?;
+    if warp.is_some() {
+        handle.set_recv_timeout(2);
+    }
     let mut table = FlowTable::new(16384, 120_000);
     let mut stats = InterceptStats::default();
     let mut buf = vec![0u8; 65535];
@@ -245,18 +278,82 @@ pub fn run_intercept(
     let mut proc_cache: HashMap<u32, (Option<crate::procs::ProcInfo>, u64)> = HashMap::new();
     let mut last_report_ms: u64 = 0;
     loop {
+        if let Some(w) = warp.as_mut() {
+            w.poll_inbound(&handle);
+            if !w.tick() {
+                break;
+            }
+        }
         let n = match handle.recv_with_addr(&mut buf, &mut addr) {
             Ok(n) => n,
+            Err(_) if warp.is_some() => continue,
             Err(e) if e.contains("код 232") => break,
             Err(e) => return Err(e),
         };
-        let pkt = &buf[..n];
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         stats.packets += 1;
 
+        // Встроенный WARP: только трафик процессов Apex/EA. Если handshake не
+        // прошёл — fail_open, и пакет обрабатывается обычным путём ниже.
+        if let Some(w) = warp.as_mut() {
+            if !w.fail_open() {
+                if let Some(key) = flow_key_of(&buf[..n]) {
+                    let ck = ((key.proto as u32) << 16) | key.sport as u32;
+                    let fresh = proc_cache
+                        .get(&ck)
+                        .filter(|(_, t)| now_ms.saturating_sub(*t) < 30_000)
+                        .map(|(p, _)| p.clone());
+                    let proc_info = match fresh {
+                        Some(p) => p,
+                        None => {
+                            let p = if key.proto == 6 {
+                                crate::procs::tcp_owner_proc(key.sport, key.dport)
+                            } else {
+                                crate::procs::udp_owner_proc(key.sport)
+                            };
+                            if proc_cache.len() > 2048 {
+                                proc_cache.clear();
+                            }
+                            proc_cache.insert(ck, (p.clone(), now_ms));
+                            p
+                        }
+                    };
+                    let target = proc_info
+                        .as_ref()
+                        .map(crate::warp_tunnel::is_target_process)
+                        .unwrap_or(false);
+                    if target {
+                        if key.dst.is_ipv6() {
+                            // Целевой процесс ходит по IPv6 — не пускаем его
+                            // мимо WARP, приложение быстро откатится на IPv4.
+                            stats.passed += 1;
+                            if stats.packets % 50 == 0
+                                || now_ms.saturating_sub(last_report_ms) >= 1500
+                            {
+                                last_report_ms = now_ms;
+                                progress(&stats);
+                            }
+                            continue;
+                        }
+                        if w.route_outbound(&mut buf[..n]) {
+                            stats.passed += 1;
+                            if stats.packets % 50 == 0
+                                || now_ms.saturating_sub(last_report_ms) >= 1500
+                            {
+                                last_report_ms = now_ms;
+                                progress(&stats);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let pkt = &buf[..n];
         let plan = if let Some(key) = flow_key_of(pkt) {
             // Быстрый путь: поток уже обработан/пропущен — не парсим и не ищем процесс.
             if table.get(&key).map(|e| e.desync_done).unwrap_or(false) {

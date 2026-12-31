@@ -1,6 +1,6 @@
 [package]
 name = "prosvet"
-version = "1.0.6"
+version = "1.0.7"
 edition = "2021"
 description = "Prosvet ??? DPI bypass helper for Windows 10/11"
 license = "MIT"
@@ -41,6 +41,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tray-icon = { version = "0.27", default-features = false }
 raw-window-handle = "0.6"
 window-vibrancy = "0.8"
+boringtun = "0.7"
+base64 = "0.22"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 # Встроенный Telegram MTProto → WebSocket прокси (MIT, flowseal/tg-ws-proxy).

@@ -20,6 +20,21 @@ fn paths_with_runtime(rt: &str) -> Paths {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
+    if cmd == "warp-reg" {
+        let dir = args.get(1).map(PathBuf::from).unwrap_or_else(|| {
+            std::env::var_os("PROSVET_DATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("prosvet-warp"))
+        });
+        match prosvet::warp_tunnel::load_or_register(&dir) {
+            Ok(c) => println!(
+                "warp config: endpoint={} addr={} reserved={:?} device={}",
+                c.endpoint, c.address_v4, c.reserved, c.device_id
+            ),
+            Err(e) => println!("warp reg error: {}", e),
+        }
+        return;
+    }
     match cmd {
         "parse" | "args" | "try" | "stats" | "update" | "add" | "shields" | "sniff" | "intercept" => {
             let rt = args.get(1).cloned().unwrap_or_else(|| {
