@@ -1,0 +1,6 @@
+# built-in domains (SoundCloud etc.), managed by Prosvet
+soundcloud.com
+sndcdn.com
+snd.sc
+sndimg.com
+soundcloud.app.goo.gl

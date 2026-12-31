@@ -1,0 +1,8 @@
+<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><title>BBC</title>
+<rect x="1" y="4" width="7" height="16" rx="1.6" fill="#F2F4F8"/>
+<rect x="8.5" y="4" width="7" height="16" rx="1.6" fill="#F2F4F8"/>
+<rect x="16" y="4" width="7" height="16" rx="1.6" fill="#F2F4F8"/>
+<path d="M3.2 7.5 V16.5 M3.2 7.5 H4.7 A2.15 2.15 0 0 1 4.7 11.8 H3.2 M3.2 11.8 H5 A2.1 2.1 0 0 1 5 16.5 H3.2" fill="none" stroke="#0F1420" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M10.7 7.5 V16.5 M10.7 7.5 H12.2 A2.15 2.15 0 0 1 12.2 11.8 H10.7 M10.7 11.8 H12.5 A2.1 2.1 0 0 1 12.5 16.5 H10.7" fill="none" stroke="#0F1420" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M20.6 9.6 A3.2 3.2 0 1 0 20.6 14.4" fill="none" stroke="#0F1420" stroke-width="1.45" stroke-linecap="round"/>
+</svg>

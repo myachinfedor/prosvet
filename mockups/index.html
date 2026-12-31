@@ -1,0 +1,1139 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Просвет — макет приложения</title>
+<style>
+:root{
+  --bg:#05070c;
+  --app-bg:radial-gradient(1200px 600px at 85% -10%,rgba(111,140,255,.10),transparent 60%),linear-gradient(180deg,#0c0f17,#080a10);
+  --side-bg:rgba(255,255,255,.015);
+  --card-a:rgba(255,255,255,.045); --card-b:rgba(255,255,255,.02);
+  --stroke:rgba(255,255,255,.07); --stroke-2:rgba(255,255,255,.13);
+  --text:#eef1f8; --text-strong:#ffffff; --muted:#8791a8; --dim:#5d667b; --strong:#dfe5f5;
+  --green-txt:#8ceec2; --green-pill:#9ff0c9; --link:#9db0ff; --blue-txt:#aab9ff; --sel-txt:#c3ceff;
+  --bad-txt:#ffc9c9;
+  --good:#3ddc97; --warn:#ffb454; --bad:#ff6b6b; --accent:#6f8cff; --accent-2:#3ad6c3;
+  --good-line:rgba(61,220,151,.25); --bad-line:rgba(255,107,107,.25);
+  --grad:linear-gradient(135deg,#6f8cff 0%,#3ad6c3 100%);
+  --w02:rgba(255,255,255,.025); --w03:rgba(255,255,255,.035); --w04:rgba(255,255,255,.045);
+  --w05:rgba(255,255,255,.055); --w06:rgba(255,255,255,.065); --w08:rgba(255,255,255,.085);
+  --w10:rgba(255,255,255,.10); --w12:rgba(255,255,255,.13); --w16:rgba(255,255,255,.17);
+  --tint-a:rgba(111,140,255,.13); --tint-a2:rgba(111,140,255,.2); --tint-t:rgba(58,214,195,.12);
+  --tint-g:rgba(61,220,151,.12); --tint-w:rgba(255,180,84,.14); --tint-r:rgba(255,107,107,.1);
+  --ring-track:rgba(255,255,255,.08);
+  --hero-bg:linear-gradient(160deg,rgba(111,140,255,.14),rgba(58,214,195,.05) 45%,rgba(255,255,255,.02) 75%);
+  --hero-bg-off:linear-gradient(160deg,rgba(255,255,255,.04),rgba(255,255,255,.015));
+  --hero-glow:radial-gradient(circle,rgba(111,140,255,.38),transparent 65%);
+  --compat-bg:linear-gradient(140deg,rgba(61,220,151,.13),rgba(58,214,195,.08) 40%,rgba(255,255,255,.02) 80%);
+  --app-shadow:0 40px 120px rgba(0,0,0,.65),0 0 0 1px rgba(0,0,0,.4);
+  --panel-solid:#121624; --switch-off:rgba(255,255,255,.12); --switch-knob:#c7cde0;
+  --track-red:rgba(255,110,110,.25); --scroll:rgba(255,255,255,.14);
+  --blob-a:#4f6bff; --blob-b:#18b8a4; --blob-op:.32;
+  --dash-border:rgba(255,255,255,.16);
+}
+[data-theme="light"]{
+  --bg:#dfe4ef;
+  --app-bg:radial-gradient(1200px 600px at 85% -10%,rgba(111,140,255,.14),transparent 60%),linear-gradient(180deg,#fbfcff,#eef1f8);
+  --side-bg:rgba(15,25,60,.02);
+  --card-a:rgba(255,255,255,.92); --card-b:rgba(255,255,255,.62);
+  --stroke:rgba(15,25,60,.09); --stroke-2:rgba(15,25,60,.18);
+  --text:#111727; --text-strong:#0e1424; --muted:#5a6479; --dim:#8a94a9; --strong:#1b2237;
+  --green-txt:#0b8f60; --green-pill:#0b8f60; --link:#3f57dd; --blue-txt:#3f57dd; --sel-txt:#2f47c9;
+  --bad-txt:#c0353a;
+  --good:#12b981; --warn:#d98a1c; --bad:#e5484d; --accent:#4f6ef7; --accent-2:#0fa392;
+  --good-line:rgba(18,185,129,.35); --bad-line:rgba(229,72,77,.3);
+  --w02:rgba(15,25,60,.025); --w03:rgba(15,25,60,.035); --w04:rgba(15,25,60,.045);
+  --w05:rgba(15,25,60,.055); --w06:rgba(15,25,60,.065); --w08:rgba(15,25,60,.085);
+  --w10:rgba(15,25,60,.10); --w12:rgba(15,25,60,.13); --w16:rgba(15,25,60,.18);
+  --tint-a:rgba(79,110,247,.12); --tint-a2:rgba(79,110,247,.2); --tint-t:rgba(15,181,160,.12);
+  --tint-g:rgba(18,185,129,.13); --tint-w:rgba(217,138,28,.14); --tint-r:rgba(229,72,77,.1);
+  --ring-track:rgba(15,25,60,.10);
+  --hero-bg:linear-gradient(160deg,rgba(111,140,255,.20),rgba(58,214,195,.12) 45%,rgba(255,255,255,.55) 75%);
+  --hero-bg-off:linear-gradient(160deg,rgba(255,255,255,.85),rgba(255,255,255,.55));
+  --hero-glow:radial-gradient(circle,rgba(111,140,255,.26),transparent 65%);
+  --compat-bg:linear-gradient(140deg,rgba(18,185,129,.16),rgba(15,181,160,.1) 40%,rgba(255,255,255,.5) 80%);
+  --app-shadow:0 30px 90px rgba(40,60,120,.22),0 0 0 1px rgba(15,25,60,.04);
+  --panel-solid:#ffffff; --switch-off:rgba(15,25,60,.16); --switch-knob:#ffffff;
+  --track-red:rgba(229,72,77,.22); --scroll:rgba(15,25,60,.18);
+  --blob-a:#8ea6ff; --blob-b:#6fe0d2; --blob-op:.55;
+  --dash-border:rgba(15,25,60,.22);
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;padding:20px;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--text);
+  font-family:"Segoe UI Variable Text","Segoe UI",Inter,system-ui,sans-serif;font-size:14px;line-height:1.45;
+  -webkit-font-smoothing:antialiased;overflow:hidden;transition:background .35s}
+body::before,body::after{content:"";position:fixed;border-radius:50%;filter:blur(130px);opacity:var(--blob-op);pointer-events:none;z-index:0;transition:background .35s,opacity .35s}
+body::before{width:540px;height:540px;left:-140px;top:-180px;background:var(--blob-a)}
+body::after{width:580px;height:580px;right:-180px;bottom:-220px;background:var(--blob-b)}
+
+.app{position:relative;z-index:1;width:100%;max-width:1480px;height:100%;max-height:940px;display:flex;overflow:hidden;
+  background:var(--app-bg);border:1px solid var(--stroke);border-radius:24px;box-shadow:var(--app-shadow);transition:background .35s}
+
+/* ---------- Sidebar ---------- */
+.side{width:236px;flex:none;display:flex;flex-direction:column;padding:20px 14px 16px;border-right:1px solid var(--stroke);background:var(--side-bg)}
+.brand{display:flex;align-items:center;gap:11px;padding:4px 8px 22px}
+.logo{width:36px;height:36px;border-radius:11px;background:var(--grad);display:grid;place-items:center;flex:none;box-shadow:0 6px 20px rgba(111,140,255,.35);color:#07111a}
+.logo svg{width:20px;height:20px}
+.brand-text{display:flex;flex-direction:column;line-height:1.15}
+.brand-text b{font-size:16px;letter-spacing:-.01em;font-weight:700;color:var(--text)}
+.brand-text span{font-size:10.5px;color:var(--dim);letter-spacing:.08em;text-transform:uppercase;margin-top:2px}
+.nav{display:flex;flex-direction:column;gap:4px}
+.nav-item{position:relative;display:flex;align-items:center;gap:11px;width:100%;padding:10px 12px;border:0;border-radius:12px;background:transparent;color:var(--muted);font:inherit;font-size:13.5px;font-weight:500;cursor:pointer;text-align:left;transition:.18s}
+.nav-item svg{width:19px;height:19px;flex:none;opacity:.9}
+.nav-item:hover{color:var(--text);background:var(--w04)}
+.nav-item.active{color:var(--text-strong);background:linear-gradient(90deg,var(--tint-a2),var(--tint-t));box-shadow:inset 0 0 0 1px var(--tint-a2)}
+.nav-item.active::before{content:"";position:absolute;left:-14px;top:9px;bottom:9px;width:3px;border-radius:0 3px 3px 0;background:var(--grad)}
+.nav-badge{margin-left:auto;font-style:normal;font-size:11px;font-weight:600;padding:2px 7px;border-radius:999px;background:var(--tint-a2);color:var(--blue-txt)}
+.side-foot{margin-top:auto;display:flex;flex-direction:column;gap:10px}
+.net-card{display:flex;align-items:center;gap:10px;padding:11px 12px;border-radius:14px;background:var(--w03);border:1px solid var(--stroke)}
+.net-ic{width:32px;height:32px;border-radius:10px;background:var(--tint-t);display:grid;place-items:center;color:var(--accent-2);flex:none}
+.net-ic svg{width:17px;height:17px}
+.net-card b{display:block;font-size:12.5px;font-weight:600;line-height:1.2;color:var(--text)}
+.net-card span{display:block;font-size:11px;color:var(--muted)}
+.net-card .dot{margin-left:auto}
+.ver{font-size:11px;color:var(--dim);padding:0 6px}
+
+/* ---------- Layout ---------- */
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+.topbar{height:64px;flex:none;display:flex;align-items:center;gap:12px;padding:0 26px;border-bottom:1px solid var(--stroke)}
+.page-title{font-size:17px;font-weight:650;letter-spacing:-.01em;color:var(--text)}
+.top-right{margin-left:auto;display:flex;align-items:center;gap:10px}
+.icon-btn{width:36px;height:36px;border-radius:11px;border:1px solid var(--stroke);background:var(--w04);color:var(--muted);display:grid;place-items:center;cursor:pointer;transition:.18s;padding:0}
+.icon-btn:hover{color:var(--text);background:var(--w08)}
+.icon-btn svg{width:17px;height:17px;display:block}
+.icon-btn .ic-sun{display:none}
+[data-theme="light"] .icon-btn .ic-moon{display:none}
+[data-theme="light"] .icon-btn .ic-sun{display:block}
+.status-pill{display:inline-flex;align-items:center;gap:8px;padding:7px 13px;border-radius:999px;font-size:12.5px;font-weight:600;color:var(--green-pill);background:var(--tint-g);border:1px solid var(--good-line);transition:.2s;white-space:nowrap}
+.status-pill.off{color:var(--bad-txt);background:var(--tint-r);border-color:var(--bad-line)}
+.content{flex:1;overflow-y:auto;padding:24px 26px 30px;scrollbar-width:thin;scrollbar-color:var(--scroll) transparent}
+.content::-webkit-scrollbar{width:8px}
+.content::-webkit-scrollbar-thumb{background:var(--scroll);border-radius:4px}
+.view{display:none;flex-direction:column;gap:18px;animation:fade .25s ease}
+.view.active{display:flex}
+@keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+
+/* ---------- Common ---------- */
+.card{position:relative;background:linear-gradient(180deg,var(--card-a),var(--card-b));border:1px solid var(--stroke);border-radius:18px;padding:18px 20px}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+.card-title{font-size:11.5px;font-weight:700;color:var(--muted);letter-spacing:.09em;text-transform:uppercase}
+.tag{font-size:11px;color:var(--muted);background:var(--w05);padding:3px 9px;border-radius:999px;border:1px solid var(--stroke);white-space:nowrap}
+.dot{width:7px;height:7px;border-radius:50%;flex:none;display:inline-block}
+.dot.good{background:var(--good);box-shadow:0 0 8px rgba(61,220,151,.7)}
+.dot.idle{background:var(--dim)}
+.sec-head{display:flex;align-items:center;justify-content:space-between;margin:6px 2px -6px}
+.sec-head h2{margin:0;font-size:15px;font-weight:650;letter-spacing:-.01em}
+.link{background:none;border:0;color:var(--link);font:inherit;font-size:12.5px;font-weight:600;cursor:pointer;padding:4px 2px}
+.link:hover{filter:brightness(1.15)}
+
+/* ---------- Dashboard ---------- */
+.hero-grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,1fr);gap:16px}
+.hero{overflow:hidden;padding:24px 26px;display:flex;flex-direction:column;gap:22px;background:var(--hero-bg);transition:.35s}
+.hero-glow{position:absolute;width:360px;height:360px;left:-60px;top:-150px;background:var(--hero-glow);pointer-events:none;transition:.4s}
+.hero-main{display:flex;align-items:center;gap:22px;position:relative}
+.power{position:relative;width:92px;height:92px;flex:none;border-radius:50%;border:0;cursor:pointer;background:linear-gradient(145deg,#6f8cff,#3ad6c3);color:#07111a;display:grid;place-items:center;transition:.25s;
+  box-shadow:0 0 0 8px var(--tint-a),inset 0 0 0 1px rgba(255,255,255,.25),0 14px 40px rgba(88,140,255,.45)}
+.power svg{width:34px;height:34px}
+.power:hover{transform:scale(1.04)}
+.power:active{transform:scale(.97)}
+.app.off .power{background:linear-gradient(145deg,#3a4157,#232838);color:#a7b0c5;box-shadow:0 0 0 8px var(--w04),inset 0 0 0 1px rgba(255,255,255,.1)}
+.app.off .hero{background:var(--hero-bg-off)}
+.app.off .hero-glow{opacity:0}
+.eyebrow{display:inline-flex;align-items:center;gap:7px;font-size:10.5px;font-weight:700;letter-spacing:.11em;color:var(--accent-2);text-transform:uppercase}
+.app.off .eyebrow{color:var(--muted)}
+.pulse{width:7px;height:7px;border-radius:50%;background:var(--good);box-shadow:0 0 0 0 rgba(61,220,151,.6);animation:pulse 2s infinite}
+@keyframes pulse{70%{box-shadow:0 0 0 8px rgba(61,220,151,0)}100%{box-shadow:0 0 0 0 rgba(61,220,151,0)}}
+.app.off .pulse{background:var(--dim);animation:none}
+.hero h1{margin:6px 0 6px;font-size:30px;font-weight:750;letter-spacing:-.025em;line-height:1.1;color:var(--text)}
+.hero-sub{margin:0;color:var(--muted);font-size:13.5px;max-width:54ch;min-height:38px}
+.hero-sub b{color:var(--strong);font-weight:600}
+.hero-stats{position:relative;display:grid;grid-template-columns:repeat(4,1fr);gap:10px;border-top:1px solid var(--w08);padding-top:18px}
+.stat span{display:block;font-size:11.5px;color:var(--dim);margin-bottom:3px}
+.stat b{font-size:17px;font-weight:650;letter-spacing:-.01em;font-variant-numeric:tabular-nums;color:var(--text)}
+
+.speed{display:flex;flex-direction:column}
+.speed-row{display:flex;flex-direction:column;gap:6px;padding:8px 0}
+.speed-top{display:flex;justify-content:space-between;align-items:center;font-size:12.5px}
+.speed-top b{font-weight:600;font-size:13px}
+.speed-top .x{font-size:10.5px;font-weight:700;color:var(--green-txt);background:var(--tint-g);padding:1px 6px;border-radius:99px;margin-left:5px;vertical-align:1px}
+.speed-top span{color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.speed-top s{color:var(--dim);text-decoration-color:var(--track-red)}
+.speed-top em{font-style:normal;color:var(--green-txt);font-weight:650}
+.bars{display:flex;flex-direction:column;gap:3px}
+.bars i{display:block;height:4px;border-radius:99px}
+.b-before{background:var(--track-red)}
+.b-after{background:var(--grad)}
+.speed-note{margin-top:auto;padding-top:12px;border-top:1px solid var(--w06);font-size:11.5px;color:var(--dim);line-height:1.5}
+
+.svc-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.svc-tile{display:flex;align-items:center;gap:12px;padding:13px 14px;border-radius:16px;background:linear-gradient(180deg,var(--card-a),var(--card-b));border:1px solid var(--stroke);transition:.18s}
+.svc-tile:hover{border-color:var(--stroke-2);transform:translateY(-1px)}
+.svc-tile.off{opacity:.55}
+.svc-ic{width:40px;height:40px;flex:none;border-radius:12px;display:grid;place-items:center;background:#1b2233;box-shadow:inset 0 0 0 1px rgba(255,255,255,.07)}
+.svc-ic img{width:21px;height:21px;display:block}
+.svc-tile .meta{min-width:0;flex:1}
+.svc-tile .nm{font-weight:600;font-size:13.5px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.svc-tile .st{font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:6px;margin-top:3px}
+.svc-tile .ms{font-size:12px;font-weight:600;color:var(--green-txt);font-variant-numeric:tabular-nums;white-space:nowrap}
+.svc-tile.off .ms{color:var(--dim)}
+
+.two-col{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(280px,1fr);gap:16px;align-items:start}
+.activity{display:flex;flex-direction:column}
+.act{display:flex;align-items:flex-start;gap:12px;padding:10px 2px;border-bottom:1px solid var(--w05)}
+.act:last-child{border-bottom:0;padding-bottom:2px}
+.act-ic{width:32px;height:32px;border-radius:10px;display:grid;place-items:center;flex:none;background:var(--tint-a);color:var(--link)}
+.act-ic svg{width:16px;height:16px}
+.act-ic.g{background:var(--tint-g);color:var(--good)}
+.act-ic.t{background:var(--tint-t);color:var(--accent-2)}
+.act b{display:block;font-size:13px;font-weight:600;line-height:1.3}
+.act span{display:block;font-size:12px;color:var(--muted);margin-top:1px}
+.act time{margin-left:auto;font-size:11.5px;color:var(--dim);white-space:nowrap;padding-top:2px;padding-left:10px}
+.mini-stats{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:10px}
+.mini-stats b{display:block;font-size:22px;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.mini-stats span{font-size:12px;color:var(--muted)}
+.spark{margin:4px 0 10px}
+.spark svg{width:100%;height:54px;display:block}
+.delta{font-size:12px;color:var(--muted)}
+.delta b{color:var(--green-txt);font-weight:600}
+
+/* ---------- Services ---------- */
+.toolbar{display:flex;gap:10px}
+.search{flex:1;display:flex;align-items:center;gap:9px;height:42px;padding:0 14px;border-radius:13px;background:var(--w04);border:1px solid var(--stroke);transition:.18s}
+.search:focus-within{border-color:rgba(111,140,255,.5);background:var(--tint-a)}
+.search svg{width:17px;height:17px;color:var(--dim);flex:none}
+.search input{flex:1;min-width:0;background:none;border:0;outline:0;color:var(--text);font:inherit;font-size:13.5px}
+.search input::placeholder{color:var(--dim)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:42px;padding:0 16px;border-radius:13px;border:1px solid var(--stroke-2);background:var(--w05);color:var(--text);font:inherit;font-size:13px;font-weight:600;cursor:pointer;transition:.18s;white-space:nowrap}
+.btn:hover{background:var(--w10)}
+.btn svg{width:16px;height:16px;flex:none}
+.btn-sm{height:34px;padding:0 13px;border-radius:10px;font-size:12.5px}
+.btn-primary{background:var(--grad);border:0;color:#07111a;box-shadow:0 8px 24px rgba(95,150,255,.28)}
+.btn-primary:hover{filter:brightness(1.07);background:var(--grad)}
+.btn-block{width:100%}
+.chips-row{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.chip-stat{padding:14px 16px;border-radius:16px;background:linear-gradient(180deg,var(--card-a),var(--card-b));border:1px solid var(--stroke)}
+.chip-stat b{display:block;font-size:20px;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.chip-stat span{font-size:12px;color:var(--muted)}
+.svc-cards{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.svc-card{display:flex;flex-direction:column;min-height:198px;padding:16px 18px;transition:.18s}
+.svc-card:hover{border-color:var(--stroke-2)}
+.svc-top{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px}
+.svc-card .svc-ic{width:44px;height:44px;border-radius:13px}
+.svc-card .svc-ic img{width:23px;height:23px}
+.svc-name{font-size:15.5px;font-weight:650;letter-spacing:-.01em}
+.svc-desc{font-size:12.5px;color:var(--muted);margin:2px 0 12px}
+.svc-meta{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--green-txt);margin-bottom:10px}
+.svc-meta .ping{margin-left:auto;font-weight:600;font-variant-numeric:tabular-nums;color:var(--green-txt)}
+.svc-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px solid var(--w06);padding-top:10px;margin-top:auto}
+.svc-counts{font-size:11.5px;color:var(--dim);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.prof{flex:none;font-size:10.5px;font-weight:600;color:var(--sel-txt);background:var(--tint-a2);border:1px solid rgba(111,140,255,.3);padding:2px 8px;border-radius:99px;white-space:nowrap}
+.prof.shield{color:var(--green-txt);background:var(--tint-g);border-color:var(--good-line)}
+.svc-card.is-off{opacity:.62}
+.svc-card.is-off .svc-meta{color:var(--muted)}
+.svc-card.is-off .svc-meta .ping{color:var(--dim)}
+.add-card{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;min-height:198px;border-radius:18px;border:1.5px dashed var(--dash-border);cursor:pointer;color:var(--muted);transition:.18s;background:transparent}
+.add-card:hover{border-color:rgba(111,140,255,.6);background:var(--tint-a);color:var(--text)}
+.add-card .plus{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;background:var(--tint-a2);color:var(--blue-txt);font-size:23px;font-weight:400;margin-bottom:5px;line-height:1}
+.add-card b{font-size:13.5px;font-weight:600;color:var(--text)}
+.add-card span{font-size:12px}
+
+/* ---------- Switch ---------- */
+.switch{position:relative;width:42px;height:24px;flex:none;border-radius:99px;border:0;cursor:pointer;background:var(--switch-off);transition:.2s;padding:0}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:var(--switch-knob);transition:.2s;box-shadow:0 2px 6px rgba(0,0,0,.3)}
+.switch.on{background:linear-gradient(135deg,#6f8cff,#3ad6c3)}
+.switch.on::after{left:21px;background:#fff}
+
+/* ---------- Compatibility ---------- */
+.compat-hero{padding:24px 26px;background:var(--compat-bg);overflow:hidden}
+.compat-main{display:flex;align-items:center;gap:18px;position:relative}
+.shield-ic{width:58px;height:58px;flex:none;border-radius:17px;display:grid;place-items:center;color:#fff;background:linear-gradient(145deg,#2bc98f,#1aa9b5);box-shadow:0 10px 30px rgba(30,190,150,.35)}
+.shield-ic svg{width:29px;height:29px}
+.compat-main h1{margin:5px 0 5px;font-size:24px;font-weight:750;letter-spacing:-.02em;line-height:1.15;color:var(--text)}
+.compat-sub{margin:0;font-size:13px;color:var(--muted);max-width:72ch}
+.compat-sub b{color:var(--strong);font-weight:600}
+.compat-main .switch{margin-left:auto;align-self:flex-start}
+.compat-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;border-top:1px solid var(--w08);padding-top:18px;margin-top:20px}
+.compat-grid{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(280px,1fr);gap:16px;align-items:start}
+.app-list{display:flex;flex-direction:column}
+.app-row{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--w05)}
+.app-row:last-child{border-bottom:0;padding-bottom:2px}
+.app-ic{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;flex:none;color:#fff;font-size:11px;font-weight:750;letter-spacing:-.01em;box-shadow:inset 0 0 0 1px rgba(255,255,255,.18)}
+.app-info{min-width:0;flex:1}
+.app-info b{display:flex;align-items:center;gap:7px;font-size:13.5px;font-weight:600;flex-wrap:wrap}
+.app-info .sub{display:block;font-size:12px;color:var(--muted)}
+.live{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:600;color:var(--green-txt);background:var(--tint-g);padding:2px 7px;border-radius:99px}
+.live::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--good)}
+.app-status{text-align:right;font-size:12px;white-space:nowrap}
+.app-status .as-good{display:block;color:var(--green-txt);font-weight:600}
+.app-status .as-sub{display:block;color:var(--dim);font-size:11px;margin-top:1px}
+.app-row.locked .app-status .as-good{color:var(--muted)}
+.side-stack{display:flex;flex-direction:column;gap:16px}
+.help-card{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:20px}
+.help-card b{font-size:15px;font-weight:650}
+.help-card p{margin:0 0 6px;font-size:12.5px;color:var(--muted)}
+.help-steps{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+.help-steps span{font-size:11px;color:var(--muted);background:var(--w05);border:1px solid var(--stroke);padding:4px 8px;border-radius:99px}
+.chip-mini{font-size:10px;font-weight:600;padding:1px 6px;border-radius:99px;background:var(--w06);color:var(--muted);margin-left:5px;vertical-align:1px}
+
+/* ---------- Strategies ---------- */
+.auto-banner{display:flex;align-items:center;gap:16px;padding:18px 20px;background:linear-gradient(100deg,var(--tint-a),var(--tint-t) 55%,var(--card-b))}
+.auto-ic{width:44px;height:44px;border-radius:13px;background:var(--grad);display:grid;place-items:center;color:#07111a;flex:none;box-shadow:0 8px 24px rgba(95,150,255,.3)}
+.auto-ic svg{width:22px;height:22px}
+.auto-banner b{display:block;font-size:14.5px;font-weight:650}
+.auto-banner p{margin:2px 0 0;font-size:12.5px;color:var(--muted);max-width:70ch}
+.auto-actions{margin-left:auto;display:flex;align-items:center;gap:14px;flex:none}
+.strat-list{display:flex;flex-direction:column;gap:10px}
+.strat{display:flex;align-items:center;gap:16px;padding:15px 18px;cursor:pointer;transition:.18s}
+.strat:hover{border-color:var(--stroke-2)}
+.strat.selected{border-color:rgba(111,140,255,.45);background:linear-gradient(90deg,var(--tint-a),var(--card-a) 60%)}
+.score{position:relative;width:48px;height:48px;flex:none}
+.score svg{width:48px;height:48px;transform:rotate(-90deg);display:block}
+.score .track{fill:none;stroke:var(--ring-track);stroke-width:4}
+.score .val{fill:none;stroke:url(#ringGrad);stroke-width:4;stroke-linecap:round}
+.score .num{position:absolute;inset:0;display:grid;place-items:center;font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
+.strat-main{flex:1;min-width:0}
+.strat-name{display:flex;align-items:center;flex-wrap:wrap;gap:7px;font-size:14.5px;font-weight:650;letter-spacing:-.01em}
+.badge{font-size:10.5px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--w06);color:var(--muted);white-space:nowrap}
+.badge.best{background:var(--tint-g);color:var(--green-txt)}
+.badge.sel{background:var(--tint-a2);color:var(--sel-txt)}
+.strat-desc{font-size:12.5px;color:var(--muted);margin-top:3px}
+.strat-metrics{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:12px;color:var(--dim);margin-top:7px}
+.strat-metrics b{color:var(--strong);font-weight:600}
+.strat .btn{flex:none}
+.strat.selected .btn{background:var(--tint-a2);border-color:rgba(111,140,255,.4);color:var(--sel-txt)}
+.import-card{display:flex;align-items:center;gap:14px;padding:14px 18px;border-radius:16px;border:1.5px dashed var(--dash-border);color:var(--muted);cursor:pointer;transition:.18s;background:transparent;width:100%;font:inherit;text-align:left}
+.import-card:hover{border-color:rgba(111,140,255,.55);color:var(--text)}
+.import-card svg{width:18px;height:18px;flex:none}
+.import-card b{color:var(--text);font-weight:600;font-size:13px;display:block}
+.import-card span{font-size:12px}
+.strat-foot{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--dim);padding:0 4px}
+.strat-foot i{width:6px;height:6px;border-radius:50%;background:var(--accent-2);flex:none}
+.profile-list{display:flex;flex-direction:column}
+.prow{display:flex;align-items:center;gap:11px;padding:9px 0;border-bottom:1px solid var(--w05);font-size:13px}
+.prow:last-child{border-bottom:0}
+.prow .pic{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;background:#1b2233;flex:none;overflow:hidden;font-size:9px;font-weight:750;color:#fff;letter-spacing:-.01em}
+.prow .pic img{width:16px;height:16px;display:block}
+.prow .pn{font-weight:600;min-width:140px;line-height:1.25}
+.prow .pn small{display:block;font-size:11px;font-weight:400;color:var(--muted)}
+.pchip{font-size:11.5px;font-weight:600;padding:3px 10px;border-radius:99px;background:var(--tint-a2);color:var(--sel-txt);border:1px solid rgba(111,140,255,.3);white-space:nowrap}
+.pchip.shield{background:var(--tint-g);color:var(--green-txt);border-color:var(--good-line)}
+.pchip.alt{background:var(--w05);color:var(--muted);border-color:var(--stroke)}
+.prow .pstat{margin-left:auto;font-size:12px;color:var(--muted);text-align:right;white-space:nowrap}
+.prow .pstat b{color:var(--green-txt);font-weight:600}
+.prow .pstat.mute b{color:var(--muted)}
+.profile-note{margin-top:10px;padding-top:11px;border-top:1px solid var(--w05);font-size:12px;color:var(--muted)}
+.profile-note b{color:var(--strong);font-weight:600}
+
+/* ---------- Diagnostics ---------- */
+.check-grid{display:grid;grid-template-columns:minmax(250px,.8fr) minmax(0,1.35fr);gap:16px;align-items:stretch}
+.check-hero{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:5px;padding:26px 22px;
+  background:radial-gradient(320px 220px at 50% 0%,var(--tint-g),transparent 70%),linear-gradient(180deg,var(--card-a),var(--card-b))}
+.ring-big{position:relative;width:132px;height:132px;margin-bottom:8px}
+.ring-big svg{width:132px;height:132px;transform:rotate(-90deg);display:block}
+.ring-big .track{fill:none;stroke:var(--ring-track);stroke-width:7}
+.ring-big .val{fill:none;stroke:url(#ringGrad);stroke-width:7;stroke-linecap:round}
+.ring-big .lbl{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.ring-big .lbl b{font-size:27px;font-weight:750;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.ring-big .lbl span{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;margin-top:1px}
+.check-hero h2{margin:0;font-size:17px;font-weight:650;letter-spacing:-.01em}
+.check-hero p{margin:0 0 14px;font-size:12.5px;color:var(--muted)}
+.checks{display:flex;flex-direction:column;justify-content:center;padding:8px 18px}
+.chk{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--w05);font-size:13px;min-height:44px}
+.chk:last-child{border-bottom:0}
+.chk-ic{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;flex:none;background:var(--tint-g);color:var(--good)}
+.chk-ic svg{width:12px;height:12px}
+.chk-ic.warn{background:var(--tint-w);color:var(--warn)}
+.chk .v{margin-left:auto;color:var(--muted);font-size:12.5px;white-space:nowrap;padding-left:10px}
+.log{background:#0c0f17;border-color:rgba(255,255,255,.08)}
+.log .card-title{color:#8791a8}
+.log .tag{color:#8791a8;border-color:rgba(255,255,255,.08);background:rgba(255,255,255,.05)}
+.log pre{margin:0;font-family:"JetBrains Mono","Cascadia Code",Consolas,monospace;font-size:12px;line-height:1.8;color:#9aa4bb;overflow-x:auto}
+.log .lt{color:#566078}
+.log .lok{color:#63e2a8}
+.log .lhi{color:#e3e8f5}
+
+/* ---------- Lists ---------- */
+.src-list{display:flex;flex-direction:column}
+.src{display:flex;align-items:center;gap:14px;padding:12px 0;border-bottom:1px solid var(--w05)}
+.src:last-child{border-bottom:0;padding-bottom:4px}
+.src-ic{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;flex:none;background:var(--w05);color:var(--link);font-size:12px;font-weight:700;letter-spacing:-.02em}
+.src b{display:block;font-size:13.5px;font-weight:600}
+.src .d{display:block;font-size:12px;color:var(--muted)}
+.src .cnt{margin-left:auto;text-align:right;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.src .cnt b{display:block;color:var(--text);font-size:12.5px;font-weight:600}
+.src .switch{margin-left:14px}
+.update-card{display:flex;align-items:center;gap:14px}
+.update-card .txt{flex:1;min-width:0}
+.update-card b{display:block;font-size:13.5px;font-weight:600}
+.update-card span{display:block;font-size:12px;color:var(--muted);margin-top:1px}
+.update-card .switch{margin-right:4px}
+
+/* ---------- Settings ---------- */
+.set-card{padding:6px 20px 8px}
+.set-head{font-size:11.5px;font-weight:700;color:var(--muted);letter-spacing:.09em;text-transform:uppercase;padding:14px 0 6px}
+.set-row{display:flex;align-items:center;gap:16px;padding:11px 0;border-bottom:1px solid var(--w05)}
+.set-row:last-child{border-bottom:0}
+.set-row b{display:block;font-size:13.5px;font-weight:600}
+.set-row .d{display:block;font-size:12px;color:var(--muted);margin-top:1px}
+.set-ctl{margin-left:auto;flex:none;display:flex;align-items:center;gap:8px}
+.select{height:34px;border-radius:10px;border:1px solid var(--stroke-2);background-color:var(--panel-solid);color:var(--text);font:inherit;font-size:12.5px;padding:0 30px 0 12px;appearance:none;-webkit-appearance:none;cursor:pointer;outline:0;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238791a8' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 11px center}
+.select:focus{border-color:rgba(111,140,255,.55)}
+.seg{display:flex;padding:3px;border-radius:11px;background:var(--w05);border:1px solid var(--stroke)}
+.seg button{border:0;background:transparent;color:var(--muted);font:inherit;font-size:12px;font-weight:600;padding:6px 12px;border-radius:8px;cursor:pointer;transition:.15s}
+.seg button.on{background:var(--w10);color:var(--text-strong)}
+
+/* ---------- Responsive ---------- */
+@media (max-width:1120px){
+  .hero-grid,.two-col,.check-grid,.compat-grid{grid-template-columns:1fr}
+  .svc-grid{grid-template-columns:repeat(2,1fr)}
+  .svc-cards{grid-template-columns:repeat(2,1fr)}
+  .chips-row{grid-template-columns:repeat(2,1fr)}
+  .speed-note{margin-top:8px}
+  .compat-stats{grid-template-columns:repeat(2,1fr)}
+}
+@media (max-width:900px){
+  .side{width:72px;padding:18px 10px 14px}
+  .brand{padding:2px 4px 18px;justify-content:center}
+  .brand-text,.nav-item span,.nav-badge,.net-card .meta,.ver{display:none}
+  .nav-item{justify-content:center;padding:11px}
+  .nav-item.active::before{left:-10px}
+  .net-card{justify-content:center;padding:9px}
+  .net-card .dot{display:none}
+  .hero-stats{grid-template-columns:repeat(2,1fr)}
+  .compat-main{flex-wrap:wrap}
+  .compat-main .switch{margin-left:0}
+}
+@media (max-width:700px){
+  body{padding:0}
+  .app{border-radius:0;border:0;max-height:none}
+  .content{padding:18px 15px 24px}
+  .topbar{padding:0 15px;height:56px}
+  .svc-grid{grid-template-columns:1fr 1fr;gap:10px}
+  .svc-cards{grid-template-columns:1fr}
+  .hero{padding:20px 18px}
+  .hero h1{font-size:24px}
+  .power{width:72px;height:72px}
+  .power svg{width:28px;height:28px}
+  .hero-main{gap:16px}
+  .auto-banner{flex-wrap:wrap}
+  .auto-actions{margin-left:0;width:100%;justify-content:space-between}
+  .strat{flex-wrap:wrap}
+  .strat .btn{width:100%}
+  .toolbar{flex-wrap:wrap}
+  .search{flex-basis:100%}
+  .update-card{flex-wrap:wrap}
+  .set-row{flex-wrap:wrap}
+  .set-ctl{margin-left:0}
+  .act time{display:none}
+  .app-status{display:none}
+  .chips-row{grid-template-columns:1fr 1fr}
+  .prow{flex-wrap:wrap;gap:8px 11px}
+  .prow .pstat{margin-left:0;flex-basis:100%;text-align:left;padding-left:41px;white-space:normal}
+}
+</style>
+</head>
+<body>
+
+<!-- shared gradient for progress rings -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6f8cff"/><stop offset="1" stop-color="#3ad6c3"/>
+    </linearGradient>
+  </defs>
+</svg>
+
+<div class="app" id="app">
+
+  <!-- ================= SIDEBAR ================= -->
+  <aside class="side">
+    <div class="brand">
+      <div class="logo">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M13.2 2 4.8 13.4h6l-1 8.6 8.4-11.4h-6l1-8.6z"/></svg>
+      </div>
+      <div class="brand-text"><b>Просвет</b><span>DPI bypass</span></div>
+    </div>
+
+    <nav class="nav">
+      <button class="nav-item active" data-view="dashboard" data-title="Обзор">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></svg>
+        <span>Обзор</span>
+      </button>
+      <button class="nav-item" data-view="services" data-title="Сервисы">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 12.5l9 5 9-5"/><path d="M3 17l9 5 9-5"/></svg>
+        <span>Сервисы</span><em class="nav-badge">24</em>
+      </button>
+      <button class="nav-item" data-view="compat" data-title="Совместимость">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6.5" width="19" height="11" rx="5.5"/><path d="M7 10.5v4M5 12.5h4"/><circle cx="15.5" cy="11.3" r="1" fill="currentColor" stroke="none"/><circle cx="17.8" cy="13.8" r="1" fill="currentColor" stroke="none"/></svg>
+        <span>Совместимость</span>
+      </button>
+      <button class="nav-item" data-view="strategies" data-title="Стратегии">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2.5 4.5 13.5H11L10 21.5l8.5-11H12l1-8z"/></svg>
+        <span>Стратегии</span>
+      </button>
+      <button class="nav-item" data-view="check" data-title="Проверка">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.5c0 4.5-3 8-7 9.5-4-1.5-7-5-7-9.5V6l7-3z"/><path d="M8.8 12.2l2.2 2.2 4.2-4.4"/></svg>
+        <span>Проверка</span>
+      </button>
+      <button class="nav-item" data-view="lists" data-title="Списки и IP">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5.5" rx="7.5" ry="3"/><path d="M4.5 5.5v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6"/><path d="M4.5 11.5v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6"/></svg>
+        <span>Списки и IP</span>
+      </button>
+      <button class="nav-item" data-view="settings" data-title="Настройки">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+        <span>Настройки</span>
+      </button>
+    </nav>
+
+    <div class="side-foot">
+      <div class="net-card">
+        <div class="net-ic">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 8.5a14 14 0 0 1 19 0"/><path d="M5.5 12a9.5 9.5 0 0 1 13 0"/><path d="M8.5 15.5a5 5 0 0 1 7 0"/><circle cx="12" cy="19" r="1.2" fill="currentColor" stroke="none"/></svg>
+        </div>
+        <div class="meta"><b>Домашняя сеть</b><span>Wi-Fi · ASUS_5G</span></div>
+        <i class="dot good"></i>
+      </div>
+      <div class="ver">v0.2 · визуальный макет</div>
+    </div>
+  </aside>
+
+  <!-- ================= MAIN ================= -->
+  <div class="main">
+    <header class="topbar">
+      <div class="page-title" id="pageTitle">Обзор</div>
+      <div class="top-right">
+        <button class="icon-btn" id="themeBtn" title="Переключить тему" aria-label="Переключить тему">
+          <svg class="ic-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>
+          <svg class="ic-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.5 1.5M17.2 17.2l1.5 1.5M18.7 5.3l-1.5 1.5M6.8 17.2l-1.5 1.5"/></svg>
+        </button>
+        <div class="status-pill" id="statusPill"><i class="dot good"></i>Обход активен</div>
+      </div>
+    </header>
+
+    <div class="content" id="content">
+
+      <!-- ============ DASHBOARD ============ -->
+      <section class="view active" id="view-dashboard">
+        <div class="hero-grid">
+          <div class="card hero">
+            <div class="hero-glow"></div>
+            <div class="hero-main">
+              <button class="power" id="powerBtn" aria-label="Включить или выключить обход">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.2 6.8a8 8 0 1 0 11.6 0"/></svg>
+              </button>
+              <div class="hero-text">
+                <div class="eyebrow"><span class="pulse"></span><span id="heroEyebrow">ЗАЩИТА АКТИВНА</span></div>
+                <h1 id="heroTitle">Обход включён</h1>
+                <p class="hero-sub" id="heroSub">Автопилот выбрал <b>FAKE TLS AUTO ALT 2</b> для вашей сети · отклик <b>38 мс</b></p>
+              </div>
+            </div>
+            <div class="hero-stats">
+              <div class="stat"><span>Время работы</span><b>02:14:37</b></div>
+              <div class="stat"><span>Соединений ускорено</span><b>1 284</b></div>
+              <div class="stat"><span>Пакетов обработано</span><b>46 812</b></div>
+              <div class="stat"><span>Трафик напрямую</span><b>8.4 ГБ</b></div>
+            </div>
+          </div>
+
+          <div class="card speed">
+            <div class="card-head"><div class="card-title">Скорость доступа</div><span class="tag">до → после</span></div>
+            <div class="speed-row">
+              <div class="speed-top"><b>YouTube <span class="x">×7</span></b><span><s>240 мс</s> → <em>34 мс</em></span></div>
+              <div class="bars"><i class="b-before" style="width:75%"></i><i class="b-after" style="width:10.6%"></i></div>
+            </div>
+            <div class="speed-row">
+              <div class="speed-top"><b>Discord <span class="x">×8</span></b><span><s>310 мс</s> → <em>38 мс</em></span></div>
+              <div class="bars"><i class="b-before" style="width:97%"></i><i class="b-after" style="width:11.9%"></i></div>
+            </div>
+            <div class="speed-row">
+              <div class="speed-top"><b>Instagram <span class="x">×4</span></b><span><s>190 мс</s> → <em>46 мс</em></span></div>
+              <div class="bars"><i class="b-before" style="width:59%"></i><i class="b-after" style="width:14.4%"></i></div>
+            </div>
+            <div class="speed-note">Замер TLS-рукопожатия. Трафик идёт напрямую, без VPN и прокси — скорость ограничена только вашим интернетом.</div>
+          </div>
+        </div>
+
+        <div class="sec-head"><h2>Сервисы</h2><button class="link" data-goto="services">Все сервисы →</button></div>
+        <div class="svc-grid" id="dashServices"></div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head"><div class="card-title">Активность</div><span class="tag">сегодня</span></div>
+            <div class="activity">
+              <div class="act">
+                <div class="act-ic g"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.5c0 4.5-3 8-7 9.5-4-1.5-7-5-7-9.5V6l7-3z"/><path d="M8.8 12.2l2.2 2.2 4.2-4.4"/></svg></div>
+                <div><b>Щит совместимости</b><span>Fallout 76 и The Atlas Reals идут напрямую — 0 пакетов изменено</span></div>
+                <time>сейчас</time>
+              </div>
+              <div class="act">
+                <div class="act-ic t"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 12.5l9 5 9-5"/></svg></div>
+                <div><b>Гибридный профиль собран</b><span>Discord и YouTube — ALT 3 · The Atlas Reals — своя стратегия · Fallout 76 — без обхода</span></div>
+                <time>5 мин назад</time>
+              </div>
+              <div class="act">
+                <div class="act-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2.5 4.5 13.5H11L10 21.5l8.5-11H12l1-8z"/></svg></div>
+                <div><b>Автопилот выбрал стратегии</b><span>Проверено 5 стратегий × 14 целей · сеть «Домашняя»</span></div>
+                <time>2 мин назад</time>
+              </div>
+              <div class="act">
+                <div class="act-ic t"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 0 1 14-5.3M20 4v4h-4"/><path d="M20 12a8 8 0 0 1-14 5.3M4 20v-4h4"/></svg></div>
+                <div><b>Списки обновлены</b><span>+412 доменов, +1 208 IP из 7 источников · проверка конфликтов пройдена</span></div>
+                <time>14:20</time>
+              </div>
+              <div class="act">
+                <div class="act-ic g"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
+                <div><b>Проверка пройдена</b><span>12 из 12 сервисов доступны · рукопожатие 38 мс</span></div>
+                <time>12:02</time>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><div class="card-title">База списков</div><span class="tag">14:20</span></div>
+            <div class="mini-stats">
+              <div><b>84 213</b><span>доменов</span></div>
+              <div><b>1 284 903</b><span>IP-адресов</span></div>
+            </div>
+            <div class="spark">
+              <svg viewBox="0 0 240 54" preserveAspectRatio="none" aria-hidden="true">
+                <defs><linearGradient id="sparkGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6f8cff" stop-opacity=".35"/><stop offset="1" stop-color="#6f8cff" stop-opacity="0"/></linearGradient></defs>
+                <path d="M0,44 C20,42 30,38 50,39 C70,40 80,30 100,31 C120,32 130,22 150,24 C170,26 180,14 200,13 C220,12 230,8 240,6 L240,54 L0,54 Z" fill="url(#sparkGrad)"/>
+                <path d="M0,44 C20,42 30,38 50,39 C70,40 80,30 100,31 C120,32 130,22 150,24 C170,26 180,14 200,13 C220,12 230,8 240,6" fill="none" stroke="#7f97ff" stroke-width="2" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <div class="delta"><b>+412 доменов</b> и <b>+1 208 IP</b> за неделю · 7 источников</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ SERVICES ============ -->
+      <section class="view" id="view-services">
+        <div class="toolbar">
+          <div class="search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            <input id="svcSearch" type="text" placeholder="Поиск сервиса или домена…" autocomplete="off">
+          </div>
+          <button class="btn" id="addServiceBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            Добавить домен или IP
+          </button>
+        </div>
+
+        <div class="chips-row">
+          <div class="chip-stat"><b>24</b><span>сервиса под обходом</span></div>
+          <div class="chip-stat"><b>84 213</b><span>доменов</span></div>
+          <div class="chip-stat"><b>1 284 903</b><span>IP-адресов</span></div>
+          <div class="chip-stat"><b>7</b><span>источников списков</span></div>
+        </div>
+
+        <div class="svc-cards" id="svcCards"></div>
+      </section>
+
+      <!-- ============ COMPATIBILITY ============ -->
+      <section class="view" id="view-compat">
+        <div class="card compat-hero">
+          <div class="compat-main">
+            <div class="shield-ic">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.5c0 4.5-3 8-7 9.5-4-1.5-7-5-7-9.5V6l7-3z"/><path d="M8.8 12.2l2.2 2.2 4.2-4.4"/></svg>
+            </div>
+            <div>
+              <div class="eyebrow"><span class="pulse"></span>ЩИТ СОВМЕСТИМОСТИ ВКЛЮЧЁН</div>
+              <h1>Чужие приложения не затронуты</h1>
+              <p class="compat-sub">Просвет изменяет только трафик сервисов из списка обхода. Игры, лаунчеры, банки и рабочие программы идут напрямую — <b>байт в байт</b>.</p>
+            </div>
+            <button class="switch on" aria-label="Щит совместимости"></button>
+          </div>
+          <div class="compat-stats">
+            <div class="stat"><span>Изменено пакетов у защищённых приложений</span><b>0</b></div>
+            <div class="stat"><span>Приложений под защитой</span><b>14</b></div>
+            <div class="stat"><span>Предотвращено конфликтов</span><b>7</b></div>
+            <div class="stat"><span>Игр запущено сейчас</span><b>2</b></div>
+          </div>
+        </div>
+
+        <div class="compat-grid">
+          <div class="card">
+            <div class="card-head"><div class="card-title">Игры и приложения</div><span class="tag">найдены автоматически</span></div>
+            <div class="app-list">
+              <div class="app-row">
+                <span class="app-ic" style="background:linear-gradient(135deg,#5b7cff,#8b5cf6)">F76</span>
+                <div class="app-info"><b>Fallout 76 <span class="live">запущена</span></b><span class="sub">Игра · Bethesda.net</span></div>
+                <div class="app-status"><span class="as-good">0 пакетов изменено</span><span class="as-sub">трафик идёт напрямую</span></div>
+                <button class="switch on" aria-label="Не трогать Fallout 76"></button>
+              </div>
+              <div class="app-row">
+                <span class="app-ic" style="background:linear-gradient(135deg,#f59e0b,#ef4444)">TAR</span>
+                <div class="app-info"><b>The Atlas Reals <span class="live">запущена</span></b><span class="sub">Игра · онлайн</span></div>
+                <div class="app-status"><span class="as-good">0 пакетов изменено</span><span class="as-sub">трафик идёт напрямую</span></div>
+                <button class="switch on" aria-label="Не трогать The Atlas Reals"></button>
+              </div>
+              <div class="app-row">
+                <span class="app-ic" style="background:linear-gradient(135deg,#38bdf8,#2563eb)">ST</span>
+                <div class="app-info"><b>Steam</b><span class="sub">Лаунчер, загрузки, друзья</span></div>
+                <div class="app-status"><span class="as-good">защищён</span><span class="as-sub">0 пакетов изменено</span></div>
+                <button class="switch on" aria-label="Не трогать Steam"></button>
+              </div>
+              <div class="app-row">
+                <span class="app-ic" style="background:linear-gradient(135deg,#a78bfa,#6d28d9)">EP</span>
+                <div class="app-info"><b>Epic Games Launcher</b><span class="sub">Лаунчер и игры</span></div>
+                <div class="app-status"><span class="as-good">защищён</span><span class="as-sub">0 пакетов изменено</span></div>
+                <button class="switch on" aria-label="Не трогать Epic Games"></button>
+              </div>
+              <div class="app-row">
+                <span class="app-ic" style="background:linear-gradient(135deg,#34d399,#0d9488)">BN</span>
+                <div class="app-info"><b>Battle.net</b><span class="sub">Лаунчер и игры</span></div>
+                <div class="app-status"><span class="as-good">защищён</span><span class="as-sub">0 пакетов изменено</span></div>
+                <button class="switch on" aria-label="Не трогать Battle.net"></button>
+              </div>
+              <div class="app-row locked">
+                <span class="app-ic" style="background:linear-gradient(135deg,#64748b,#334155)">?</span>
+                <div class="app-info"><b>Любое неизвестное приложение</b><span class="sub">По умолчанию не трогаем то, что не опознано как цель обхода</span></div>
+                <div class="app-status"><span class="as-good">не трогаем</span><span class="as-sub">правило по умолчанию</span></div>
+                <button class="switch on" disabled aria-label="Правило по умолчанию"></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="side-stack">
+            <div class="card help-card">
+              <div class="auto-ic" style="width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,#6f8cff,#8b5cf6)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" style="width:19px;height:19px"><path d="M12 6v7M12 17.5v.2"/></svg>
+              </div>
+              <b>Что-то перестало работать?</b>
+              <p>Найдём приложение, проверим его без обхода и либо исключим трафик из обхода, либо подберём ему отдельную стратегию — не ломая Discord и YouTube.</p>
+              <button class="btn btn-primary btn-block" id="reportAppBtn">Не работает приложение?</button>
+              <div class="help-steps"><span>1. Проверяем без обхода</span><span>2. Щит или своя стратегия</span><span>3. Проверяем все сервисы</span></div>
+            </div>
+
+            <div class="card set-card" style="padding:6px 20px 8px">
+              <div class="set-head">Правила щита</div>
+              <div class="set-row"><div><b>Не трогать игры и лаунчеры</b><span class="d">Автоматически по процессу и издателю</span></div><div class="set-ctl"><button class="switch on" aria-label="Не трогать игры"></button></div></div>
+              <div class="set-row"><div><b>Автопауза обхода в играх<span class="chip-mini">compat</span></b><span class="d">Полностью останавливать обход, пока игра запущена</span></div><div class="set-ctl"><button class="switch" aria-label="Автопауза"></button></div></div>
+              <div class="set-row"><div><b>Исключать общие CDN из IP-правил</b><span class="d">Не трогать подсети, где живут игры и банки</span></div><div class="set-ctl"><button class="switch on" aria-label="Исключать общие CDN"></button></div></div>
+              <div class="set-row"><div><b>Проверять списки на конфликты</b><span class="d">Перед обновлением — сверка с защищёнными приложениями</span></div><div class="set-ctl"><button class="switch on" aria-label="Проверка списков"></button></div></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ STRATEGIES ============ -->
+      <section class="view" id="view-strategies">
+        <div class="card auto-banner">
+          <div class="auto-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2.5 4.5 13.5H11L10 21.5l8.5-11H12l1-8z"/></svg></div>
+          <div>
+            <b>Автопилот</b>
+            <p>Подбираем стратегию отдельно для каждого сервиса и приложения при смене сети и раз в 6 часов. Если одна начнёт сбоить — переключим только её, не трогая остальные.</p>
+          </div>
+          <div class="auto-actions">
+            <button class="switch on" aria-label="Автопилот"></button>
+            <button class="btn btn-primary btn-sm" id="retestBtn">Перетестировать</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><div class="card-title">Профили по сервисам</div><span class="tag">у каждого сервиса — своя стратегия</span></div>
+          <div class="profile-list" id="profileList"></div>
+          <div class="profile-note"><b>Больше не нужно выбирать один .bat на всё.</b> Discord и YouTube могут работать на ALT 3, игра — на своей стратегии или вообще без обхода: правила собираются в один гибридный профиль.</div>
+        </div>
+
+        <div class="sec-head"><h2>Библиотека стратегий</h2><span class="tag">используются в профилях</span></div>
+        <div class="strat-list" id="stratList"></div>
+
+        <button class="import-card" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/></svg>
+          <div><b>Импортировать стратегию из .bat</b><span>Разберём аргументы winws2 из Flowseal и добавим в список тестирования</span></div>
+        </button>
+
+        <div class="strat-foot"><i></i>Последний тест: 12 целей · 5 стратегий · 4.2 с · сеть «Домашняя» (ASUS_5G)</div>
+      </section>
+
+      <!-- ============ DIAGNOSTICS ============ -->
+      <section class="view" id="view-check">
+        <div class="check-grid">
+          <div class="card check-hero">
+            <div class="ring-big">
+              <svg viewBox="0 0 132 132">
+                <circle class="track" cx="66" cy="66" r="56"/>
+                <circle class="val" cx="66" cy="66" r="56" stroke-dasharray="351.86" stroke-dashoffset="0"/>
+              </svg>
+              <div class="lbl"><b>12/12</b><span>доступны</span></div>
+            </div>
+            <h2>Все сервисы доступны</h2>
+            <p>Последняя проверка: сегодня, 15:42 · 6.8 с</p>
+            <button class="btn btn-primary" id="runCheckBtn">Проверить всё</button>
+          </div>
+
+          <div class="card checks">
+            <div class="chk"><span class="chk-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>Служба обхода<span class="v">Работает</span></div>
+            <div class="chk"><span class="chk-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>Драйвер WinDivert<span class="v">Активен</span></div>
+            <div class="chk"><span class="chk-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>DNS через HTTPS<span class="v">12 мс · без утечек</span></div>
+            <div class="chk"><span class="chk-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>Discord — обход DPI<span class="v">работает · 38 мс</span></div>
+            <div class="chk"><span class="chk-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>YouTube — обход DPI<span class="v">работает · 34 мс</span></div>
+            <div class="chk"><span class="chk-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>Instagram — обход DPI<span class="v">работает · 46 мс</span></div>
+            <div class="chk"><span class="chk-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>Telegram — обход DPI<span class="v">работает · 29 мс</span></div>
+            <div class="chk"><span class="chk-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>Мультистратегия<span class="v">3 профиля · 1 щит · 0 конфликтов</span></div>
+            <div class="chk"><span class="chk-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>Щит совместимости<span class="v">14 приложений · 0 конфликтов</span></div>
+            <div class="chk"><span class="chk-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>Fallout 76 и The Atlas Reals<span class="v">трафик не изменяется</span></div>
+            <div class="chk"><span class="chk-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>Списки и IP<span class="v">актуальны · 14:20</span></div>
+            <div class="chk"><span class="chk-ic warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M12 6v7M12 17.5v.2"/></svg></span>Game Filter<span class="v">выключен</span></div>
+          </div>
+        </div>
+
+        <div class="card log">
+          <div class="card-head"><div class="card-title">Журнал проверки</div><span class="tag">prosvet check --all</span></div>
+          <pre><span class="lt">15:42:01</span>  <span class="lhi">prosvet check --all</span>
+<span class="lt">15:42:01</span>  <span class="lok">✓</span> служба обхода            <span class="lhi">running</span>  pid 4812, стратегия FAKE TLS AUTO ALT 2
+<span class="lt">15:42:01</span>  <span class="lok">✓</span> драйвер WinDivert        <span class="lhi">active</span>   2.2.2
+<span class="lt">15:42:02</span>  <span class="lok">✓</span> DNS через HTTPS          <span class="lhi">dns.google</span>  12 мс, кэш 148 записей
+<span class="lt">15:42:02</span>  <span class="lok">✓</span> discord.com              <span class="lhi">200</span>  tls 38 мс  (напрямую: таймаут)
+<span class="lt">15:42:03</span>  <span class="lok">✓</span> youtube.com              <span class="lhi">200</span>  tls 34 мс  (напрямую: сброс)
+<span class="lt">15:42:03</span>  <span class="lok">✓</span> instagram.com            <span class="lhi">200</span>  tls 46 мс  (напрямую: сброс)
+<span class="lt">15:42:04</span>  <span class="lok">✓</span> telegram.org             <span class="lhi">200</span>  tls 29 мс  (напрямую: таймаут)
+<span class="lt">15:42:04</span>  <span class="lok">✓</span> профили                  discord→ALT 3 · youtube→ALT 3 · atlas→MULTISPLIT · F76→щит
+<span class="lt">15:42:04</span>  <span class="lok">✓</span> щит совместимости        14 приложений, 0 изменённых пакетов
+<span class="lt">15:42:04</span>  <span class="lok">✓</span> falloutshelter.exe…     <span class="lhi">protected</span> 0 пакетов изменено (игра запущена)
+<span class="lt">15:42:05</span>  <span class="lok">✓</span> списки                   84 213 доменов · 1 284 903 IP · подпись ok
+<span class="lt">15:42:05</span>  <span class="lhi">Итог:</span> 12/12 доступны · конфликтов совместимости нет</pre>
+        </div>
+      </section>
+
+      <!-- ============ LISTS ============ -->
+      <section class="view" id="view-lists">
+        <div class="chips-row">
+          <div class="chip-stat"><b>84 213</b><span>доменов после дедупликации</span></div>
+          <div class="chip-stat"><b>1 284 903</b><span>IP-адресов в 4 812 подсетях</span></div>
+          <div class="chip-stat"><b>7</b><span>источников</span></div>
+          <div class="chip-stat"><b>14:20</b><span>последнее обновление</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><div class="card-title">Источники списков</div><span class="tag">обновление каждые 6 часов</span></div>
+          <div class="src-list">
+            <div class="src">
+              <div class="src-ic">FS</div>
+              <div><b>FlowSeal · zapret ipset</b><span class="d">Базовый набор IP для Discord, YouTube, Meta · общие CDN отфильтрованы щитом</span></div>
+              <div class="cnt"><b>612 480</b>IP</div>
+              <button class="switch on" aria-label="Источник FlowSeal"></button>
+            </div>
+            <div class="src">
+              <div class="src-ic">RF</div>
+              <div><b>Re:filter community</b><span class="d">Домены и IP из списков блокировок РКН</span></div>
+              <div class="cnt"><b>38 920</b>доменов</div>
+              <button class="switch on" aria-label="Источник Re:filter"></button>
+            </div>
+            <div class="src">
+              <div class="src-ic">V2</div>
+              <div><b>v2fly · domain-list-community</b><span class="d">Категории geosite: youtube, meta, telegram, discord, twitter</span></div>
+              <div class="cnt"><b>21 340</b>доменов</div>
+              <button class="switch on" aria-label="Источник v2fly geosite"></button>
+            </div>
+            <div class="src">
+              <div class="src-ic">V2</div>
+              <div><b>v2fly · geoip</b><span class="d">Подсети сервисов и их CDN</span></div>
+              <div class="cnt"><b>1 042 800</b>IP</div>
+              <button class="switch on" aria-label="Источник v2fly geoip"></button>
+            </div>
+            <div class="src">
+              <div class="src-ic">ZP</div>
+              <div><b>zapret · ipset</b><span class="d">Оригинальный список bol-van/zapret</span></div>
+              <div class="cnt"><b>71 200</b>IP</div>
+              <button class="switch on" aria-label="Источник zapret"></button>
+            </div>
+            <div class="src">
+              <div class="src-ic">+</div>
+              <div><b>Свои правила</b><span class="d">Домены и адреса, добавленные вручную</span></div>
+              <div class="cnt"><b>36 доменов · 14 IP</b>вручную</div>
+              <button class="switch on" aria-label="Свои правила"></button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card update-card">
+          <div class="auto-ic" style="width:40px;height:40px;border-radius:12px">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:19px;height:19px"><path d="M4 12a8 8 0 0 1 14-5.3M20 4v4h-4"/><path d="M20 12a8 8 0 0 1-14 5.3M4 20v-4h4"/></svg>
+          </div>
+          <div class="txt">
+            <b>Автообновление списков</b>
+            <span>После загрузки списки чистятся от дублей, подсети объединяются, домены сохраняются в компактный бинарный формат. Перед применением — проверка на конфликты с защищёнными приложениями и проверка подписи.</span>
+          </div>
+          <button class="switch on" aria-label="Автообновление"></button>
+          <button class="btn btn-sm">Обновить сейчас</button>
+        </div>
+      </section>
+
+      <!-- ============ SETTINGS ============ -->
+      <section class="view" id="view-settings">
+        <div class="card set-card">
+          <div class="set-head">Общие</div>
+          <div class="set-row"><div><b>Автозапуск с Windows</b><span class="d">Служба стартует до входа в систему</span></div><div class="set-ctl"><button class="switch on" aria-label="Автозапуск"></button></div></div>
+          <div class="set-row"><div><b>Запускать свёрнутым в трей</b><span class="d">Окно не мешает, обход работает в фоне</span></div><div class="set-ctl"><button class="switch on" aria-label="Свёрнутый запуск"></button></div></div>
+          <div class="set-row"><div><b>Работать как служба Windows</b><span class="d">Обход продолжает работать после закрытия приложения</span></div><div class="set-ctl"><button class="switch on" aria-label="Служба Windows"></button></div></div>
+        </div>
+
+        <div class="card set-card">
+          <div class="set-head">Обход</div>
+          <div class="set-row"><div><b>Автопилот стратегий</b><span class="d">Проверять стратегии при смене сети и раз в 6 часов</span></div><div class="set-ctl"><button class="switch on" aria-label="Автопилот"></button></div></div>
+          <div class="set-row"><div><b>Мультистратегия по сервисам</b><span class="d">У каждого сервиса и приложения своя стратегия или щит, а не один .bat на всё</span></div><div class="set-ctl"><button class="switch on" aria-label="Мультистратегия"></button></div></div>
+          <div class="set-row"><div><b>Автопереключение при сбое</b><span class="d">Если стратегия перестала работать — перейти к следующей лучшей</span></div><div class="set-ctl"><button class="switch on" aria-label="Автопереключение"></button></div></div>
+          <div class="set-row"><div><b>Режим движка</b><span class="d">Native — свой движок на Rust · Compat — совместимость с winws2 (на время разработки)</span></div><div class="set-ctl">
+            <select class="select" aria-label="Режим движка"><option>Native (Rust)</option><option>Compat (winws2)</option></select>
+          </div></div>
+          <div class="set-row"><div><b>Умный IPSet-фильтр</b><span class="d">Обрабатывать только адреса из списков, остальное не трогать</span></div><div class="set-ctl">
+            <select class="select" aria-label="IPSet-фильтр"><option>Умный</option><option>Все IP</option><option>Выключен</option></select>
+          </div></div>
+          <div class="set-row"><div><b>Обход IPv6</b><span class="d">Обрабатывать IPv6-трафик так же, как IPv4</span></div><div class="set-ctl"><button class="switch on" aria-label="Обход IPv6"></button></div></div>
+        </div>
+
+        <div class="card set-card">
+          <div class="set-head">Совместимость</div>
+          <div class="set-row"><div><b>Щит совместимости</b><span class="d">Не трогать приложения вне списка обхода: игры, лаунчеры, банки, рабочие программы</span></div><div class="set-ctl"><button class="switch on" aria-label="Щит совместимости"></button></div></div>
+          <div class="set-row"><div><b>Автопауза обхода при запуске игр<span class="chip-mini">compat</span></b><span class="d">На время игры обход целиком приостанавливается, после выхода — включается снова</span></div><div class="set-ctl"><button class="switch" aria-label="Автопауза обхода"></button></div></div>
+          <div class="set-row"><div><b>Исключать общие CDN из IP-правил</b><span class="d">Не применять IP-десинк к подсетям, на которых работают игры и банки</span></div><div class="set-ctl"><button class="switch on" aria-label="Исключать общие CDN"></button></div></div>
+          <div class="set-row"><div><b>Проверять обновления списков на конфликты</b><span class="d">Перед применением списков сверять их с защищёнными приложениями</span></div><div class="set-ctl"><button class="switch on" aria-label="Проверка конфликтов"></button></div></div>
+        </div>
+
+        <div class="card set-card">
+          <div class="set-head">DNS</div>
+          <div class="set-row"><div><b>DNS через HTTPS</b><span class="d">Запросы доменов идут в зашифрованном виде, без подмены провайдером</span></div><div class="set-ctl">
+            <select class="select" aria-label="DoH провайдер"><option>Google DNS · dns.google</option><option>Cloudflare · 1.1.1.1</option><option>Quad9 · dns.quad9.net</option></select>
+          </div></div>
+          <div class="set-row"><div><b>Встроенный кэш DNS</b><span class="d">Повторные подключения без задержки на резолв</span></div><div class="set-ctl"><button class="switch on" aria-label="Кэш DNS"></button></div></div>
+          <div class="set-row"><div><b>Подменять системный DNS</b><span class="d">Работает без ручной настройки браузеров; защищённые приложения не затрагивает</span></div><div class="set-ctl"><button class="switch on" aria-label="Системный DNS"></button></div></div>
+        </div>
+
+        <div class="card set-card">
+          <div class="set-head">Внешний вид</div>
+          <div class="set-row"><div><b>Тема</b><span class="d">Тёмная, светлая или как в системе</span></div><div class="set-ctl">
+            <div class="seg" data-setting="theme"><button data-theme="dark" class="on">Тёмная</button><button data-theme="light">Светлая</button><button data-theme="system">Системная</button></div>
+          </div></div>
+          <div class="set-row"><div><b>Mica-эффект Windows 11</b><span class="d">Полупрозрачный фон окна в цвет обоев</span></div><div class="set-ctl"><button class="switch on" aria-label="Mica-эффект"></button></div></div>
+          <div class="set-row"><div><b>Компактный режим</b><span class="d">Меньше отступов, больше данных на экране</span></div><div class="set-ctl"><button class="switch" aria-label="Компактный режим"></button></div></div>
+        </div>
+
+        <div class="card set-card">
+          <div class="set-head">О программе</div>
+          <div class="set-row"><div><b>Просвет 0.2.0</b><span class="d">Rust · MIT · Windows 10/11 · без телеметрии и рекламы</span></div><div class="set-ctl"><button class="btn btn-sm">Проверить обновления</button><button class="btn btn-sm">GitHub</button></div></div>
+        </div>
+      </section>
+
+    </div><!-- /content -->
+  </div><!-- /main -->
+</div><!-- /app -->
+
+<script>
+const $  = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
+const fmt = n => n.toLocaleString('ru-RU').replace(/\u00A0/g, ' ');
+
+/* ---------------- data ---------------- */
+const SERVICES = [
+  { id:'discord',   name:'Discord',    desc:'Голос, чаты, медиа',        ping:38, on:true,  domains:1280, ips:18400, strat:'ALT 3' },
+  { id:'youtube',   name:'YouTube',    desc:'Видео, Shorts, музыка',     ping:34, on:true,  domains:840,  ips:92400, strat:'ALT 3' },
+  { id:'instagram', name:'Instagram',  desc:'Лента, Reels, Direct',      ping:46, on:true,  domains:610,  ips:41300, strat:'ALT 3' },
+  { id:'telegram',  name:'Telegram',   desc:'Web, голос, медиа',         ping:29, on:true,  domains:420,  ips:12700, strat:'ALT 2' },
+  { id:'x',         name:'X (Twitter)',desc:'Лента и видео',             ping:52, on:true,  domains:390,  ips:8600,  strat:'SIMPLE FAKE' },
+  { id:'twitch',    name:'Twitch',     desc:'Стримы и чат',              ping:41, on:true,  domains:520,  ips:22100, strat:'ALT 3' },
+  { id:'soundcloud',name:'SoundCloud', desc:'Музыка и подкасты',         ping:44, on:true,  domains:180,  ips:5400,  strat:'ALT 3' },
+  { id:'spotify',   name:'Spotify',    desc:'Музыка и подкасты',         ping:37, on:true,  domains:240,  ips:9100,  strat:'DOMAIN TLS' },
+  { id:'steam',     name:'Steam',      desc:'Игры и сообщество',         ping:44, on:false, domains:310,  ips:14200, strat:'Щит' }
+];
+
+const PROFILES = [
+  { icon:'discord',   name:'Discord',         sub:'голос и чат',      chip:'FAKE TLS AUTO ALT 3', cls:'',       stat:'<b>работает</b> · 38 мс' },
+  { icon:'youtube',   name:'YouTube',         sub:'видео и Shorts',   chip:'FAKE TLS AUTO ALT 3', cls:'',       stat:'<b>работает</b> · 34 мс' },
+  { icon:'instagram', name:'Instagram',       sub:'лента и Reels',    chip:'FAKE TLS AUTO ALT 3', cls:'',       stat:'<b>работает</b> · 46 мс' },
+  { icon:'telegram',  name:'Telegram',        sub:'web и медиа',      chip:'FAKE TLS AUTO ALT 2', cls:'',       stat:'<b>работает</b> · 29 мс' },
+  { badge:'F76', bg:'linear-gradient(135deg,#5b7cff,#8b5cf6)', name:'Fallout 76',      sub:'игра', chip:'Не трогать · щит',           cls:'shield', stat:'<b>напрямую</b> · 0 изменённых пакетов' },
+  { badge:'TAR', bg:'linear-gradient(135deg,#f59e0b,#ef4444)', name:'The Atlas Reals', sub:'игра', chip:'MULTISPLIT · seqovl 681',    cls:'',       stat:'<b>работает</b> · 41 мс' },
+  { badge:'?',   bg:'linear-gradient(135deg,#64748b,#334155)', name:'Всё остальное',   sub:'неизвестные приложения', chip:'Не трогать', cls:'alt', stat:'по умолчанию', mute:true }
+];
+
+function renderProfiles(){
+  $('#profileList').innerHTML = PROFILES.map(p => `
+    <div class="prow">
+      ${p.icon ? `<span class="pic"><img src="icons/${p.icon}.svg" alt=""></span>` : `<span class="pic" style="background:${p.bg}">${p.badge}</span>`}
+      <div class="pn">${p.name}<small>${p.sub}</small></div>
+      <span class="pchip ${p.cls}">${p.chip}</span>
+      <span class="pstat ${p.mute ? 'mute' : ''}">${p.stat}</span>
+    </div>`).join('');
+}
+
+const STRATS = [
+  { name:'FAKE TLS AUTO ALT 2', score:98, ping:38, ok:'100%', goals:'12/12', desc:'Фейковые пакеты с автоподбором TTL · TLS + QUIC. Лучший результат на вашей сети.' },
+  { name:'FAKE TLS AUTO',       score:84, ping:52, ok:'96%',  goals:'12/12', desc:'Базовая версия без ALT-профиля. Надёжный запасной вариант.' },
+  { name:'MULTISPLIT · seqovl 681', score:76, ping:64, ok:'92%', goals:'11/12', desc:'Режет ClientHello на части и перекрывает последовательности. Хорош для YouTube и Discord.' },
+  { name:'SIMPLE FAKE ALT',     score:68, ping:71, ok:'88%',  goals:'11/12', desc:'Простые фейковые пакеты для провайдеров с мягким DPI.' },
+  { name:'OOB + FAKE · QUIC',   score:61, ping:79, ok:'83%',  goals:'10/12', desc:'Акцент на QUIC / HTTP3 и UDP-трафик.' }
+];
+let selectedStrat = 0;
+
+/* ---------------- dashboard service tiles ---------------- */
+function renderDashServices(){
+  $('#dashServices').innerHTML = SERVICES.slice(0, 8).map(s => `
+    <div class="svc-tile ${s.on ? '' : 'off'}">
+      <span class="svc-ic"><img src="icons/${s.id}.svg" alt=""></span>
+      <div class="meta">
+        <div class="nm">${s.name}</div>
+        <div class="st"><i class="dot ${s.on ? 'good' : 'idle'}"></i>${s.on ? 'Работает' : 'Не заблокирован'}</div>
+      </div>
+      ${s.on ? `<span class="ms">${s.ping} мс</span>` : ''}
+    </div>`).join('');
+}
+
+/* ---------------- services page ---------------- */
+function renderServiceCards(){
+  const cards = SERVICES.map(s => `
+    <article class="card svc-card ${s.on ? '' : 'is-off'}" data-id="${s.id}" data-search="${(s.name + ' ' + s.id + ' ' + s.desc).toLowerCase()}">
+      <div class="svc-top">
+        <span class="svc-ic"><img src="icons/${s.id}.svg" alt=""></span>
+        <button class="switch ${s.on ? 'on' : ''}" aria-pressed="${s.on}" aria-label="Обход ${s.name}"></button>
+      </div>
+      <div class="svc-name">${s.name}</div>
+      <div class="svc-desc">${s.desc}</div>
+      <div class="svc-meta"><i class="dot ${s.on ? 'good' : 'idle'}"></i>${s.on ? 'Работает' : 'Не заблокирован'}<span class="ping">${s.on ? s.ping + ' мс' : '—'}</span></div>
+      <div class="svc-foot"><span class="svc-counts">${fmt(s.domains)} доменов · ${fmt(s.ips)} IP</span><span class="prof ${s.on ? '' : 'shield'}">${s.on ? s.strat : 'Щит'}</span></div>
+    </article>`).join('');
+
+  const add = `
+    <div class="add-card" id="addCard" role="button" tabindex="0">
+      <div class="plus">+</div>
+      <b>Свой домен или IP</b>
+      <span>Добавим в обход за пару секунд</span>
+    </div>`;
+
+  $('#svcCards').innerHTML = cards + add;
+  applySearch();
+}
+
+function applySearch(){
+  const q = ($('#svcSearch').value || '').trim().toLowerCase();
+  $$('#svcCards .svc-card').forEach(c => {
+    c.style.display = (!q || c.dataset.search.includes(q)) ? '' : 'none';
+  });
+}
+
+$('#svcCards').addEventListener('click', e => {
+  const sw = e.target.closest('.switch');
+  if (!sw) return;
+  const card = sw.closest('.svc-card');
+  const s = SERVICES.find(x => x.id === card.dataset.id);
+  if (!s) return;
+  s.on = !s.on;
+  renderServiceCards();
+  renderDashServices();
+});
+$('#svcSearch').addEventListener('input', applySearch);
+
+/* ---------------- strategies ---------------- */
+const R = 20, C = 2 * Math.PI * R;
+function renderStrategies(){
+  $('#stratList').innerHTML = STRATS.map((s, i) => {
+    const sel = i === selectedStrat;
+    const badges = [];
+    if (i === 0) badges.push('<span class="badge best">рекомендована</span>');
+    if (sel) badges.push('<span class="badge sel">выбрана</span>');
+    const dash = (C * (1 - s.score / 100)).toFixed(1);
+    return `
+    <div class="card strat ${sel ? 'selected' : ''}" data-i="${i}">
+      <div class="score">
+        <svg viewBox="0 0 48 48"><circle class="track" cx="24" cy="24" r="${R}"/><circle class="val" cx="24" cy="24" r="${R}" stroke-dasharray="${C.toFixed(1)}" stroke-dashoffset="${dash}"/></svg>
+        <span class="num">${s.score}</span>
+      </div>
+      <div class="strat-main">
+        <div class="strat-name">${s.name} ${badges.join(' ')}</div>
+        <div class="strat-desc">${s.desc}</div>
+        <div class="strat-metrics"><span>Рукопожатие <b>${s.ping} мс</b></span><span>Успех <b>${s.ok}</b></span><span>Цели <b>${s.goals}</b></span></div>
+      </div>
+      <button class="btn btn-sm">${sel ? 'Выбрана' : 'Выбрать'}</button>
+    </div>`;
+  }).join('');
+}
+$('#stratList').addEventListener('click', e => {
+  const row = e.target.closest('.strat');
+  if (!row) return;
+  selectedStrat = Number(row.dataset.i);
+  renderStrategies();
+});
+$('#retestBtn').addEventListener('click', () => {
+  const b = $('#retestBtn');
+  b.textContent = 'Тестируем…';
+  setTimeout(() => { b.textContent = 'Готово · 4.2 с'; setTimeout(() => b.textContent = 'Перетестировать', 1600); }, 1400);
+});
+
+/* ---------------- navigation ---------------- */
+$$('.nav-item').forEach(btn => btn.addEventListener('click', () => {
+  $$('.nav-item').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  $$('.view').forEach(v => v.classList.remove('active'));
+  $('#view-' + btn.dataset.view).classList.add('active');
+  $('#pageTitle').textContent = btn.dataset.title;
+  $('#content').scrollTop = 0;
+}));
+document.addEventListener('click', e => {
+  const go = e.target.closest('[data-goto]');
+  if (go) $('.nav-item[data-view="' + go.dataset.goto + '"]').click();
+});
+
+/* ---------------- power button ---------------- */
+const SUB_ON  = 'Автопилот выбрал <b>FAKE TLS AUTO ALT 2</b> для вашей сети · отклик <b>38 мс</b>';
+const SUB_OFF = 'Нажмите на кнопку, чтобы включить обход. Профиль сети <b>«Домашняя»</b> загрузится автоматически.';
+$('#powerBtn').addEventListener('click', () => {
+  const off = $('#app').classList.toggle('off');
+  const on = !off;
+  $('#heroEyebrow').textContent = on ? 'ЗАЩИТА АКТИВНА' : 'ОБХОД ВЫКЛЮЧЕН';
+  $('#heroTitle').textContent   = on ? 'Обход включён' : 'Обход выключен';
+  $('#heroSub').innerHTML       = on ? SUB_ON : SUB_OFF;
+  const pill = $('#statusPill');
+  pill.classList.toggle('off', !on);
+  pill.innerHTML = `<i class="dot ${on ? 'good' : 'idle'}"></i>${on ? 'Обход активен' : 'Обход выключен'}`;
+});
+
+/* ---------------- theme ---------------- */
+let themePref = 'dark';
+function applyTheme(pref){
+  themePref = pref;
+  let t = pref;
+  if (t === 'system') t = window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  document.documentElement.dataset.theme = t;
+  $$('.seg[data-setting="theme"] button').forEach(b => b.classList.toggle('on', b.dataset.theme === pref));
+}
+$('#themeBtn').addEventListener('click', () => {
+  applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+});
+
+/* ---------------- generic switches & segmented controls ---------------- */
+document.addEventListener('click', e => {
+  const sw = e.target.closest('.switch');
+  if (sw && !sw.closest('#svcCards') && !sw.disabled) {
+    sw.classList.toggle('on');
+    sw.setAttribute('aria-pressed', sw.classList.contains('on'));
+  }
+  const segBtn = e.target.closest('.seg button');
+  if (segBtn) {
+    $$('button', segBtn.closest('.seg')).forEach(b => b.classList.remove('on'));
+    segBtn.classList.add('on');
+    if (segBtn.dataset.theme) applyTheme(segBtn.dataset.theme);
+  }
+});
+
+/* ---------------- compatibility helpers ---------------- */
+$('#reportAppBtn').addEventListener('click', () => {
+  const b = $('#reportAppBtn');
+  const orig = b.textContent;
+  b.textContent = 'Ищем приложение…';
+  setTimeout(() => { b.textContent = 'Готово: трафик исключён из обхода'; setTimeout(() => b.textContent = orig, 1800); }, 1300);
+});
+
+/* ---------------- init ---------------- */
+renderDashServices();
+renderServiceCards();
+renderProfiles();
+renderStrategies();
+</script>
+</body>
+</html>

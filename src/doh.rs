@@ -1,0 +1,944 @@
+//! Встроенный DoH (DNS over HTTPS):
+//!  * резолвер A-записей через JSON API (doh.sb → NextDNS → dns.google →
+//!    cloudflare-dns.com) с кэшем; используется проверкой сервисов и CLI;
+//!  * настройка системного DNS-over-HTTPS Windows 10/11 (doh.sb 45.11.45.11 +
+//!    NextDNS 217.146.2.63) с резервной копией исходных DNS-серверов и откатом.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+struct CacheEntry {
+    ips: Vec<Ipv4Addr>,
+    expires: Instant,
+}
+
+static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Резолв A-записей через встроенный DoH с TTL-кэшем (60..3600 с).
+/// Сбросить in-memory кэш DoH-ответов (при включении/выключении DoH).
+pub fn clear_cache() {
+    if let Ok(mut c) = cache().lock() {
+        c.clear();
+    }
+}
+
+pub fn resolve_a(host: &str) -> Result<Vec<Ipv4Addr>, String> {
+    let key = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if key.is_empty() {
+        return Err("пустой домен".into());
+    }
+    if let Ok(c) = cache().lock() {
+        if let Some(e) = c.get(&key) {
+            if Instant::now() < e.expires {
+                return Ok(e.ips.clone());
+            }
+        }
+    }
+    let (ips, ttl) = resolve_a_uncached(&key)?;
+    if let Ok(mut c) = cache().lock() {
+        if c.len() > 4096 {
+            c.clear();
+        }
+        c.insert(
+            key,
+            CacheEntry {
+                ips: ips.clone(),
+                expires: Instant::now() + Duration::from_secs(ttl),
+            },
+        );
+    }
+    Ok(ips)
+}
+
+/// Общий HTTP-агент с keep-alive: TLS-рукопожатие до doh.sb (~0.7 с) делается
+/// один раз на соединение, а повторные запросы идут ~0.3 с.
+fn doh_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_millis(2500))
+            .user_agent(concat!("Prosvet/", env!("CARGO_PKG_VERSION")))
+            .build()
+    })
+}
+
+/// (Адреса A, TTL, canonical-имя): canonical — последняя CNAME-цель из ответа
+/// (например, `mmx-ds.cdn.whatsapp.net` для всех поддоменов WhatsApp) или сам
+/// хост, если CNAME нет. По canonical-цели общий пул edge-IP.
+fn fetch_ips(host: &str, url: &str) -> Result<(Vec<Ipv4Addr>, u64, String), String> {
+    let resp = doh_agent()
+        .get(url)
+        .set("Accept", "application/dns-json")
+        .call()
+        .map_err(|e| format!("{}: {}", host, e))?;
+    let text = resp.into_string().map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let status = v.get("Status").and_then(|s| s.as_u64()).unwrap_or(0);
+    if status != 0 {
+        return Err(format!("DoH status {} для {}", status, host));
+    }
+    let mut ips: Vec<Ipv4Addr> = Vec::new();
+    let mut ttl: u64 = 300;
+    let mut canonical = String::new();
+    if let Some(ans) = v.get("Answer").and_then(|a| a.as_array()) {
+        for a in ans {
+            match a.get("type").and_then(|t| t.as_u64()) {
+                Some(1) => {
+                    if let Some(ip) = a
+                        .get("data")
+                        .and_then(|d| d.as_str())
+                        .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+                    {
+                        if let Some(t) = a.get("TTL").and_then(|t| t.as_u64()) {
+                            ttl = ttl.min(t);
+                        }
+                        if !ips.contains(&ip) {
+                            ips.push(ip);
+                        }
+                    }
+                }
+                Some(5) => {
+                    if let Some(d) = a.get("data").and_then(|d| d.as_str()) {
+                        let c = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                        if !c.is_empty() {
+                            canonical = c;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if ips.is_empty() {
+        return Err(format!("нет A-записей для {}", host));
+    }
+    if canonical.is_empty() {
+        canonical = norm_host(host);
+    }
+    Ok((ips, ttl.clamp(60, 3600), canonical))
+}
+
+/// Домены Meta (WhatsApp / Facebook / Instagram / Threads): их A-записи
+/// ротируются в пуле между доступными у провайдера адресами (например,
+/// 57.144.x) и заблокированными (31.13.x, 157.240.x — TCP timeout). Если
+/// отдать клиенту «плохой» IP, сервис «то работает, то нет» — поэтому такие
+/// ответы проверяем на TCP-доступность и выбираем рабочий адрес.
+pub fn is_meta_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        "whatsapp.com",
+        "whatsapp.net",
+        "facebook.com",
+        "facebook.net",
+        "fbcdn.net",
+        "fb.com",
+        "fbsbx.com",
+        "instagram.com",
+        "cdninstagram.com",
+        "threads.net",
+        "threads.com",
+        "messenger.com",
+        "meta.com",
+    ];
+    SUFFIXES.iter().any(|s| {
+        h == *s
+            || (h.len() > s.len()
+                && h.ends_with(*s)
+                && h.as_bytes()[h.len() - s.len() - 1] == b'.')
+    })
+}
+
+/// Верификатор сертификата для пробы доступности: нам нужен только сам факт
+/// завершения TLS-рукопожатия (ServerHello/Finished), а не проверка цепочки.
+/// SChannel/native-tls для этого не подходит: на этом ПК он тратит секунды на
+/// проверку отзыва сертификатов и не укладывается в короткий таймаут.
+#[derive(Debug)]
+struct AcceptAnyServerCert(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[allow(deprecated)]
+fn tls_probe_config() -> &'static Arc<rustls::ClientConfig> {
+    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = Arc::new(AcceptAnyServerCert(Arc::new(provider.clone())));
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("rustls default protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        Arc::new(cfg)
+    })
+}
+
+/// Полная проверка доступности: TCP до IP:443 + TLS-рукопожатие (rustls) с
+/// указанным SNI. Одного TCP-connect недостаточно: часть заблокированных IP
+/// (например, 31.13.82.36) принимает SYN, но режет ClientHello — браузер потом
+/// висит до таймаута. Рабочие edge-IP Meta проходят рукопожатие за ~0.2–0.8 с.
+pub fn tls_reachable(host: &str, ip: Ipv4Addr, timeout_ms: u64) -> bool {
+    let timeout = Duration::from_millis(timeout_ms.max(150));
+    let deadline = Instant::now() + timeout;
+    let addr = SocketAddr::new(IpAddr::V4(ip), 443);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let host = host.trim().trim_end_matches('.');
+    let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.to_string()) else {
+        return false;
+    };
+    let Ok(mut conn) =
+        rustls::ClientConnection::new(Arc::clone(tls_probe_config()), server_name)
+    else {
+        return false;
+    };
+    while conn.is_handshaking() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let _ = stream.set_write_timeout(Some(remaining));
+        match conn.complete_io(&mut stream) {
+            Ok((0, 0)) => return false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Оставить только IPv4, прошедшие TLS-рукопожатие с SNI `host` (порядок
+/// сохраняется; проверки идут параллельно — батч стоит один таймаут).
+pub fn filter_tls_reachable_parallel(host: &str, ips: &[Ipv4Addr], timeout_ms: u64) -> Vec<Ipv4Addr> {
+    if ips.is_empty() {
+        return Vec::new();
+    }
+    let ok: Vec<bool> = std::thread::scope(|s| {
+        let hs: Vec<_> = ips
+            .iter()
+            .map(|ip| {
+                let host = host.to_string();
+                s.spawn(move || tls_reachable(&host, *ip, timeout_ms))
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap_or(false)).collect()
+    });
+    ips.iter()
+        .zip(ok)
+        .filter(|(_, ok)| *ok)
+        .map(|(ip, _)| *ip)
+        .collect()
+}
+
+/// Кэш DNS-ответа Meta (JSON-резолвер и локальный DNS-прокси): 10 минут.
+pub const META_TTL_SECS: u64 = 600;
+/// Сколько времени проверенный edge-IP считается свежим (без перепроверки TLS).
+const EDGE_FRESH_SECS: u64 = 900;
+/// Максимальный возраст сохранённого на диске edge-IP, который ещё пробуем.
+const EDGE_MAX_AGE_SECS: u64 = 24 * 3600;
+
+#[derive(Clone, Copy)]
+struct MetaEdge {
+    ip: Ipv4Addr,
+    at: Instant,
+    unix: u64,
+}
+
+#[derive(Default)]
+struct MetaCache {
+    /// host (lowercase) → canonical CNAME-цель (например, mmx-ds.cdn.whatsapp.net)
+    canon: HashMap<String, String>,
+    /// canonical → проверенный edge-IP
+    edges: HashMap<String, MetaEdge>,
+    /// каталог для meta_edges.json (None — без сохранения на диск)
+    dir: Option<PathBuf>,
+}
+
+fn meta_cache_state() -> &'static Mutex<MetaCache> {
+    static META: OnceLock<Mutex<MetaCache>> = OnceLock::new();
+    META.get_or_init(|| Mutex::new(MetaCache::default()))
+}
+
+fn norm_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct PersistMeta {
+    canon: BTreeMap<String, String>,
+    edges: BTreeMap<String, PersistEdge>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistEdge {
+    ip: String,
+    unix: u64,
+}
+
+fn persist_path(dir: &Path) -> PathBuf {
+    dir.join("meta_edges.json")
+}
+
+fn load_meta_persist(dir: &Path, g: &mut MetaCache) {
+    let Ok(text) = std::fs::read_to_string(persist_path(dir)) else {
+        return;
+    };
+    let Ok(p) = serde_json::from_str::<PersistMeta>(text.trim_start_matches('\u{feff}')) else {
+        return;
+    };
+    for (k, v) in p.canon {
+        if !k.is_empty() && !v.is_empty() {
+            g.canon.insert(k, v);
+        }
+    }
+    let now = crate::util::now_unix();
+    for (k, v) in p.edges {
+        let Ok(ip) = v.ip.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let age = now.saturating_sub(v.unix);
+        if age > EDGE_MAX_AGE_SECS {
+            continue;
+        }
+        let at = Instant::now()
+            .checked_sub(Duration::from_secs(age))
+            .unwrap_or_else(Instant::now);
+        g.edges.insert(k, MetaEdge { ip, at, unix: v.unix });
+    }
+}
+
+fn save_meta_locked(g: &MetaCache) {
+    let Some(dir) = g.dir.as_ref() else {
+        return;
+    };
+    let mut p = PersistMeta::default();
+    p.canon = g
+        .canon
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (k, e) in &g.edges {
+        p.edges.insert(
+            k.clone(),
+            PersistEdge {
+                ip: e.ip.to_string(),
+                unix: e.unix,
+            },
+        );
+    }
+    let Ok(data) = serde_json::to_string_pretty(&p) else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = dir.join("meta_edges.json.tmp");
+    if std::fs::write(&tmp, data).is_ok() {
+        let _ = std::fs::rename(&tmp, persist_path(dir));
+    }
+}
+
+/// Задать каталог для сохранения проверенных edge-IP Meta между запусками
+/// (`%APPDATA%\Prosvet\meta_edges.json`) и загрузить кэш с диска.
+pub fn init_meta_cache(data_dir: &Path) {
+    if let Ok(mut g) = meta_cache_state().lock() {
+        if g.dir.as_deref() == Some(data_dir) {
+            return;
+        }
+        g.canon.clear();
+        g.edges.clear();
+        g.dir = Some(data_dir.to_path_buf());
+        load_meta_persist(data_dir, &mut g);
+    }
+}
+
+/// Canonical-цель хоста (CNAME) или сам хост, если ещё не известно.
+pub fn canonical_for(host: &str) -> String {
+    let key = norm_host(host);
+    meta_cache_state()
+        .lock()
+        .ok()
+        .and_then(|g| g.canon.get(&key).cloned())
+        .unwrap_or(key)
+}
+
+/// Известна ли canonical-цель для хоста (можно отвечать из кэша без DoH).
+pub fn canonical_known(host: &str) -> bool {
+    let key = norm_host(host);
+    meta_cache_state()
+        .lock()
+        .ok()
+        .map(|g| g.canon.contains_key(&key))
+        .unwrap_or(false)
+}
+
+/// Запомнить CNAME-цель: все поддомены WhatsApp (`web.whatsapp.com`,
+/// `static.whatsapp.net`, `mmg.whatsapp.net`, ...) указывают на
+/// `mmx-ds.cdn.whatsapp.net` и делят один проверенный edge-IP.
+pub fn remember_meta_canon(host: &str, canonical: &str) {
+    let key = norm_host(host);
+    let canon = norm_host(canonical);
+    if key.is_empty() || canon.is_empty() || key == canon {
+        return;
+    }
+    if let Ok(mut g) = meta_cache_state().lock() {
+        if g.canon.get(&key).map(String::as_str) == Some(canon.as_str()) {
+            return;
+        }
+        if g.canon.len() > 4096 {
+            g.canon.clear();
+        }
+        g.canon.insert(key, canon);
+        save_meta_locked(&g);
+    }
+}
+
+/// Проверить/перепроверить edge-IP по ключу (canonical-цели).
+fn cached_edge_for_key(g: &mut MetaCache, key: &str, host: &str) -> Option<Ipv4Addr> {
+    let edge = *g.edges.get(key)?;
+    let age = edge.at.elapsed();
+    if age <= Duration::from_secs(EDGE_FRESH_SECS) {
+        return Some(edge.ip);
+    }
+    if age <= Duration::from_secs(EDGE_MAX_AGE_SECS) && tls_reachable(host, edge.ip, 1200) {
+        let now = Instant::now();
+        if let Some(e) = g.edges.get_mut(key) {
+            e.at = now;
+            e.unix = crate::util::now_unix();
+        }
+        let ip = edge.ip;
+        save_meta_locked(g);
+        return Some(ip);
+    }
+    g.edges.remove(key);
+    save_meta_locked(g);
+    None
+}
+
+/// Последний рабочий edge-IP для домена Meta (по canonical-цели). Свежий
+/// (<15 мин) возвращается без сетевых проверок; более старый перепроверяется
+/// TLS-рукопожатием; недоступный/старше суток — удаляется.
+pub fn cached_meta_edge(host: &str) -> Option<Ipv4Addr> {
+    let key = norm_host(host);
+    let mut g = meta_cache_state().lock().ok()?;
+    let canon = g.canon.get(&key).cloned().unwrap_or_else(|| key.clone());
+    cached_edge_for_key(&mut g, &canon, host)
+}
+
+/// Запомнить рабочий edge-IP для домена Meta (под canonical-целью хоста).
+pub fn remember_meta_edge(host: &str, ip: Ipv4Addr) {
+    let key = norm_host(host);
+    let mut g = match meta_cache_state().lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let canon = g.canon.get(&key).cloned().unwrap_or_else(|| key.clone());
+    if g.edges.len() > 512 {
+        g.edges.clear();
+    }
+    g.edges.insert(
+        canon,
+        MetaEdge {
+            ip,
+            at: Instant::now(),
+            unix: crate::util::now_unix(),
+        },
+    );
+    save_meta_locked(&g);
+}
+
+/// Прогрев при старте локального DNS-прокси: заранее подбираем рабочие edge-IP
+/// для частых Meta-хостов (в фоне, по 2 хоста за раз) и прогреваем keep-alive
+/// соединения с doh.sb, чтобы первые запросы браузера отвечали быстро.
+/// Уже проверенные (в т.ч. сохранённые на диске) edge-IP пропускаются.
+pub fn warm_meta_edges() {
+    const HOSTS: &[&str] = &[
+        "web.whatsapp.com",
+        "static.whatsapp.net",
+        "mmg.whatsapp.net",
+        "scontent.whatsapp.net",
+        "www.whatsapp.com",
+        "www.instagram.com",
+        "www.facebook.com",
+    ];
+    for chunk in HOSTS.chunks(2) {
+        std::thread::scope(|s| {
+            for h in chunk {
+                s.spawn(move || {
+                    if cached_meta_edge(h).is_none() {
+                        // без JSON-кэша: неудачная попытка (обход ещё не запущен)
+                        // не должна блокировать повторный прогрев на 60 с
+                        let _ = resolve_a_uncached(h);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Запрос без кэша. Порядок провайдеров важен: doh.sb и NextDNS чаще отдают
+/// рабочие IP для Meta (Instagram/WhatsApp/Facebook), тогда как dns.google и
+/// Cloudflare на этом провайдере отдают IP из заблокированного диапазона
+/// (31.13.x / 157.240.x — TCP timeout). Fallback — NextDNS, dns.google, Cloudflare.
+///
+/// Для доменов Meta: общий по canonical-цели edge-IP (15 мин свежий), иначе
+/// перебор ответов doh.sb (пул A-записей ротируется) с TLS-проверкой.
+pub fn resolve_a_uncached(host: &str) -> Result<(Vec<Ipv4Addr>, u64), String> {
+    let urls = [
+        format!("https://doh.sb/dns-query?name={}&type=A", host),
+        format!("https://dns.nextdns.io/dns-query?name={}&type=A", host),
+        format!("https://dns.google/resolve?name={}&type=A", host),
+        format!("https://cloudflare-dns.com/dns-query?name={}&type=A", host),
+    ];
+    if is_meta_host(host) {
+        // Уже знаем рабочий edge (по canonical-цели) — не перебираем пул заново.
+        if let Some(ip) = cached_meta_edge(host) {
+            return Ok((vec![ip], META_TTL_SECS));
+        }
+        let mut last_err = String::new();
+        // 2 батча по 4 параллельных запроса к doh.sb: каждый ответ содержит
+        // случайный IP из пула Meta; проверяем кандидатов параллельно.
+        for _batch in 0..2 {
+            let fetched: Vec<(Vec<Ipv4Addr>, u64, String)> = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..4)
+                    .map(|_| s.spawn(|| fetch_ips(host, &urls[0])))
+                    .collect();
+                hs.into_iter()
+                    .filter_map(|h| h.join().ok().and_then(|r| r.ok()))
+                    .collect()
+            });
+            if fetched.is_empty() {
+                last_err = "doh.sb недоступен".into();
+                break;
+            }
+            let mut candidates: Vec<Ipv4Addr> = Vec::new();
+            for (ips, _ttl, canonical) in &fetched {
+                remember_meta_canon(host, canonical);
+                for ip in ips {
+                    if !candidates.contains(ip) {
+                        candidates.push(*ip);
+                    }
+                }
+            }
+            // общий edge пула (например, mmx-ds.cdn.whatsapp.net), уже
+            // проверенный другим хостом WhatsApp
+            if let Some(ip) = cached_meta_edge(host) {
+                return Ok((vec![ip], META_TTL_SECS));
+            }
+            let ok = filter_tls_reachable_parallel(host, &candidates, 1200);
+            if let Some(ip) = ok.first().copied() {
+                remember_meta_edge(host, ip);
+                return Ok((ok, META_TTL_SECS));
+            }
+        }
+        // Достижимый IP найти не удалось (или doh.sb недоступен) — отдаём
+        // обычный ответ fallback-резолверов с коротким кэшем (15–60 с).
+        let mut errs = 0u32;
+        for url in &urls[1..] {
+            match fetch_ips(host, url) {
+                Ok((ips, ttl, canonical)) => {
+                    remember_meta_canon(host, &canonical);
+                    return Ok((ips, ttl.min(60)));
+                }
+                Err(e) => {
+                    last_err = e;
+                    errs += 1;
+                    if errs >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        return Err(if last_err.is_empty() {
+            "DoH недоступен".into()
+        } else {
+            last_err
+        });
+    }
+    let mut last = String::new();
+    for url in &urls {
+        match fetch_ips(host, url) {
+            Ok((ips, ttl, _canonical)) => return Ok((ips, ttl)),
+            Err(e) => last = e,
+        }
+    }
+    Err(if last.is_empty() {
+        "DoH недоступен".into()
+    } else {
+        last
+    })
+}
+
+/// Путь к резервной копии исходных DNS-настроек интерфейсов.
+pub fn backup_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("doh_backup.json")
+}
+
+/// Запустить PowerShell-скрипт (через временный .ps1 с UTF-8 BOM) скрыто и
+/// вернуть stdout. Скрипт печатает "OK" при успехе или "ERR <причина>".
+fn run_ps(data_dir: &Path, script: &str) -> Result<String, String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let path = data_dir.join("doh_setup.ps1");
+    let mut bytes = Vec::with_capacity(script.len() + 3);
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]); // UTF-8 BOM (кириллица в ошибках)
+    bytes.extend_from_slice(script.as_bytes());
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    let out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &path.to_string_lossy(),
+        ])
+        .creation_flags(crate::util::CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&path);
+    let out = out?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if let Some(rest) = stdout.lines().find_map(|l| l.trim().strip_prefix("ERR ")) {
+        return Err(rest.trim().to_string());
+    }
+    if out.status.success() && stdout.contains("OK") {
+        Ok(stdout)
+    } else {
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        Err(format!("PowerShell: {}", crate::util::truncate_chars(&msg, 200)))
+    }
+}
+
+/// Включить системный DoH: настроить шаблоны doh.sb/NextDNS и переключить
+/// активные интерфейсы с DNS на 45.11.45.11 + 217.146.2.63 (AutoUpgrade → DoH).
+/// Исходные DNS-серверы и DHCP-состояние сохраняются в `doh_backup.json`.
+pub fn apply_system(data_dir: &Path) -> Result<String, String> {
+    if !crate::procs::is_elevated() {
+        return Err("нужны права администратора — запустите Просвет от имени администратора".into());
+    }
+    let backup = backup_path(data_dir).display().to_string().replace('\'', "''");
+    let ps = format!(
+        r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+try {{
+  $backup = '{backup}'
+  if (-not (Test-Path $backup)) {{
+    $list = @()
+    foreach ($i in Get-NetIPInterface -AddressFamily IPv4) {{
+      if ($i.ConnectionState -ne 'Connected') {{ continue }}
+      $d = Get-DnsClientServerAddress -InterfaceIndex $i.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+      if ($d -and $d.ServerAddresses -and $d.ServerAddresses.Count -gt 0) {{
+        $list += [pscustomobject]@{{ index = [int]$i.InterfaceIndex; alias = [string]$i.InterfaceAlias; dhcp = ($i.Dhcp -eq 'Enabled'); servers = @($d.ServerAddresses) }}
+      }}
+    }}
+    if ($list.Count -eq 0) {{ throw 'не найдено активных интерфейсов с DNS' }}
+    $list | ConvertTo-Json -Depth 4 | Set-Content -Path $backup -Encoding UTF8
+  }}
+  foreach ($s in @(
+    @{{ip='45.11.45.11'; tpl='https://doh.sb/dns-query'}},
+    @{{ip='217.146.2.63'; tpl='https://dns.nextdns.io/dns-query'}}
+  )) {{
+    & netsh dns add encryption ("server=" + $s.ip) ("dohtemplate=" + $s.tpl) autoupgrade=yes udpfallback=no 2>&1 | Out-Null
+    & netsh dns set encryption ("server=" + $s.ip) ("dohtemplate=" + $s.tpl) autoupgrade=yes udpfallback=no 2>&1 | Out-Null
+  }}
+  & netsh dns set global doh=yes 2>&1 | Out-Null
+  $entries = @(Get-Content $backup -Raw | ConvertFrom-Json)
+  foreach ($e in $entries) {{
+    $idx = [int]$e.index
+    & netsh dns set interface ("name=" + $idx) ddr=yes ddrfallback=no 2>&1 | Out-Null
+    Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @('45.11.45.11','217.146.2.63') -ErrorAction Stop | Out-Null
+  }}
+  Clear-DnsClientCache -ErrorAction SilentlyContinue
+  Write-Output 'OK'
+}} catch {{
+  Write-Output ('ERR ' + $_.Exception.Message)
+}}
+"#,
+        backup = backup
+    );
+    let out = run_ps(data_dir, &ps)?;
+    let _ = out;
+    clear_cache();
+    Ok("Системный DNS переключён на DoH (doh.sb / NextDNS)".into())
+}
+
+/// Включить локальный DoH-прокси как системный DNS: активные интерфейсы
+/// переключаются на 127.0.0.1 (обычный DNS до локального прокси `dns_proxy`,
+/// который сам ходит в интернет по HTTPS). Бэкап/откат — тот же `doh_backup.json`.
+pub fn apply_system_local(data_dir: &Path) -> Result<String, String> {
+    if !crate::procs::is_elevated() {
+        return Err("нужны права администратора — запустите Просвет от имени администратора".into());
+    }
+    let backup = backup_path(data_dir).display().to_string().replace('\'', "''");
+    let ps = format!(
+        r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+try {{
+  $backup = '{backup}'
+  if (-not (Test-Path $backup)) {{
+    $list = @()
+    foreach ($i in Get-NetIPInterface -AddressFamily IPv4) {{
+      if ($i.ConnectionState -ne 'Connected') {{ continue }}
+      $d = Get-DnsClientServerAddress -InterfaceIndex $i.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+      if ($d -and $d.ServerAddresses -and $d.ServerAddresses.Count -gt 0) {{
+        $list += [pscustomobject]@{{ index = [int]$i.InterfaceIndex; alias = [string]$i.InterfaceAlias; dhcp = ($i.Dhcp -eq 'Enabled'); servers = @($d.ServerAddresses) }}
+      }}
+    }}
+    if ($list.Count -eq 0) {{ throw 'не найдено активных интерфейсов с DNS' }}
+    $list | ConvertTo-Json -Depth 4 | Set-Content -Path $backup -Encoding UTF8
+  }}
+  $entries = @(Get-Content $backup -Raw | ConvertFrom-Json)
+  foreach ($e in $entries) {{
+    $idx = [int]$e.index
+    & netsh dns set interface ("name=" + $idx) ddr=no ddrfallback=no 2>&1 | Out-Null
+    Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @('127.0.0.1') -ErrorAction Stop | Out-Null
+  }}
+  Clear-DnsClientCache -ErrorAction SilentlyContinue
+  Write-Output 'OK'
+}} catch {{
+  Write-Output ('ERR ' + $_.Exception.Message)
+}}
+"#,
+        backup = backup
+    );
+    let out = run_ps(data_dir, &ps)?;
+    let _ = out;
+    clear_cache();
+    // Страховка: если Просвет закроют/он упадёт, системный DNS не должен
+    // остаться на мёртвом 127.0.0.1 — сторож вернёт удалённые DoH-серверы.
+    spawn_dns_watchdog();
+    Ok("Системный DNS переключён на локальный DoH-прокси 127.0.0.1".into())
+}
+
+/// Ждать завершения процесса `pid` (для сторожа системного DNS).
+fn wait_pid_exit(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS,
+    };
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_ACCESS_RIGHTS(SYNCHRONIZE), false, pid) else {
+            return false;
+        };
+        let _ = WaitForSingleObject(h, INFINITE);
+        let _ = CloseHandle(h);
+        true
+    }
+}
+
+/// Запустить фоновый сторож системного DNS (тот же exe с `--dns-watchdog <pid>`).
+/// Наследует права родителя (запущенный от администратора сторож тоже сможет
+/// менять системный DNS).
+pub fn spawn_dns_watchdog() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let pid = std::process::id().to_string();
+    let _ = Command::new(exe)
+        .args(["--dns-watchdog", &pid])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(crate::util::CREATE_NO_WINDOW)
+        .spawn();
+}
+
+/// Тело сторожа: ждёт выхода Prosvet и возвращает системный DNS в рабочее
+/// состояние — удалённые DoH-серверы (doh.sb/NextDNS), если DoH включён в
+/// конфиге, иначе исходные DNS из бэкапа. Если Просвет уже перезапущен —
+/// ничего не делает (новый экземпляр сам управляет DNS).
+pub fn watchdog_run(parent_pid: u32) {
+    if parent_pid != 0 && !wait_pid_exit(parent_pid) {
+        return;
+    }
+    // Даём возможному новому экземпляру приложения время подняться.
+    std::thread::sleep(Duration::from_secs(2));
+    let me = std::process::id();
+    let another = crate::procs::enumerate_processes()
+        .iter()
+        .any(|p| p.pid != me && p.exe_lower() == "prosvet.exe");
+    if another {
+        return;
+    }
+    let data_dir = std::env::var_os("PROSVET_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join("Prosvet")
+        });
+    let cfg = crate::config::load(&data_dir);
+    if cfg.doh_enabled {
+        let _ = apply_system(&data_dir);
+    } else {
+        let _ = revert_system(&data_dir);
+    }
+}
+
+/// Вернуть исходные DNS-серверы из `doh_backup.json` (DHCP → Reset, статические →
+/// прежние адреса), выключить AutoUpgrade у настроенных DoH-серверов, сбросить кэш DNS.
+pub fn revert_system(data_dir: &Path) -> Result<String, String> {
+    if !crate::procs::is_elevated() {
+        return Err("нужны права администратора — запустите Просвет от имени администратора".into());
+    }
+    let backup = backup_path(data_dir).display().to_string().replace('\'', "''");
+    let ps = format!(
+        r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+try {{
+  $backup = '{backup}'
+  if (Test-Path $backup) {{
+    $entries = @(Get-Content $backup -Raw | ConvertFrom-Json)
+    foreach ($e in $entries) {{
+      $idx = [int]$e.index
+      if ($e.dhcp) {{ Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses -ErrorAction Stop | Out-Null }}
+      else {{ Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @($e.servers) -ErrorAction Stop | Out-Null }}
+      & netsh dns set interface ("name=" + $idx) ddr=no ddrfallback=no 2>&1 | Out-Null
+    }}
+  }} else {{
+    foreach ($i in Get-NetIPInterface -AddressFamily IPv4) {{
+      if ($i.ConnectionState -ne 'Connected') {{ continue }}
+      $d = Get-DnsClientServerAddress -InterfaceIndex $i.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+      if ($d -and ($d.ServerAddresses -contains '45.11.45.11' -or $d.ServerAddresses -contains '217.146.2.63' -or $d.ServerAddresses -contains '127.0.0.1' -or $d.ServerAddresses -contains '1.1.1.1' -or $d.ServerAddresses -contains '8.8.8.8')) {{
+        Set-DnsClientServerAddress -InterfaceIndex $i.InterfaceIndex -ResetServerAddresses -ErrorAction Stop | Out-Null
+      }}
+    }}
+  }}
+  foreach ($ip in @('45.11.45.11','217.146.2.63','1.1.1.1','8.8.8.8')) {{
+    & netsh dns set encryption ("server=" + $ip) autoupgrade=no udpfallback=no 2>&1 | Out-Null
+  }}
+  if (Test-Path $backup) {{ Remove-Item $backup -Force -ErrorAction SilentlyContinue }}
+  Clear-DnsClientCache -ErrorAction SilentlyContinue
+  Write-Output 'OK'
+}} catch {{
+  Write-Output ('ERR ' + $_.Exception.Message)
+}}
+"#,
+        backup = backup
+    );
+    let out = run_ps(data_dir, &ps)?;
+    let _ = out;
+    clear_cache();
+    Ok("DNS-серверы восстановлены".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_path_is_in_data_dir() {
+        let p = backup_path(Path::new("C:/data"));
+        assert!(p.ends_with("doh_backup.json"));
+    }
+
+    #[test]
+    fn meta_hosts_are_detected() {
+        assert!(is_meta_host("web.whatsapp.com"));
+        assert!(is_meta_host("WHATSAPP.NET."));
+        assert!(is_meta_host("mmx-ds.cdn.whatsapp.net"));
+        assert!(is_meta_host("www.facebook.com"));
+        assert!(is_meta_host("scontent.cdninstagram.com"));
+        assert!(is_meta_host("static.xx.fbcdn.net"));
+        assert!(is_meta_host("www.threads.net"));
+        assert!(is_meta_host("whatsapp.com"));
+        assert!(!is_meta_host("notwhatsapp.com"));
+        assert!(!is_meta_host("whatsapp.com.evil.example"));
+        assert!(!is_meta_host("discord.com"));
+        assert!(!is_meta_host(""));
+    }
+
+    #[test]
+    fn meta_edges_share_canonical_and_persist() {
+        let dir = std::env::temp_dir().join(format!("prosvet-meta-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        init_meta_cache(&dir);
+        remember_meta_canon("web.whatsapp.com", "mmx-ds.cdn.whatsapp.net");
+        remember_meta_canon("static.whatsapp.net", "mmx-ds.cdn.whatsapp.net");
+        let ip = Ipv4Addr::new(57, 144, 187, 32);
+        remember_meta_edge("web.whatsapp.com", ip);
+        assert_eq!(cached_meta_edge("web.whatsapp.com"), Some(ip));
+        // все поддомены WhatsApp с тем же canonical делят один edge-IP
+        assert_eq!(cached_meta_edge("static.whatsapp.net"), Some(ip));
+        assert!(canonical_known("static.whatsapp.net"));
+        assert_eq!(
+            canonical_for("static.whatsapp.net"),
+            "mmx-ds.cdn.whatsapp.net"
+        );
+        let text = std::fs::read_to_string(persist_path(&dir)).unwrap();
+        assert!(text.contains("mmx-ds.cdn.whatsapp.net"));
+        assert!(text.contains("57.144.187.32"));
+        // повторная загрузка с диска
+        {
+            let mut g = meta_cache_state().lock().unwrap();
+            g.canon.clear();
+            g.edges.clear();
+            g.dir = None;
+        }
+        init_meta_cache(&dir);
+        assert_eq!(cached_meta_edge("static.whatsapp.net"), Some(ip));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

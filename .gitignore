@@ -1,0 +1,20 @@
+# Build output
+/target/
+*.old
+*.new
+
+# Release binaries/archives (published as GitHub Release assets, not in git)
+/dist/*.zip
+/dist/*.exe
+/dist/SHA256SUMS.txt
+/dist/Prosvet/*.exe
+
+# Local runtime/dev artifacts
+/dist/Prosvet/logs/
+*.log
+*.tmp
+
+# Internal development journal / QA notes (kept locally)
+/docs/HANDOFF.md
+/docs/QA_MATRIX.md
+/docs/ROADMAP_1.0.md

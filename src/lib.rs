@@ -1,0 +1,26 @@
+pub mod backend;
+pub mod config;
+pub mod desync;
+pub mod diag;
+pub mod dns_proxy;
+pub mod doh;
+pub mod flow;
+pub mod i18n;
+pub mod lists;
+pub mod native;
+pub mod native_engine;
+pub mod native_strategy;
+pub mod planner;
+pub mod probe;
+pub mod procs;
+pub mod shield;
+pub mod strategies;
+pub mod tg_proxy;
+pub mod theme;
+pub mod ui;
+pub mod update;
+pub mod util;
+pub mod windivert;
+
+pub const APP_NAME: &str = "РџСЂРѕСЃРІРµС‚";
+pub const VERSION: &str = "1.0.0";
