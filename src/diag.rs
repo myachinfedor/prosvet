@@ -234,7 +234,12 @@ pub fn collect(paths: &Paths, input: &DiagInput) -> Result<String, String> {
         &paths.logs().join("engine.log"),
         1_500_000,
     );
-    write_warp_lines(&dir.join("warp_tunnel.log"), &paths.logs().join("engine.log"));
+    let warp_log = paths.logs().join("warp_tunnel.log");
+    if warp_log.exists() {
+        write_tail(&dir.join("warp_tunnel.log"), &warp_log, 768_000);
+    } else {
+        write_warp_lines(&dir.join("warp_tunnel.log"), &paths.logs().join("engine.log"));
+    }
     write_tail(
         &dir.join("tg_proxy.log"),
         &paths.logs().join("tg_proxy.log"),

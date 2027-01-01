@@ -301,7 +301,7 @@ enum Cmd {
     ListsDone(Result<ListStats, String>),
     ReloadLists,
     PushEvent(u8, String, String),
-    SetApexTunnel(bool),
+
     Shutdown,
 }
 
@@ -330,7 +330,7 @@ fn spawn_native(
     group_profiles: &str,
     strategy_file: Option<&str>,
     group_strategies: &str,
-    apex_tunnel: bool,
+    allow_tunnel: bool,
 ) -> Result<Child, String> {
     let exe = paths.exe_dir.join("Prosvet-cli.exe");
     if !exe.exists() {
@@ -383,11 +383,13 @@ fn spawn_native(
     } else {
         cmd.env("PROSVET_GROUP_STRATEGIES", group_strategies);
     }
-    if apex_tunnel {
-        cmd.env("PROSVET_APEX_TUNNEL", "1");
-    } else {
+    if allow_tunnel {
         cmd.env_remove("PROSVET_APEX_TUNNEL");
+    } else {
+        // Тестовые/автопилотные движки не должны читать запрос туннеля.
+        cmd.env("PROSVET_APEX_TUNNEL", "0");
     }
+    cmd.env_remove("PROSVET_APEX_TUNNEL_ALL");
     cmd.spawn()
         .map_err(|e| crate::i18n::fmt_t("native-режим: {}", &[e.to_string()]))
 }
@@ -402,7 +404,6 @@ struct EngineCtl {
     started: Option<Instant>,
     paused_apps: Vec<String>,
     log_path: PathBuf,
-    apex_tunnel: bool,
 }
 
 /// Лог движка дописывается между перезапусками (чтобы диагностика видела
@@ -602,7 +603,7 @@ fn do_start(
             "",
             Some(&strat.file),
             &group_strat_env,
-            ctl.apex_tunnel,
+            true,
         )
     } else {
         spawn_engine(
@@ -1931,7 +1932,6 @@ fn controller_loop(
         started: None,
         paused_apps: Vec::new(),
         log_path,
-        apex_tunnel: false,
     };
 
     let health_secs: u64 = std::env::var("PROSVET_HEALTH_SEC")
@@ -2639,16 +2639,6 @@ fn controller_loop(
                 Cmd::PushEvent(kind, title, detail) => {
                     push_event_raw(&snap, kind, &title, &detail);
                 }
-                Cmd::SetApexTunnel(on) => {
-                    if ctl.apex_tunnel != on {
-                        ctl.apex_tunnel = on;
-                        if ctl.child.is_some() && ctl.native {
-                            stop_child(&mut ctl);
-                            ctl.paused_apps.clear();
-                            do_start(&mut ctl, &paths, &cfg, &snap, &library);
-                        }
-                    }
-                }
                 Cmd::Shutdown => break 'outer,
             }
         }
@@ -2784,17 +2774,24 @@ impl Backend {
             let (p, c, s) = (paths.clone(), cfg.clone(), snap.clone());
             std::thread::spawn(move || controller_loop(p, c, s, rx, tx_work, shutdown_done_work))
         };
-        // process monitor + встроенный WARP для Apex Legends (WireGuard внутри
-        // native-движка, только трафик Apex/EA, fail-open)
+        // process monitor + встроенный WARP для Apex Legends: движок читает
+        // запрос из apex_tunnel.request ("off" | "target" | "all") и сам
+        // поднимает WireGuard-туннель без перезапуска; статус — в
+        // apex_tunnel.status ("off" | "starting" | "on" | "failed: ...").
         {
             let (tx2, c2, s2) = (tx.clone(), cfg.clone(), snap.clone());
             let data_dir = paths.data_dir.clone();
+            let req_path = data_dir.join("apex_tunnel.request");
+            let status_path = data_dir.join("apex_tunnel.status");
+            let _ = std::fs::write(&req_path, "off");
+            let _ = std::fs::remove_file(&status_path);
             std::thread::spawn(move || {
                 let _ = std::fs::remove_file(data_dir.join("warp_auto.flag"));
-                let mut tunnel_on = false;
-                let mut next_try = Instant::now();
-                let mut fail_notified = false;
+                let mut written = String::from("off");
+                let mut last_status = String::new();
+                let mut fail_reported = String::new();
                 let mut non_native_notified = false;
+                let mut was_active = false;
                 loop {
                     let c = c2.lock().map(|g| g.clone()).unwrap_or_default();
                     let procs = procs::enumerate_processes();
@@ -2804,68 +2801,82 @@ impl Backend {
                     }
                     let apex = procs
                         .iter()
-                        .any(|p| crate::warp_tunnel::is_apex_exe(&p.exe_lower()));
+                        .any(crate::warp_tunnel::is_apex_launch_process);
                     let active = s2
                         .lock()
                         .map(|s| s.status.is_active())
                         .unwrap_or(false);
                     let native_mode = c.engine_mode == "native";
                     let want = apex && c.apex_warp && active && native_mode;
-                    if want {
-                        if !tunnel_on && Instant::now() >= next_try {
-                            match crate::warp_tunnel::load_or_register(&data_dir) {
-                                Ok(_) => {
-                                    let _ = tx2.send(Cmd::SetApexTunnel(true));
-                                    tunnel_on = true;
-                                    fail_notified = false;
-                                    let _ = tx2.send(Cmd::PushEvent(
-                                        1,
-                                        crate::i18n::t("Встроенный WARP для Apex включён").into(),
-                                        crate::i18n::t("WireGuard-туннель активен только для процессов Apex/EA; остальные приложения не затрагиваются").into(),
-                                    ));
-                                }
-                                Err(e) => {
-                                    if !fail_notified {
-                                        let _ = tx2.send(Cmd::PushEvent(
-                                            3,
-                                            crate::i18n::t("Не удалось подготовить встроенный WARP").into(),
-                                            e,
-                                        ));
-                                        fail_notified = true;
-                                    }
-                                    next_try = Instant::now() + Duration::from_secs(15);
-                                }
-                            }
-                        }
+                    let desired = if want {
+                        if c.apex_warp_all { "all" } else { "target" }
                     } else {
-                        fail_notified = false;
-                        if apex && c.apex_warp && active && !native_mode {
-                            if !non_native_notified {
-                                let _ = tx2.send(Cmd::PushEvent(
-                                    2,
-                                    crate::i18n::t("Встроенный WARP доступен только в native-режиме").into(),
-                                    crate::i18n::t("Переключите движок на native в настройках, чтобы Apex Legends работал через встроенный WARP").into(),
-                                ));
-                                non_native_notified = true;
-                            }
-                        } else {
-                            non_native_notified = false;
+                        "off"
+                    };
+                    if desired != written {
+                        let tmp = req_path.with_extension("request.tmp");
+                        if std::fs::write(&tmp, desired).is_err()
+                            || std::fs::rename(&tmp, &req_path).is_err()
+                        {
+                            let _ = std::fs::write(&req_path, desired);
                         }
-                        if tunnel_on {
-                            let _ = tx2.send(Cmd::SetApexTunnel(false));
-                            tunnel_on = false;
+                        written = desired.to_string();
+                    }
+                    // Статус из движка: off | starting | on | failed: ...
+                    let status = std::fs::read_to_string(&status_path)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if status != last_status {
+                        last_status = status.clone();
+                        if status == "on" {
+                            let _ = tx2.send(Cmd::PushEvent(
+                                1,
+                                crate::i18n::t("Встроенный WARP для Apex активен").into(),
+                                crate::i18n::t("Трафик Apex Legends идёт через Cloudflare WARP (WireGuard)").into(),
+                            ));
+                            was_active = true;
+                            fail_reported.clear();
+                        } else if let Some(err) = status.strip_prefix("failed:") {
+                            let err = err.trim();
+                            if want && !err.is_empty() && fail_reported != err {
+                                fail_reported = err.to_string();
+                                let _ = tx2.send(Cmd::PushEvent(
+                                    3,
+                                    crate::i18n::t("Встроенный WARP недоступен — Apex идёт напрямую").into(),
+                                    err.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    if !want {
+                        fail_reported.clear();
+                        if was_active {
+                            was_active = false;
                             let _ = tx2.send(Cmd::PushEvent(
                                 1,
                                 crate::i18n::t("Встроенный WARP для Apex выключен").into(),
                                 crate::i18n::t("Туннель остановлен; трафик снова идёт через обычный обход").into(),
                             ));
                         }
-                        next_try = Instant::now();
                     }
-                    std::thread::sleep(Duration::from_millis(1000));
+                    if apex && c.apex_warp && active && !native_mode {
+                        if !non_native_notified {
+                            let _ = tx2.send(Cmd::PushEvent(
+                                2,
+                                crate::i18n::t("Встроенный WARP доступен только в native-режиме").into(),
+                                crate::i18n::t("Переключите движок на native в настройках, чтобы Apex Legends работал через встроенный WARP").into(),
+                            ));
+                            non_native_notified = true;
+                        }
+                    } else {
+                        non_native_notified = false;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
                 }
             });
-        }        // lists auto-update at startup when stale (> 6h)
+        }
+        // lists auto-update at startup when stale (> 6h)
         let due = {
             let c = cfg.lock().unwrap();
             c.lists_auto_update

@@ -1,4 +1,4 @@
-# Build Prosvet release + Inno Setup installer (dist\Prosvet-Setup-1.0.10.exe)
+# Build Prosvet release + Inno Setup installer (dist\Prosvet-Setup-1.0.11.exe)
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 & (Join-Path $PSScriptRoot "build.ps1")
@@ -14,4 +14,4 @@ if (-not $iscc) {
 }
 & $iscc (Join-Path $root "installer\Prosvet.iss")
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
-Write-Host "OK: dist\Prosvet-Setup-1.0.10.exe"
+Write-Host "OK: dist\Prosvet-Setup-1.0.11.exe"

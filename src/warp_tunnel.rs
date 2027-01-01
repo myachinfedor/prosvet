@@ -19,7 +19,9 @@ use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -43,6 +45,10 @@ pub struct WarpConfig {
     pub device_id: String,
     pub token: String,
     pub created: u64,
+    /// Дополнительные endpoint'ы из ответа Cloudflare API (v4/host/ports),
+    /// перебираются при preflight, если основной endpoint не отвечает.
+    #[serde(default)]
+    pub alt_endpoints: Vec<String>,
 }
 
 pub fn config_path(data_dir: &Path) -> PathBuf {
@@ -74,6 +80,23 @@ fn random_private_key() -> Result<[u8; 32], String> {
     Ok(k)
 }
 
+fn parse_ports(peer: &serde_json::Value) -> Vec<u16> {
+    let mut ports: Vec<u16> = Vec::new();
+    if let Some(arr) = peer["endpoint"]["ports"].as_array() {
+        for v in arr {
+            if let Some(p) = v.as_u64() {
+                if p > 0 && p <= 65535 && !ports.contains(&(p as u16)) {
+                    ports.push(p as u16);
+                }
+            }
+        }
+    }
+    if ports.is_empty() {
+        ports.push(2408);
+    }
+    ports
+}
+
 fn parse_endpoint(peer: &serde_json::Value) -> String {
     let ep = &peer["endpoint"];
     let ports = ep["ports"].as_array();
@@ -96,6 +119,104 @@ fn parse_endpoint(peer: &serde_json::Value) -> String {
     format!("{}:{}", h, port)
 }
 
+fn push_unique(v: &mut Vec<String>, s: &str) {
+    let s = s.trim();
+    if s.is_empty() {
+        return;
+    }
+    if !v.iter().any(|x| x == s) {
+        v.push(s.to_string());
+    }
+}
+
+fn split_host_port(s: &str) -> (String, Option<u16>) {
+    if let Some((h, p)) = s.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return (
+                h.trim_matches(|c| c == '[' || c == ']').to_string(),
+                if port == 0 { None } else { Some(port) },
+            );
+        }
+    }
+    (s.to_string(), None)
+}
+
+/// Кандидаты endpoint'ов из ответа Cloudflare API (кроме основного):
+/// v4-адрес и имя хоста с портами из `ports` (без размножения по резолву).
+fn api_alt_endpoints(peer: &serde_json::Value, primary: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let ports = parse_ports(peer);
+    if let Some(v4) = peer["endpoint"]["v4"].as_str() {
+        let host = v4.split(':').next().unwrap_or("").trim();
+        if !host.is_empty() {
+            for p in ports.iter().take(4) {
+                push_unique(&mut out, &format!("{}:{}", host, p));
+            }
+        }
+    }
+    let host = peer["endpoint"]["host"].as_str().unwrap_or("");
+    let (h, _) = split_host_port(host);
+    if !h.is_empty() {
+        for p in ports.iter().take(4) {
+            push_unique(&mut out, &format!("{}:{}", h, p));
+        }
+    }
+    out.retain(|x| x != primary);
+    out
+}
+
+const WARP_ALT_PORTS: &[u16] = &[2408, 500, 1701, 4500, 890, 809];
+const STATIC_WARP_IPS: &[&str] = &[
+    "162.159.192.1",
+    "162.159.193.1",
+    "162.159.195.1",
+    "162.159.204.1",
+    "188.114.96.1",
+    "188.114.97.1",
+    "188.114.98.1",
+    "188.114.99.1",
+];
+
+/// Полный список endpoint'ов для preflight: сохранённый/победивший, alt из
+/// конфига, альтернативные UDP-порты и статические IP Cloudflare WARP.
+fn endpoint_candidates(cfg: &WarpConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let (host, port) = split_host_port(&cfg.endpoint);
+    let port = port.unwrap_or(2408);
+    push_unique(&mut out, &cfg.endpoint);
+    // Сначала разнообразие: другие IP Cloudflare на стандартном порту 2408
+    // (и на текущем, если он другой), затем альтернативные UDP-порты того же
+    // хоста и только потом остальные alt-варианты.
+    for ip in STATIC_WARP_IPS {
+        push_unique(&mut out, &format!("{}:2408", ip));
+    }
+    if port != 2408 {
+        for ip in STATIC_WARP_IPS {
+            push_unique(&mut out, &format!("{}:{}", ip, port));
+        }
+    }
+    if !host.is_empty() {
+        for p in WARP_ALT_PORTS {
+            if *p != port {
+                push_unique(&mut out, &format!("{}:{}", host, p));
+            }
+        }
+    }
+    for ep in cfg.alt_endpoints.iter().take(4) {
+        push_unique(&mut out, ep);
+    }
+    for p in WARP_ALT_PORTS {
+        if *p == 2408 {
+            continue;
+        }
+        for ip in &STATIC_WARP_IPS[..4] {
+            push_unique(&mut out, &format!("{}:{}", ip, p));
+        }
+    }
+    out.truncate(28);
+    out
+}
+
 /// Зарегистрировать новый бесплатный WARP-девайс и сохранить конфиг.
 pub fn register(data_dir: &Path) -> Result<WarpConfig, String> {
     let priv_bytes = random_private_key()?;
@@ -116,7 +237,7 @@ pub fn register(data_dir: &Path) -> Result<WarpConfig, String> {
         "tunnel_type": "wireguard",
     });
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(25))
+        .timeout(Duration::from_secs(12))
         .user_agent(WARP_UA)
         .build();
     let resp = agent
@@ -139,6 +260,7 @@ pub fn register(data_dir: &Path) -> Result<WarpConfig, String> {
         .ok_or_else(|| "WARP API: нет public_key".to_string())?
         .to_string();
     let endpoint = parse_endpoint(peer);
+    let alt_endpoints = api_alt_endpoints(peer, &endpoint);
     let address_v4 = cfg_obj["interface"]["addresses"]["v4"]
         .as_str()
         .unwrap_or("172.16.0.2")
@@ -159,6 +281,7 @@ pub fn register(data_dir: &Path) -> Result<WarpConfig, String> {
         device_id,
         token,
         created: util::now_unix(),
+        alt_endpoints,
     };
     std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -187,21 +310,56 @@ pub fn is_apex_exe(exe_lower: &str) -> bool {
     exe_lower.starts_with("r5apex")
 }
 
+/// Процесс, появление которого означает скорый запуск Apex Legends
+/// (лаунчер EAC `start_protected_game.exe`, `launcher.exe` из папки игры,
+/// либо сам `r5apex*.exe`). Туннель включается заранее, чтобы первые
+/// сетевые пакеты игры уже шли через WARP.
+pub fn is_apex_launch_process(info: &ProcInfo) -> bool {
+    let exe = info.exe_lower();
+    if is_apex_exe(&exe) {
+        return true;
+    }
+    if let Some(p) = info.path.as_deref() {
+        let l = p.to_ascii_lowercase();
+        if l.contains("\\apex legends\\")
+            && (exe == "start_protected_game.exe" || exe == "launcher.exe")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn is_target_process(info: &ProcInfo) -> bool {
     let exe = info.exe_lower();
     if is_apex_exe(&exe)
         || matches!(
             exe.as_str(),
             "origin.exe"
+                | "originclientservice.exe"
+                | "originwebhelperservice.exe"
                 | "eadesktop.exe"
+                | "eaapp.exe"
                 | "eabackgroundservice.exe"
                 | "ealauncher.exe"
+                | "eahelper.exe"
                 | "eawebviewhost.exe"
+                | "eaconnect_microsoft.exe"
                 | "eacefsubprocess.exe"
+                | "link2ea.exe"
                 | "start_protected_game.exe"
+                | "epicgameslauncher.exe"
+                | "epicwebhelper.exe"
                 | "epiconlineservices.exe"
                 | "eosoverlayrenderer.exe"
                 | "eosoverlayhost.exe"
+                | "steam.exe"
+                | "steamwebhelper.exe"
+                | "steamservice.exe"
+                | "gameoverlayui.exe"
+                | "steamerrorreporter.exe"
+                | "gamingservices.exe"
+                | "gamingservicesnet.exe"
         )
         || exe.starts_with("easyanticheat")
         || exe.starts_with("eaanticheat")
@@ -212,6 +370,7 @@ pub fn is_target_process(info: &ProcInfo) -> bool {
         let l = p.to_ascii_lowercase();
         if l.contains("\\apex legends\\")
             || l.contains("\\electronic arts\\")
+            || l.contains("electronicarts")
             || l.contains("\\origin games\\")
             || l.contains("\\ea games\\")
             || l.contains("\\easyanticheat")
@@ -221,6 +380,7 @@ pub fn is_target_process(info: &ProcInfo) -> bool {
             || l.contains("\\eadesktop\\")
             || l.contains("\\origin\\")
             || l.contains("\\epic games\\")
+            || l.contains("\\epicgames")
             || l.contains("\\epiconline")
             || l.contains("\\eosoverlay")
         {
@@ -240,7 +400,18 @@ fn nat_key(proto: u8, local_port: u16) -> u32 {
 
 struct NatEntry {
     local_ip: Ipv4Addr,
+    /// Индекс интерфейса из WINDIVERT_ADDRESS исходящего пакета — нужен для
+    /// инжекта входящих пакетов (FwpsInjectNetworkReceiveAsync с IfIdx=0
+    /// молча отбрасывает пакет).
+    if_idx: u32,
+    sub_if_idx: u32,
     seen: Instant,
+}
+
+fn addr_if_indices(addr: &[u8; 128]) -> (u32, u32) {
+    let if_idx = u32::from_le_bytes([addr[16], addr[17], addr[18], addr[19]]);
+    let sub_if_idx = u32::from_le_bytes([addr[20], addr[21], addr[22], addr[23]]);
+    (if_idx, sub_if_idx)
 }
 
 fn read_u16(b: &[u8], off: usize) -> u16 {
@@ -354,6 +525,17 @@ fn send_wg(sock: &UdpSocket, ep: SocketAddr, data: &mut [u8], reserved: [u8; 3])
 }
 
 /// Встроенный WARP-туннель, живущий внутри native-движка.
+/// Дописать строку в отдельный журнал встроенного WARP
+/// (`<data_dir>\logs\warp_tunnel.log`), который не теряется при ротации engine.log.
+pub fn append_log(data_dir: &Path, msg: &str) {
+    let dir = data_dir.join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("warp_tunnel.log");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{} {}", chrono::Local::now().format("%H:%M:%S"), msg);
+    }
+}
+
 pub struct WarpTunnel {
     tunn: Tunn,
     outer: UdpSocket,
@@ -362,6 +544,7 @@ pub struct WarpTunnel {
     reserved: [u8; 3],
     warp_ip: Ipv4Addr,
     nat: HashMap<u32, NatEntry>,
+    tcp_seen: HashSet<u32>,
     wg_buf: Vec<u8>,
     udp_buf: Vec<u8>,
     ready: bool,
@@ -376,6 +559,7 @@ pub struct WarpTunnel {
     last_prune: Instant,
     last_parent: Instant,
     parent_pid: Option<u32>,
+    log_path: PathBuf,
     pub tunneled_packets: u64,
     pub inbound_packets: u64,
     tcp_out: u64,
@@ -383,18 +567,31 @@ pub struct WarpTunnel {
     tcp_in: u64,
     udp_in: u64,
     in_dropped: u64,
+    tcp_reset: u64,
+}
+
+const PREFLIGHT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1200);
+const PREFLIGHT_TOTAL_BUDGET: Duration = Duration::from_secs(15);
+
+fn random_tunnel_index() -> u32 {
+    let mut idx_bytes = [0u8; 4];
+    {
+        use ring::rand::SecureRandom as _;
+        let _ = ring::rand::SystemRandom::new().fill(&mut idx_bytes);
+    }
+    (u32::from_le_bytes(idx_bytes) & 0xff_ffff).max(1)
 }
 
 impl WarpTunnel {
-    /// Подготовить туннель по сохранённому `warp_config.json`; вернуть фильтр
-    /// WinDivert для широкого перехвата (все исходящие TCP/UDP, кроме нашего
-    /// собственного UDP-сокета к WARP).
+    /// Подготовить туннель по сохранённому `warp_config.json`: перебрать
+    /// endpoint'ы Cloudflare WARP, дождаться WireGuard-handshake и только потом
+    /// вернуть широкий фильтр WinDivert (все исходящие TCP/UDP, кроме нашего
+    /// собственного UDP-сокета к WARP). Пока идёт preflight, движок продолжает
+    /// работать в обычном режиме — трафик не прерывается.
     pub fn start(data_dir: &Path) -> Result<(WarpTunnel, String), String> {
-        let cfg = load_config(data_dir).ok_or_else(|| "нет warp_config.json".to_string())?;
+        let mut cfg = load_config(data_dir).ok_or_else(|| "нет warp_config.json".to_string())?;
         let priv_bytes = decode_key32(&cfg.private_key, "private_key")?;
         let peer_bytes = decode_key32(&cfg.peer_public_key, "peer_public_key")?;
-        let secret = StaticSecret::from(priv_bytes);
-        let peer_pub = PublicKey::from(peer_bytes);
         let warp_ip: Ipv4Addr = cfg
             .address_v4
             .trim()
@@ -404,7 +601,6 @@ impl WarpTunnel {
         for (i, b) in cfg.reserved.iter().take(3).enumerate() {
             reserved[i] = *b;
         }
-        let endpoint = resolve_endpoint(&cfg.endpoint)?;
         let outer = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind: {}", e))?;
         outer
             .set_nonblocking(true)
@@ -414,64 +610,208 @@ impl WarpTunnel {
             "outbound and (tcp.DstPort != 0 or (udp.DstPort != 0 and udp.SrcPort != {}))",
             local_port
         );
-        let mut idx_bytes = [0u8; 4];
-        {
-            use ring::rand::SecureRandom as _;
-            let _ = ring::rand::SystemRandom::new().fill(&mut idx_bytes);
-        }
-        let tunnel_index = (u32::from_le_bytes(idx_bytes) & 0xff_ffff).max(1);
-        let tunn = Tunn::new(secret, peer_pub, None, Some(25), tunnel_index, None);
         let parent_pid = std::env::var("PROSVET_PARENT_PID")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok());
-        let now = Instant::now();
-        println!(
-            "warp-tunnel: embedded start endpoint={} warp_ip={} mss={} udp_port={}",
-            endpoint, warp_ip, MSS_CLAMP, local_port
-        );
-        Ok((
-            WarpTunnel {
-                tunn,
-                outer,
-                endpoint,
-                endpoint_ip: endpoint.ip(),
-                reserved,
+        let log_path = data_dir.join("logs").join("warp_tunnel.log");
+        if let Ok(md) = std::fs::metadata(&log_path) {
+            if md.len() > 1_000_000 {
+                let _ = std::fs::remove_file(&log_path);
+            }
+        }
+        let _ = std::fs::create_dir_all(data_dir.join("logs"));
+        let mut wg_buf = vec![0u8; 65535];
+        let mut udp_buf = vec![0u8; 65535];
+        let candidates = endpoint_candidates(&cfg);
+        append_log(
+            data_dir,
+            &format!(
+                "embedded start endpoint={} warp_ip={} mss={} udp_port={} candidates={}",
+                cfg.endpoint,
                 warp_ip,
-                nat: HashMap::new(),
-                wg_buf: vec![0u8; 65535],
-                udp_buf: vec![0u8; 65535],
-                ready: false,
-                ready_logged: false,
-                fail_open: false,
-                fail_logged: false,
-                last_stats: now,
-                first_tx: None,
-                last_tx: None,
-                last_rx: None,
-                last_timer: now,
-                last_prune: now,
-                last_parent: now,
-                parent_pid,
-                tunneled_packets: 0,
-                inbound_packets: 0,
-                tcp_out: 0,
-                udp_out: 0,
-                tcp_in: 0,
-                udp_in: 0,
-                in_dropped: 0,
-            },
-            filter,
-        ))
+                MSS_CLAMP,
+                local_port,
+                candidates.len()
+            ),
+        );
+        println!(
+            "warp-tunnel: embedded start endpoint={} warp_ip={} mss={} udp_port={} candidates={}",
+            cfg.endpoint, warp_ip, MSS_CLAMP, local_port, candidates.len()
+        );
+        // Preflight: перебираем endpoint'ы (основной, alt из API, другие
+        // UDP-порты и IP Cloudflare), пока какой-нибудь не ответит на handshake.
+        let deadline = Instant::now() + PREFLIGHT_TOTAL_BUDGET;
+        let mut winner: Option<(Tunn, SocketAddr, String)> = None;
+        let mut tried = 0usize;
+        let mut last_err = String::new();
+        'cand: for cand in &candidates {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let ep = match resolve_endpoint(cand) {
+                Ok(ep) => ep,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
+            let mut tunn = Tunn::new(
+                StaticSecret::from(priv_bytes),
+                PublicKey::from(peer_bytes),
+                None,
+                Some(25),
+                random_tunnel_index(),
+                None,
+            );
+            tried += 1;
+            let attempt_deadline = (Instant::now() + PREFLIGHT_ATTEMPT_TIMEOUT).min(deadline);
+            // Выбросить устаревшие датаграммы от предыдущих попыток.
+            while outer.recv_from(&mut udp_buf).is_ok() {}
+            let mut sent = false;
+            if let TunnResult::WriteToNetwork(data) = tunn.format_handshake_initiation(&mut wg_buf, false) {
+                send_wg(&outer, ep, data, reserved);
+                sent = true;
+            }
+            let mut ok = false;
+            let mut last_init = Instant::now();
+            while sent && Instant::now() < attempt_deadline {
+                // Повтор handshake-init каждые 350 мс (UDP может потеряться).
+                if last_init.elapsed() >= Duration::from_millis(350) {
+                    last_init = Instant::now();
+                    if let TunnResult::WriteToNetwork(data) =
+                        tunn.format_handshake_initiation(&mut wg_buf, true)
+                    {
+                        send_wg(&outer, ep, data, reserved);
+                    }
+                }
+                match outer.recv_from(&mut udp_buf) {
+                    Ok((n, src)) => {
+                        if src.ip() != ep.ip() {
+                            continue;
+                        }
+                        match tunn.decapsulate(Some(ep.ip()), &udp_buf[..n], &mut wg_buf) {
+                            TunnResult::WriteToNetwork(data) => {
+                                send_wg(&outer, ep, data, reserved);
+                                ok = true;
+                                break;
+                            }
+                            TunnResult::Done => {
+                                ok = true;
+                                break;
+                            }
+                            TunnResult::WriteToTunnelV4(..) => {
+                                ok = true;
+                                break;
+                            }
+                            TunnResult::WriteToTunnelV6(..) => {
+                                ok = true;
+                                break;
+                            }
+                            TunnResult::Err(e) => {
+                                if !matches!(e, WireGuardError::IncorrectPacketLength) {
+                                    append_log(data_dir, &format!("preflight {}: {:?}", cand, e));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(8)),
+                }
+            }
+            if ok {
+                append_log(
+                    data_dir,
+                    &format!("preflight handshake ok: {}", cand),
+                );
+                winner = Some((tunn, ep, cand.clone()));
+                break 'cand;
+            }
+            last_err = format!("no handshake from {}", cand);
+        }
+        let Some((tunn, endpoint, winner_cand)) = winner else {
+            let msg = format!(
+                "preflight failed: no WARP handshake (tried {} endpoints): {}",
+                tried, last_err
+            );
+            append_log(data_dir, &msg);
+            println!("warp-tunnel: {}", msg);
+            return Err(msg);
+        };
+        // Запомнить рабочий endpoint первым, чтобы в следующий раз не перебирать.
+        cfg.endpoint = winner_cand;
+        cfg.alt_endpoints.retain(|e| e != &cfg.endpoint);
+        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+            let _ = std::fs::write(config_path(data_dir), json);
+        }
+        append_log(
+            data_dir,
+            &format!(
+                "preflight ok, WireGuard handshake established endpoint={} (tried {} endpoints)",
+                cfg.endpoint, tried
+            ),
+        );
+        println!(
+            "warp-tunnel: preflight ok, WireGuard handshake established endpoint={}",
+            cfg.endpoint
+        );
+        let now = Instant::now();
+        let wt = WarpTunnel {
+            tunn,
+            outer,
+            endpoint,
+            endpoint_ip: endpoint.ip(),
+            reserved,
+            warp_ip,
+            nat: HashMap::new(),
+            tcp_seen: HashSet::new(),
+            wg_buf,
+            udp_buf,
+            ready: true,
+            ready_logged: true,
+            fail_open: false,
+            fail_logged: false,
+            last_stats: now,
+            first_tx: None,
+            last_tx: None,
+            last_rx: Some(now),
+            last_timer: now,
+            last_prune: now,
+            last_parent: now,
+            parent_pid,
+            log_path,
+            tunneled_packets: 0,
+            inbound_packets: 0,
+            tcp_out: 0,
+            udp_out: 0,
+            tcp_in: 0,
+            udp_in: 0,
+            in_dropped: 0,
+            tcp_reset: 0,
+        };
+        Ok((wt, filter))
     }
 
     pub fn fail_open(&self) -> bool {
         self.fail_open
     }
 
+    fn log(&self, msg: &str) {
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
+        {
+            let _ = writeln!(f, "{} {}", chrono::Local::now().format("%H:%M:%S"), msg);
+        }
+        println!("warp-tunnel: {}", msg);
+    }
+
     /// Завернуть исходящий IPv4-пакет целевого процесса в WARP. true — пакет
     /// обработан туннелем (в сеть напрямую не отправлять); false — пропустить
     /// как обычно (не наш протокол/адрес или fail-open).
-    pub fn route_outbound(&mut self, pkt: &mut [u8]) -> bool {
+    pub fn route_outbound(&mut self, pkt: &mut [u8], addr: &[u8; 128], handle: &Handle) -> bool {
         if self.fail_open || pkt.len() < 20 || (pkt[0] >> 4) != 4 {
             return false;
         }
@@ -505,10 +845,36 @@ impl WarpTunnel {
             return false;
         };
         let _ = dport;
+        let (if_idx, sub_if_idx) = addr_if_indices(addr);
+        if proto == 6 {
+            let flags = pkt[ihl + 13];
+            let key = nat_key(6, sport);
+            if flags & 0x02 != 0 {
+                // SYN — новое соединение, дальше его пакеты идут через WARP.
+                if self.tcp_seen.len() > 8192 {
+                    self.tcp_seen.clear();
+                }
+                self.tcp_seen.insert(key);
+            } else if !self.tcp_seen.contains(&key) {
+                // TCP-соединение было установлено до включения туннеля (SYN
+                // ушёл мимо). Через WARP сервер его не примет — отправляем
+                // локальный RST, чтобы приложение сразу переподключилось
+                // новым SYN уже через туннель.
+                if flags & 0x04 != 0 {
+                    return false; // сам RST закрывающегося соединения — пропускаем
+                }
+                if reset_local_tcp(pkt, ihl, handle, if_idx, sub_if_idx) {
+                    self.tcp_reset += 1;
+                }
+                return true;
+            }
+        }
         self.nat.insert(
             nat_key(proto, sport),
             NatEntry {
                 local_ip: src_ip,
+                if_idx,
+                sub_if_idx,
                 seen: Instant::now(),
             },
         );
@@ -613,10 +979,10 @@ impl WarpTunnel {
             }
             if self.ready && !self.ready_logged {
                 self.ready_logged = true;
-                println!(
-                    "warp-tunnel: handshake ok, tunnel ready (tunneled={}, inbound={})",
+                self.log(&format!(
+                    "handshake ok, tunnel ready (tunneled={}, inbound={})",
                     self.tunneled_packets, self.inbound_packets
-                );
+                ));
             }
             if flush {
                 loop {
@@ -678,26 +1044,27 @@ impl WarpTunnel {
                 self.fail_open = true;
                 if !self.fail_logged {
                     self.fail_logged = true;
-                    println!(
-                        "warp-tunnel: WARP no response (tunneled={}, inbound={}, ready={}, handshake_dead={}, link_dead={}) -> fail-open, Apex traffic goes direct",
+                    self.log(&format!(
+                        "WARP no response (tunneled={}, inbound={}, ready={}, handshake_dead={}, link_dead={}) -> fail-open",
                         self.tunneled_packets, self.inbound_packets, self.ready, handshake_dead, link_dead
-                    );
+                    ));
                 }
             }
         }
         if self.last_stats.elapsed() >= Duration::from_secs(10) {
             self.last_stats = now;
-            println!(
-                "warp-tunnel: stats out(tcp={},udp={}) in(tcp={},udp={}) in_drop={} ready={} fail_open={} nat={}",
+            self.log(&format!(
+                "stats out(tcp={},udp={}) in(tcp={},udp={}) in_drop={} tcp_reset={} ready={} fail_open={} nat={}",
                 self.tcp_out,
                 self.udp_out,
                 self.tcp_in,
                 self.udp_in,
                 self.in_dropped,
+                self.tcp_reset,
                 self.ready,
                 self.fail_open,
                 self.nat.len()
-            );
+            ));
         }
         if self.last_prune.elapsed() >= Duration::from_secs(30) {
             self.last_prune = now;
@@ -707,13 +1074,56 @@ impl WarpTunnel {
             self.last_parent = now;
             if let Some(pid) = self.parent_pid {
                 if pid != 0 && !crate::procs::process_alive(pid) {
-                    println!("warp-tunnel: parent process exited, stopping engine");
+                    self.log("parent process exited, stopping engine");
                     return false;
                 }
             }
         }
         true
     }
+}
+
+/// Собрать входящий TCP RST для локального сокета по исходящему пакету
+/// (src/dst меняются местами, seq = ack исходящего пакета — попадает в окно).
+fn build_local_tcp_reset(pkt: &[u8], ihl: usize) -> Option<Vec<u8>> {
+    if pkt.len() < ihl + 20 || ihl < 20 || (pkt[0] >> 4) != 4 || pkt[9] != 6 {
+        return None;
+    }
+    let doff = ((pkt[ihl + 12] >> 4) as usize) * 4;
+    if doff < 20 || pkt.len() < ihl + doff {
+        return None;
+    }
+    let mut r = vec![0u8; 40];
+    r[0] = 0x45;
+    r[2..4].copy_from_slice(&40u16.to_be_bytes());
+    r[8] = 64; // TTL
+    r[9] = 6; // TCP
+    // IPv4: src = удалённый, dst = локальный
+    r[12..16].copy_from_slice(&pkt[16..20]);
+    r[16..20].copy_from_slice(&pkt[12..16]);
+    // TCP: sport = удалённый порт, dport = локальный порт
+    r[20..22].copy_from_slice(&pkt[ihl + 2..ihl + 4]);
+    r[22..24].copy_from_slice(&pkt[ihl..ihl + 2]);
+    // seq = ack из исходящего пакета (следующий ожидаемый байт сервера)
+    r[24..28].copy_from_slice(&pkt[ihl + 8..ihl + 12]);
+    r[28..32].copy_from_slice(&0u32.to_be_bytes());
+    r[32] = 0x50; // data offset 20 байт
+    r[33] = 0x04; // RST
+    recompute_checksums(&mut r)?;
+    Some(r)
+}
+
+fn reset_local_tcp(
+    pkt: &[u8],
+    ihl: usize,
+    handle: &Handle,
+    if_idx: u32,
+    sub_if_idx: u32,
+) -> bool {
+    let Some(rst) = build_local_tcp_reset(pkt, ihl) else {
+        return false;
+    };
+    handle.send_inbound(&rst, if_idx, sub_if_idx).is_ok()
 }
 
 fn inject_inbound(
@@ -754,6 +1164,8 @@ fn inject_inbound(
         return false;
     };
     let local_ip = entry.local_ip;
+    let if_idx = entry.if_idx;
+    let sub_if_idx = entry.sub_if_idx;
     pkt[16..20].copy_from_slice(&local_ip.octets());
     if proto == 6 && pkt.len() >= ihl + 20 {
         let flags = pkt[ihl + 13];
@@ -762,7 +1174,7 @@ fn inject_inbound(
         }
     }
     if recompute_checksums(pkt).is_some() {
-        return handle.send_inbound(pkt).is_ok();
+        return handle.send_inbound(pkt, if_idx, sub_if_idx).is_ok();
     }
     false
 }
@@ -840,5 +1252,70 @@ mod tests {
         pkt[l4 + 22..l4 + 24].copy_from_slice(&1460u16.to_be_bytes());
         clamp_tcp_mss(&mut pkt, l4, 1240);
         assert_eq!(read_u16(&pkt, l4 + 22), 1240);
+    }
+
+    #[test]
+    fn local_tcp_reset_is_built_correctly() {
+        // Исходящий ACK: 192.168.0.101:50000 -> 1.2.3.4:443, ack=1000
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&[192, 168, 0, 101]);
+        pkt[16..20].copy_from_slice(&[1, 2, 3, 4]);
+        let l4 = 20;
+        pkt[l4..l4 + 2].copy_from_slice(&50000u16.to_be_bytes());
+        pkt[l4 + 2..l4 + 4].copy_from_slice(&443u16.to_be_bytes());
+        pkt[l4 + 8..l4 + 12].copy_from_slice(&1000u32.to_be_bytes());
+        pkt[l4 + 12] = 0x50;
+        pkt[l4 + 13] = 0x10; // ACK
+        recompute_checksums(&mut pkt).unwrap();
+        let rst = build_local_tcp_reset(&pkt, l4).unwrap();
+        assert_eq!(rst[12..16], [1, 2, 3, 4]);
+        assert_eq!(rst[16..20], [192, 168, 0, 101]);
+        assert_eq!(read_u16(&rst, 20), 443);
+        assert_eq!(read_u16(&rst, 22), 50000);
+        assert_eq!(u32::from_be_bytes([rst[24], rst[25], rst[26], rst[27]]), 1000);
+        assert_eq!(rst[33] & 0x04, 0x04);
+        assert!(crate::desync::checksums_valid(&rst));
+    }
+
+    #[test]
+    fn endpoint_candidates_include_alternates() {
+        let cfg = WarpConfig {
+            private_key: String::new(),
+            peer_public_key: String::new(),
+            endpoint: "162.159.192.7:2408".into(),
+            address_v4: "172.16.0.2".into(),
+            reserved: vec![0, 0, 0],
+            client_id: String::new(),
+            device_id: String::new(),
+            token: String::new(),
+            created: 0,
+            alt_endpoints: vec!["162.159.192.7:500".into()],
+        };
+        let c = endpoint_candidates(&cfg);
+        assert_eq!(c[0], "162.159.192.7:2408");
+        assert!(c.iter().any(|e| e == "162.159.192.7:500"));
+        assert!(c.iter().any(|e| e == "162.159.192.7:1701"));
+        assert!(c.iter().any(|e| e == "162.159.193.1:2408"));
+        assert!(c.iter().any(|e| e == "162.159.192.1:4500"));
+    }
+
+    #[test]
+    fn apex_launch_processes_are_detected() {
+        assert!(is_apex_launch_process(&proc("r5apex.exe", None)));
+        assert!(is_apex_launch_process(&proc(
+            "start_protected_game.exe",
+            Some(r"C:\Program Files\EA Games\Apex Legends\start_protected_game.exe")
+        )));
+        assert!(!is_apex_launch_process(&proc(
+            "steam.exe",
+            Some(r"C:\Program Files (x86)\Steam\steam.exe")
+        )));
+        assert!(is_target_process(&proc(
+            "steamwebhelper.exe",
+            Some(r"C:\Program Files (x86)\Steam\bin\cef\steamwebhelper.exe")
+        )));
     }
 }

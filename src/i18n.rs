@@ -563,6 +563,11 @@ pub fn fmt_t(template: &'static str, args: &[String]) -> String {
         "Туннель остановлен; трафик снова идёт через обычный обход" => "Tunnel stopped; traffic goes through the normal bypass again",
         "Встроенный WARP доступен только в native-режиме" => "Built-in WARP is available in native mode only",
         "Переключите движок на native в настройках, чтобы Apex Legends работал через встроенный WARP" => "Switch the engine to native in Settings so Apex Legends can use built-in WARP",
+        "Встроенный WARP для Apex активен" => "Built-in WARP for Apex is active",
+        "Трафик Apex Legends идёт через Cloudflare WARP (WireGuard)" => "Apex Legends traffic is routed through Cloudflare WARP (WireGuard)",
+        "Встроенный WARP недоступен — Apex идёт напрямую" => "Built-in WARP is unavailable — Apex goes direct",
+        "Весь трафик через WARP во время Apex" => "All traffic through WARP while Apex runs",
+        "Туннелировать весь исходящий IPv4, пока запущен Apex Legends (как приложение 1.1.1.1). По умолчанию через WARP идёт только трафик Apex/EA. При недоступности WARP туннель отключается (fail-open)." => "Tunnel all outgoing IPv4 while Apex Legends is running (like the 1.1.1.1 app). By default only Apex/EA traffic goes through WARP. If WARP is unreachable the tunnel fails open.",
         other => other,
         }
     };

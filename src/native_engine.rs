@@ -183,41 +183,91 @@ pub fn run_intercept(
 ) -> Result<InterceptStats, String> {
     use crate::flow::FlowTable;
     use crate::planner::{flow_key_of, plan_packet, PacketCtx, Plan};
+    use crate::windivert::Handle;
     use std::collections::{HashMap, HashSet};
-    // Режим встроенного WARP для Apex Legends: broad-фильтр + тот же хэндл,
-    // трафик целевых процессов уходит в туннель, остальные пакеты идут через
-    // обычный DPI-планировщик ниже.
-    let tunnel_mode = std::env::var("PROSVET_APEX_TUNNEL")
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TunnelRequest {
+        Off,
+        Target,
+        All,
+    }
+
+    // Встроенный WARP для Apex Legends: движок работает без перезапуска.
+    // Prosvet.exe пишет запрос в apex_tunnel.request ("off" | "target" | "all"),
+    // движок в фоне проходит preflight-handshake и только потом переключает
+    // WinDivert на широкий фильтр. Пока идёт preflight, обычный обход работает.
+    let data_dir: Option<std::path::PathBuf> = std::env::var_os("PROSVET_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("Prosvet"))
+        });
+    let request_path = data_dir.as_ref().map(|d| d.join("apex_tunnel.request"));
+    let status_path = data_dir.as_ref().map(|d| d.join("apex_tunnel.status"));
+    let tunnel_env = std::env::var("PROSVET_APEX_TUNNEL").ok();
+    let force_off = tunnel_env.as_deref() == Some("0");
+    let force_request = tunnel_env.as_deref() == Some("1");
+    let force_all = std::env::var("PROSVET_APEX_TUNNEL_ALL")
         .map(|v| v == "1")
         .unwrap_or(false);
-    let mut warp: Option<crate::warp_tunnel::WarpTunnel> = None;
-    let mut tunnel_filter: Option<String> = None;
-    if tunnel_mode {
-        let data_dir = std::env::var_os("PROSVET_DATA")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("APPDATA")
-                    .map(|a| std::path::PathBuf::from(a).join("Prosvet"))
-            });
-        if let Some(dir) = data_dir {
-            match crate::warp_tunnel::WarpTunnel::start(&dir) {
-                Ok((w, f)) => {
-                    tunnel_filter = Some(f);
-                    warp = Some(w);
-                }
-                Err(e) => {
-                    println!("warp-tunnel: init failed: {} -> normal mode", e);
-                }
-            }
-        } else {
-            println!("warp-tunnel: data dir not set -> normal mode");
+    let read_request = || -> TunnelRequest {
+        if force_off {
+            return TunnelRequest::Off;
         }
+        if force_request {
+            return if force_all {
+                TunnelRequest::All
+            } else {
+                TunnelRequest::Target
+            };
+        }
+        let Some(p) = request_path.as_ref() else {
+            return TunnelRequest::Off;
+        };
+        match std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "target" | "1" => TunnelRequest::Target,
+            "all" => TunnelRequest::All,
+            _ => TunnelRequest::Off,
+        }
+    };
+    let write_status = |status: &str| {
+        if let Some(p) = status_path.as_ref() {
+            let tmp = p.with_extension("status.tmp");
+            if std::fs::write(&tmp, status).is_err() || std::fs::rename(&tmp, p).is_err() {
+                let _ = std::fs::write(p, status);
+            }
+        }
+    };
+    let log_tunnel = |msg: &str| {
+        if let Some(d) = data_dir.as_ref() {
+            crate::warp_tunnel::append_log(d, msg);
+        }
+        println!("warp-tunnel: {}", msg);
+    };
+
+    let control = data_dir.is_some() && !force_off;
+    let mut want = TunnelRequest::Off;
+    let mut active_scope: Option<TunnelRequest> = None;
+    let mut warp: Option<crate::warp_tunnel::WarpTunnel> = None;
+    type PreflightResult = Result<(crate::warp_tunnel::WarpTunnel, String), String>;
+    let mut preflight_rx: Option<mpsc::Receiver<PreflightResult>> = None;
+    let mut preflight_scope: Option<TunnelRequest> = None;
+    let mut next_try = Instant::now();
+    write_status("off");
+
+    let mut handle = Handle::open(dll, filter, 0)?;
+    if control {
+        // Таймаут нужен, чтобы крутить poll_inbound/tick и проверять запрос.
+        handle.set_recv_timeout(25);
     }
-    let open_filter = tunnel_filter.as_deref().unwrap_or(filter);
-    let handle = Handle::open(dll, open_filter, 0)?;
-    if warp.is_some() {
-        handle.set_recv_timeout(2);
-    }
+
     let mut table = FlowTable::new(16384, 120_000);
     let mut stats = InterceptStats::default();
     let mut buf = vec![0u8; 65535];
@@ -274,20 +324,182 @@ pub fn run_intercept(
         }
     }
     // (proto, локальный порт) → процесс-владелец, TTL кэша 30 с.
-    // Нужен и для Discord Voice, и для жёсткого щита native (protected_skipped).
+    // Нужен и для Discord Voice, и для жёсткого щита native (protected_skipped),
+    // и для определения процессов Apex/EA при туннелировании.
     let mut proc_cache: HashMap<u32, (Option<crate::procs::ProcInfo>, u64)> = HashMap::new();
+    let mut logged_targets: HashSet<String> = HashSet::new();
     let mut last_report_ms: u64 = 0;
-    let mut tunnel_procs_logged: HashSet<String> = HashSet::new();
+    let mut last_ctrl: Option<Instant> = None;
+    macro_rules! report_progress {
+        ($now:expr) => {{
+            let now: u64 = $now;
+            if (stats.packets % 50 == 0 && now.saturating_sub(last_report_ms) >= 500)
+                || now.saturating_sub(last_report_ms) >= 1500
+            {
+                last_report_ms = now;
+                progress(&stats);
+            }
+        }};
+    }
     loop {
+        // 1. Встроенный WARP: принять ответы из туннеля и обслужить таймеры.
         if let Some(w) = warp.as_mut() {
             w.poll_inbound(&handle);
             if !w.tick() {
                 break;
             }
         }
+        // 2. Управление туннелем раз в ~120 мс.
+        if control
+            && last_ctrl
+                .map(|t| t.elapsed() >= Duration::from_millis(120))
+                .unwrap_or(true)
+        {
+            last_ctrl = Some(Instant::now());
+            let prev_want = want;
+            want = read_request();
+            // Новый запуск Apex (off -> target/all) — пробуем preflight сразу,
+            // не дожидаясь паузы после прошлой неудачи.
+            if want != prev_want && want != TunnelRequest::Off {
+                next_try = Instant::now();
+            }
+            // Результат фонового preflight
+            if let Some(rx) = preflight_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        let sc = preflight_scope.take().unwrap_or(TunnelRequest::Target);
+                        preflight_rx = None;
+                        match res {
+                            Ok((w, flt)) => {
+                                if want != TunnelRequest::Off && want == sc {
+                                    match Handle::open(dll, &flt, 0) {
+                                        Ok(new_handle) => {
+                                            new_handle.set_recv_timeout(2);
+                                            handle = new_handle;
+                                            warp = Some(w);
+                                            active_scope = Some(sc);
+                                            logged_targets.clear();
+                                            write_status("on");
+                                            log_tunnel(&format!(
+                                                "tunnel active scope={}",
+                                                if sc == TunnelRequest::All { "all" } else { "target" }
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            let msg = format!("failed: широкий фильтр WinDivert: {}", e);
+                                            write_status(&msg);
+                                            log_tunnel(&msg);
+                                            next_try = Instant::now() + Duration::from_secs(15);
+                                        }
+                                    }
+                                } else {
+                                    log_tunnel("preflight result discarded: tunnel no longer requested");
+                                    write_status("off");
+                                }
+                            }
+                            Err(e) => {
+                                if want != TunnelRequest::Off && want == sc {
+                                    let msg = format!(
+                                        "failed: {}",
+                                        crate::util::truncate_chars(&e, 140)
+                                    );
+                                    write_status(&msg);
+                                    log_tunnel(&format!("preflight failed: {}", e));
+                                    next_try = Instant::now() + Duration::from_secs(15);
+                                } else {
+                                    write_status("off");
+                                }
+                            }
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        preflight_rx = None;
+                        preflight_scope = None;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            // Деактивация: запрос снят, сменился scope или сработал fail-open.
+            if let Some(w) = warp.as_ref() {
+                let fail_open = w.fail_open();
+                let scope_changed = active_scope.map(|s| s != want).unwrap_or(false);
+                if fail_open || want == TunnelRequest::Off || scope_changed {
+                    warp = None;
+                    active_scope = None;
+                    let mut restored = false;
+                    for _ in 0..3 {
+                        match Handle::open(dll, filter, 0) {
+                            Ok(h) => {
+                                h.set_recv_timeout(25);
+                                handle = h;
+                                restored = true;
+                                break;
+                            }
+                            Err(e) => {
+                                log_tunnel(&format!("narrow filter reopen failed: {}", e));
+                                std::thread::sleep(Duration::from_millis(30));
+                            }
+                        }
+                    }
+                    if !restored {
+                        let msg = "failed: не удалось вернуть обычный фильтр WinDivert";
+                        log_tunnel(msg);
+                        write_status(msg);
+                        return Err(msg.to_string());
+                    }
+                    if fail_open {
+                        let msg = "failed: WARP не отвечает (fail-open)";
+                        write_status(msg);
+                        log_tunnel("tunnel deactivated: fail-open");
+                        next_try = Instant::now() + Duration::from_secs(20);
+                    } else if scope_changed && want != TunnelRequest::Off {
+                        write_status("off");
+                        log_tunnel("tunnel deactivated: scope changed");
+                    } else {
+                        write_status("off");
+                        log_tunnel("tunnel deactivated: request off");
+                    }
+                }
+            }
+            // Запуск фонового preflight по запросу (с повтором после неудачи).
+            if want != TunnelRequest::Off
+                && warp.is_none()
+                && active_scope.is_none()
+                && preflight_rx.is_none()
+                && Instant::now() >= next_try
+            {
+                if let Some(dir) = data_dir.clone() {
+                    let sc = want;
+                    let (txp, rxp) = mpsc::channel();
+                    preflight_rx = Some(rxp);
+                    preflight_scope = Some(sc);
+                    write_status("starting");
+                    log_tunnel(&format!(
+                        "preflight request scope={}",
+                        if sc == TunnelRequest::All { "all" } else { "target" }
+                    ));
+                    let log_dir = data_dir.clone();
+                    std::thread::spawn(move || {
+                        let res = crate::warp_tunnel::load_or_register(&dir)
+                            .and_then(|_| crate::warp_tunnel::WarpTunnel::start(&dir));
+                        if let Err(e) = &res {
+                            if let Some(d) = log_dir.as_ref() {
+                                crate::warp_tunnel::append_log(
+                                    d,
+                                    &format!("preflight thread error: {}", e),
+                                );
+                            }
+                        }
+                        let _ = txp.send(res);
+                    });
+                }
+            }
+        }
+        // 3. Приём пакета из WinDivert (таймаут 25 мс в обычном режиме / 2 мс в
+        // туннельном — чтобы крутить poll_inbound, tick и проверку запроса).
         let n = match handle.recv_with_addr(&mut buf, &mut addr) {
             Ok(n) => n,
-            Err(_) if warp.is_some() => continue,
+            Err(e) if control && e.contains("код 232") => continue,
             Err(e) if e.contains("код 232") => break,
             Err(e) => return Err(e),
         };
@@ -297,65 +509,49 @@ pub fn run_intercept(
             .unwrap_or(0);
         stats.packets += 1;
 
-        // Встроенный WARP: только трафик процессов Apex/EA. Если handshake не
-        // прошёл — fail_open, и пакет обрабатывается обычным путём ниже.
-        if let Some(w) = warp.as_mut() {
+        // Встроенный WARP активен:
+        //  - scope=target: в туннель уходит только трафик процессов Apex/EA
+        //    (и связанных с ними лаунчеров/античитов); IPv6 целевых процессов
+        //    не пропускаем мимо, чтобы игра откатилась на IPv4;
+        //  - scope=all: в туннель уходит весь исходящий IPv4 (как приложение
+        //    1.1.1.1), IPv6 остальных приложений идёт обычным путём.
+        // Локальные/приватные адреса route_outbound не трогает. Остальные
+        // пакеты обрабатываются штатным DPI-планировщиком ниже.
+        if let (Some(w), Some(sc)) = (warp.as_mut(), active_scope) {
             if !w.fail_open() {
                 if let Some(key) = flow_key_of(&buf[..n]) {
-                    let ck = ((key.proto as u32) << 16) | key.sport as u32;
-                    let fresh = proc_cache
-                        .get(&ck)
-                        .filter(|(_, t)| now_ms.saturating_sub(*t) < 30_000)
-                        .map(|(p, _)| p.clone());
-                    let proc_info = match fresh {
-                        Some(p) => p,
-                        None => {
-                            let p = if key.proto == 6 {
-                                crate::procs::tcp_owner_proc(key.sport, key.dport)
-                            } else {
-                                crate::procs::udp_owner_proc(key.sport)
-                            };
-                            if proc_cache.len() > 2048 {
-                                proc_cache.clear();
-                            }
-                            proc_cache.insert(ck, (p.clone(), now_ms));
-                            p
-                        }
+                    let skip_lookup = sc == TunnelRequest::All && !key.dst.is_ipv6();
+                    let proc_info = if skip_lookup {
+                        None
+                    } else {
+                        proc_for_flow(&key, &mut proc_cache, now_ms)
                     };
-                    let target = proc_info
-                        .as_ref()
-                        .map(crate::warp_tunnel::is_target_process)
-                        .unwrap_or(false);
+                    let target = if skip_lookup {
+                        true
+                    } else {
+                        proc_info
+                            .as_ref()
+                            .map(crate::warp_tunnel::is_target_process)
+                            .unwrap_or(false)
+                    };
                     if target {
                         if let Some(pi) = proc_info.as_ref() {
                             let log_key = format!("{}#{}", pi.exe_lower(), pi.pid);
-                            if tunnel_procs_logged.insert(log_key) {
-                                println!(
-                                    "warp-tunnel: target process {} pid={}",
+                            if logged_targets.insert(log_key) {
+                                log_tunnel(&format!(
+                                    "target process {} pid={}",
                                     pi.name, pi.pid
-                                );
+                                ));
                             }
                         }
                         if key.dst.is_ipv6() {
-                            // Целевой процесс ходит по IPv6 — не пускаем его
-                            // мимо WARP, приложение быстро откатится на IPv4.
                             stats.passed += 1;
-                            if stats.packets % 50 == 0
-                                || now_ms.saturating_sub(last_report_ms) >= 1500
-                            {
-                                last_report_ms = now_ms;
-                                progress(&stats);
-                            }
+                            report_progress!(now_ms);
                             continue;
                         }
-                        if w.route_outbound(&mut buf[..n]) {
+                        if w.route_outbound(&mut buf[..n], &addr, &handle) {
                             stats.passed += 1;
-                            if stats.packets % 50 == 0
-                                || now_ms.saturating_sub(last_report_ms) >= 1500
-                            {
-                                last_report_ms = now_ms;
-                                progress(&stats);
-                            }
+                            report_progress!(now_ms);
                             continue;
                         }
                     }
@@ -369,26 +565,7 @@ pub fn run_intercept(
             if table.get(&key).map(|e| e.desync_done).unwrap_or(false) {
                 (Plan::Pass, crate::flow::Profile::None)
             } else {
-                let ck = ((key.proto as u32) << 16) | key.sport as u32;
-                let fresh = proc_cache
-                    .get(&ck)
-                    .filter(|(_, t)| now_ms.saturating_sub(*t) < 30_000)
-                    .map(|(p, _)| p.clone());
-                let proc_info = match fresh {
-                    Some(p) => p,
-                    None => {
-                        let p = if key.proto == 6 {
-                            crate::procs::tcp_owner_proc(key.sport, key.dport)
-                        } else {
-                            crate::procs::udp_owner_proc(key.sport)
-                        };
-                        if proc_cache.len() > 2048 {
-                            proc_cache.clear();
-                        }
-                        proc_cache.insert(ck, (p.clone(), now_ms));
-                        p
-                    }
-                };
+                let proc_info = proc_for_flow(&key, &mut proc_cache, now_ms);
                 let protected = cfg.shield_enabled
                     && proc_info
                         .as_ref()
@@ -469,14 +646,37 @@ pub fn run_intercept(
                 }
             }
         }
-        if stats.packets % 50 == 0 || now_ms.saturating_sub(last_report_ms) >= 1500 {
-            last_report_ms = now_ms;
-            progress(&stats);
-        }
+        report_progress!(now_ms);
     }
     sniff_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if control {
+        write_status("off");
+    }
     progress(&stats);
     Ok(stats)
+}
+
+fn proc_for_flow(
+    key: &crate::flow::FlowKey,
+    proc_cache: &mut std::collections::HashMap<u32, (Option<crate::procs::ProcInfo>, u64)>,
+    now_ms: u64,
+) -> Option<crate::procs::ProcInfo> {
+    let ck = ((key.proto as u32) << 16) | key.sport as u32;
+    if let Some((p, t)) = proc_cache.get(&ck) {
+        if now_ms.saturating_sub(*t) < 30_000 {
+            return p.clone();
+        }
+    }
+    let p = if key.proto == 6 {
+        crate::procs::tcp_owner_proc(key.sport, key.dport)
+    } else {
+        crate::procs::udp_owner_proc(key.sport)
+    };
+    if proc_cache.len() > 2048 {
+        proc_cache.clear();
+    }
+    proc_cache.insert(ck, (p.clone(), now_ms));
+    p
 }
 
 #[cfg(test)]

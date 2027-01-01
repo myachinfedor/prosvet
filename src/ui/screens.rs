@@ -2245,6 +2245,19 @@ impl App {
             if aw != cfg.apex_warp {
                 self.set_cfg(|c| c.apex_warp = aw);
             }
+            let mut awa = cfg.apex_warp_all;
+            setting_row(
+                ui,
+                &p,
+                crate::i18n::t("Весь трафик через WARP во время Apex"),
+                crate::i18n::t("Туннелировать весь исходящий IPv4, пока запущен Apex Legends (как приложение 1.1.1.1). По умолчанию через WARP идёт только трафик Apex/EA. При недоступности WARP туннель отключается (fail-open)."),
+                |ui| {
+                    if switch(ui, &p, &mut awa) {}
+                },
+            );
+            if awa != cfg.apex_warp_all {
+                self.set_cfg(|c| c.apex_warp_all = awa);
+            }
             let modes = ["compat", "native"];
             let mode_sel = if cfg.engine_mode == "native" { 1 } else { 0 };
             let mut mode_new: Option<&str> = None;

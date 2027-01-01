@@ -125,15 +125,25 @@ impl Handle {
         Ok(len as usize)
     }
 
-    /// Отправить (изменённый) пакет обратно в сеть с тем же WINDIVERT_ADDRESS.
     /// Инжектировать входящий IPv4-пакет (как будто он пришёл из сети).
     /// Контрольные суммы уже посчитаны; флаги валидности выставляем.
-    pub fn send_inbound(&self, packet: &[u8]) -> Result<(), String> {
+    /// `if_idx`/`sub_if_idx` — индекс интерфейса из WINDIVERT_ADDRESS исходного
+    /// исходящего пакета (WFP receive-injection без IfIdx=0 молча отбрасывает
+    /// пакет), поэтому их обязательно нужно передавать.
+    pub fn send_inbound(&self, packet: &[u8], if_idx: u32, sub_if_idx: u32) -> Result<(), String> {
         let mut addr = [0u8; 128];
-        // WINDIVERT_ADDRESS offset 8: Layer=NETWORK(0), Outbound=0, IPv6=0,
-        // IPChecksum/TCPChecksum/UDPChecksum = 1.
+        // WINDIVERT_ADDRESS: offset 8..12 — Layer=NETWORK(0), Event=0,
+        // Outbound=0, IPv6=0, IPChecksum/TCPChecksum/UDPChecksum = 1;
+        // offset 16..20 — IfIdx, 20..24 — SubIfIdx (WINDIVERT_DATA_NETWORK).
         let flags: u32 = (1 << 21) | (1 << 22) | (1 << 23);
         addr[8..12].copy_from_slice(&flags.to_le_bytes());
+        let if_idx = if if_idx != 0 {
+            if_idx
+        } else {
+            best_if_index_for_packet(packet)
+        };
+        addr[16..20].copy_from_slice(&if_idx.to_le_bytes());
+        addr[20..24].copy_from_slice(&sub_if_idx.to_le_bytes());
         self.send(packet, &addr)
     }
 
@@ -152,6 +162,23 @@ impl Handle {
             return Err(format!("WinDivertSend: код {}", unsafe { GetLastError().0 }));
         }
         Ok(())
+    }
+}
+
+/// Запасной вариант, если в WINDIVERT_ADDRESS не оказалось IfIdx: индекс
+/// интерфейса по адресу назначения пакета (локальному IP).
+fn best_if_index_for_packet(packet: &[u8]) -> u32 {
+    use windows::Win32::NetworkManagement::IpHelper::GetBestInterface;
+    if packet.len() < 20 || (packet[0] >> 4) != 4 {
+        return 0;
+    }
+    let dst = u32::from_ne_bytes([packet[16], packet[17], packet[18], packet[19]]);
+    let mut idx = 0u32;
+    let rc = unsafe { GetBestInterface(dst, &mut idx) };
+    if rc == 0 {
+        idx
+    } else {
+        0
     }
 }
 

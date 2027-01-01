@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.10",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.10/Prosvet.exe",
-    "sha256":  "ef00ce8bb0f3618731660fe256af09513d6d68859839bdef101b091d3e9b6417",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.10/Prosvet-cli.exe",
-    "sha256_cli":  "b1ce5a980da4d67c13d3bc30afe5f5c8eb8a40f598205bb01aefc1e4664fdc79",
-    "notes":  "Prosvet 1.0.10: WARP NAT replies by local port, broader EA/EAC/EOS matching, warp_tunnel.log in diagnostics"
+    "version":  "1.0.11",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.11/Prosvet.exe",
+    "sha256":  "b7f35394e11947667f647d4ffe49225b0fd167918626243c913cb7831ac105f7",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.11/Prosvet-cli.exe",
+    "sha256_cli":  "9acbc418e0be35754f6c0c59f423d6249642d433629aa8bcbf61ee946b5fa864",
+    "notes":  "Prosvet 1.0.11: built-in WARP for Apex fixed (inbound injection via IfIdx), dynamic tunnel activation without engine restart, endpoint rotation, TCP reset migration, dedicated warp_tunnel.log"
 }
