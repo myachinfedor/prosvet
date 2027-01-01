@@ -31,7 +31,10 @@ fn main() {
                 "warp config: endpoint={} addr={} reserved={:?} device={}",
                 c.endpoint, c.address_v4, c.reserved, c.device_id
             ),
-            Err(e) => println!("warp reg error: {}", e),
+            Err(e) => {
+                println!("warp reg error: {}", e);
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -184,10 +187,16 @@ fn main() {
                     }
                     // реальный конфиг пользователя (%APPDATA%\Prosvet): щит и
                     // список защищённых приложений для жёсткого исключения по процессу
-                    let user_data = std::env::var_os("APPDATA")
+                    // Конфиг щита берём из того же каталога данных, что и backend
+                    // (PROSVET_DATA), иначе портативный режим/тесты читают чужой профиль.
+                    let user_data = std::env::var_os("PROSVET_DATA")
                         .map(PathBuf::from)
-                        .unwrap_or_default()
-                        .join("Prosvet");
+                        .unwrap_or_else(|| {
+                            std::env::var_os("APPDATA")
+                                .map(PathBuf::from)
+                                .unwrap_or_default()
+                                .join("Prosvet")
+                        });
                     let cfg: Config = prosvet::config::load(&user_data);
                     let dll = paths.bin().join("WinDivert.dll");
                     let filter = args
@@ -348,11 +357,17 @@ fn main() {
             match args.get(1).map(|s| s.as_str()).unwrap_or("status") {
                 "apply" => match lists::apply_hosts(&paths) {
                     Ok(n) => println!("hosts applied: {} записей", n),
-                    Err(e) => println!("hosts error: {}", e),
+                    Err(e) => {
+                        println!("hosts error: {}", e);
+                        std::process::exit(1);
+                    }
                 },
                 "remove" => match lists::remove_hosts() {
                     Ok(()) => println!("hosts block removed"),
-                    Err(e) => println!("hosts error: {}", e),
+                    Err(e) => {
+                        println!("hosts error: {}", e);
+                        std::process::exit(1);
+                    }
                 },
                 _ => println!("hosts applied={}", lists::hosts_applied()),
             }
@@ -377,7 +392,10 @@ fn main() {
                             let v: Vec<String> = ips.iter().map(|i| i.to_string()).collect();
                             println!("DoH {} -> {}", host, v.join(", "));
                         }
-                        Err(e) => println!("DoH error: {}", e),
+                        Err(e) => {
+                            println!("DoH error: {}", e);
+                            std::process::exit(1);
+                        }
                     }
                 }
                 "on" => match prosvet::doh::apply_system(&user_data) {
@@ -387,7 +405,10 @@ fn main() {
                         let _ = prosvet::config::save(&user_data, &c);
                         println!("{}", msg);
                     }
-                    Err(e) => println!("doh error: {}", e),
+                    Err(e) => {
+                        println!("doh error: {}", e);
+                        std::process::exit(1);
+                    }
                 },
                 "off" => match prosvet::doh::revert_system(&user_data) {
                     Ok(msg) => {
@@ -396,7 +417,10 @@ fn main() {
                         let _ = prosvet::config::save(&user_data, &c);
                         println!("{}", msg);
                     }
-                    Err(e) => println!("doh error: {}", e),
+                    Err(e) => {
+                        println!("doh error: {}", e);
+                        std::process::exit(1);
+                    }
                 },
                 _ => println!(
                     "doh_enabled={} backup={} elevated={}",
@@ -431,7 +455,10 @@ fn main() {
                             m.notes
                         );
                     }
-                    Err(e) => println!("update error: {}", e),
+                    Err(e) => {
+                        println!("update error: {}", e);
+                        std::process::exit(1);
+                    }
                 },
                 "download" => match prosvet::update::fetch_manifest(&url) {
                     Ok(m) => {
@@ -444,11 +471,17 @@ fn main() {
                                 .unwrap_or_default();
                             match prosvet::update::download_and_stage(&m, &data, &exe_dir) {
                                 Ok(msg) => println!("{} (data={})", msg, data.display()),
-                                Err(e) => println!("update error: {}", e),
+                                Err(e) => {
+                                    println!("update error: {}", e);
+                                    std::process::exit(1);
+                                }
                             }
                         }
                     }
-                    Err(e) => println!("update error: {}", e),
+                    Err(e) => {
+                        println!("update error: {}", e);
+                        std::process::exit(1);
+                    }
                 },
                 _ => println!("appupdate check|download"),
             }
@@ -463,11 +496,16 @@ fn main() {
                     std::process::exit(2);
                 }
             };
-            let secret = args.get(2).cloned().unwrap_or_default();
+            // Секрет лучше передавать через окружение (не виден в списке процессов).
+            let secret = args
+                .get(2)
+                .cloned()
+                .or_else(|| std::env::var("PROSVET_TG_SECRET").ok())
+                .unwrap_or_default();
             let line = format!(
                 "tg-ws-proxy --host 127.0.0.1 --port {} --secret {}",
                 addr.port(),
-                secret
+                secret.trim()
             );
             let mut tcfg = match tg_ws_proxy_rs::config::Config::try_from_cli_line(&line) {
                 Ok(c) => c,
@@ -499,10 +537,14 @@ fn main() {
         }
         // Сбор диагностики из консоли (то же, что кнопка в Настройках → О программе).
         "diag" => {
-            let user_data = std::env::var_os("APPDATA")
+            let user_data = std::env::var_os("PROSVET_DATA")
                 .map(PathBuf::from)
-                .unwrap_or_default()
-                .join("Prosvet");
+                .unwrap_or_else(|| {
+                    std::env::var_os("APPDATA")
+                        .map(PathBuf::from)
+                        .unwrap_or_default()
+                        .join("Prosvet")
+                });
             let cfg: Config = prosvet::config::load(&user_data);
             let exe_dir = std::env::current_exe()
                 .ok()
@@ -532,7 +574,10 @@ fn main() {
             };
             match prosvet::diag::collect(&paths, &input) {
                 Ok(p) => println!("diag: {}", p),
-                Err(e) => println!("diag error: {}", e),
+                Err(e) => {
+                    println!("diag error: {}", e);
+                    std::process::exit(1);
+                }
             }
         }
         "autostart" => {

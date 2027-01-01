@@ -1,8 +1,8 @@
 [package]
 name = "prosvet"
-version = "1.0.11"
+version = "1.0.12"
 edition = "2021"
-description = "Prosvet ??? DPI bypass helper for Windows 10/11"
+description = "Prosvet — DPI bypass helper for Windows 10/11"
 license = "MIT"
 
 [lib]

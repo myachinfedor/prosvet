@@ -72,6 +72,7 @@ pub struct FlowTable {
     map: HashMap<FlowKey, FlowEntry>,
     max_entries: usize,
     ttl_ms: u64,
+    last_evict_ms: u64,
 }
 
 impl FlowTable {
@@ -80,6 +81,7 @@ impl FlowTable {
             map: HashMap::new(),
             max_entries: max_entries.max(16),
             ttl_ms: ttl_ms.max(1000),
+            last_evict_ms: 0,
         }
     }
 
@@ -110,6 +112,15 @@ impl FlowTable {
         self.map.get(key)
     }
 
+    /// Продлить жизнь активного потока в быстром пути (desync уже выполнен):
+    /// без чистки таблицы, только обновление last_seen/packets.
+    pub fn touch(&mut self, key: &FlowKey, now_ms: u64) {
+        if let Some(e) = self.map.get_mut(key) {
+            e.last_seen_ms = now_ms;
+            e.packets = e.packets.saturating_add(1);
+        }
+    }
+
     /// Назначить действие (например, по SNI: Split или FakeTtl(3)).
     pub fn set_action(&mut self, key: &FlowKey, action: Action) {
         if let Some(e) = self.map.get_mut(key) {
@@ -134,19 +145,27 @@ impl FlowTable {
     }
 
     fn evict_if_needed(&mut self, now_ms: u64) {
-        self.evict_expired(now_ms);
+        // Полный проход по таблице (retain) — не чаще раза в секунду и при
+        // переполнении, а не на каждом пакете.
+        if self.map.len() >= self.max_entries
+            || now_ms.saturating_sub(self.last_evict_ms) >= 1000
+        {
+            self.last_evict_ms = now_ms;
+            self.evict_expired(now_ms);
+        }
         if self.map.len() < self.max_entries {
             return;
         }
-        // переполнение: удаляем самые старые по last_seen_ms
+        // Переполнение: удаляем пачкой самые старые по last_seen_ms, чтобы
+        // не сортировать всю таблицу на каждом новом потоке.
+        let batch = (self.max_entries / 8).max(1);
         let mut keys: Vec<(u64, FlowKey)> = self
             .map
             .iter()
             .map(|(k, e)| (e.last_seen_ms, *k))
             .collect();
-        keys.sort_by_key(|(t, _)| *t);
-        let to_remove = self.map.len().saturating_sub(self.max_entries.saturating_sub(1));
-        for (_, k) in keys.into_iter().take(to_remove) {
+        keys.sort_unstable_by_key(|(t, _)| *t);
+        for (_, k) in keys.into_iter().take(batch) {
             self.map.remove(&k);
         }
     }
@@ -209,5 +228,16 @@ mod tests {
         // самые свежие потоки остались
         assert!(t.get(&key(4199)).is_some());
         assert!(t.get(&key(4000)).is_none());
+    }
+
+    #[test]
+    fn touch_extends_active_flow() {
+        let mut t = FlowTable::new(100, 10_000);
+        let k = key(443);
+        t.on_packet(k, 1000);
+        t.mark_desync_done(&k);
+        t.touch(&k, 11_500);
+        assert_eq!(t.evict_expired(20_000), 0);
+        assert_eq!(t.get(&k).unwrap().last_seen_ms, 11_500);
     }
 }

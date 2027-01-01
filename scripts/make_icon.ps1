@@ -1,4 +1,4 @@
-# Generates the Prosvet application icon (rounded gradient square + bolt).
+﻿# Generates the Prosvet application icon (rounded gradient square + bolt).
 # Outputs:
 #   assets\prosvet.ico     - multi-size ICO (PNG-compressed entries) for the exe resource / installer
 #   assets\icon-128.png    - embedded into the binary for the runtime window icon

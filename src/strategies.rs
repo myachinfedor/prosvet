@@ -79,7 +79,7 @@ pub fn parse_bat(text: &str, game_filter: bool) -> Result<Vec<String>, String> {
 
     if cmd.contains('%') {
         let snippet = match cmd.find('%') {
-            Some(i) => cmd[i..(i + 32).min(cmd.len())].to_string(),
+            Some(i) => cmd[i..].chars().take(32).collect(),
             None => String::new(),
         };
         return Err(format!("неизвестная переменная в команде: {}", snippet));

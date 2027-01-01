@@ -19,11 +19,13 @@ use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const WARP_API: &str = "https://api.cloudflareclient.com/v0a5641/reg";
@@ -544,7 +546,8 @@ pub struct WarpTunnel {
     reserved: [u8; 3],
     warp_ip: Ipv4Addr,
     nat: HashMap<u32, NatEntry>,
-    tcp_seen: HashSet<u32>,
+    /// Активные TCP-соединения, чей SYN ушёл через туннель: local_port → время SYN.
+    tcp_seen: HashMap<u32, Instant>,
     wg_buf: Vec<u8>,
     udp_buf: Vec<u8>,
     ready: bool,
@@ -557,8 +560,6 @@ pub struct WarpTunnel {
     last_rx: Option<Instant>,
     last_timer: Instant,
     last_prune: Instant,
-    last_parent: Instant,
-    parent_pid: Option<u32>,
     log_path: PathBuf,
     pub tunneled_packets: u64,
     pub inbound_packets: u64,
@@ -572,6 +573,9 @@ pub struct WarpTunnel {
 
 const PREFLIGHT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1200);
 const PREFLIGHT_TOTAL_BUDGET: Duration = Duration::from_secs(15);
+/// Максимальный размер внутреннего IPv4-пакета: boringtun добавляет 32 байта
+/// оверхеда и паникует, если выходной буфер меньше src.len() + 32.
+const MAX_INNER_LEN: usize = 65535 - 32;
 
 fn random_tunnel_index() -> u32 {
     let mut idx_bytes = [0u8; 4];
@@ -589,6 +593,28 @@ impl WarpTunnel {
     /// собственного UDP-сокета к WARP). Пока идёт preflight, движок продолжает
     /// работать в обычном режиме — трафик не прерывается.
     pub fn start(data_dir: &Path) -> Result<(WarpTunnel, String), String> {
+        Self::start_inner(data_dir, None)
+    }
+
+    /// То же, что `start`, но с флагом отмены: движок выставляет его, когда
+    /// Apex закрылся/запрос снят, чтобы не ждать preflight до 15 секунд.
+    pub fn start_cancellable(
+        data_dir: &Path,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(WarpTunnel, String), String> {
+        Self::start_inner(data_dir, Some(cancel))
+    }
+
+    fn start_inner(
+        data_dir: &Path,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(WarpTunnel, String), String> {
+        let cancelled = || {
+            cancel
+                .as_ref()
+                .map(|c| c.load(Ordering::Relaxed))
+                .unwrap_or(false)
+        };
         let mut cfg = load_config(data_dir).ok_or_else(|| "нет warp_config.json".to_string())?;
         let priv_bytes = decode_key32(&cfg.private_key, "private_key")?;
         let peer_bytes = decode_key32(&cfg.peer_public_key, "peer_public_key")?;
@@ -610,9 +636,6 @@ impl WarpTunnel {
             "outbound and (tcp.DstPort != 0 or (udp.DstPort != 0 and udp.SrcPort != {}))",
             local_port
         );
-        let parent_pid = std::env::var("PROSVET_PARENT_PID")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
         let log_path = data_dir.join("logs").join("warp_tunnel.log");
         if let Ok(md) = std::fs::metadata(&log_path) {
             if md.len() > 1_000_000 {
@@ -620,7 +643,7 @@ impl WarpTunnel {
             }
         }
         let _ = std::fs::create_dir_all(data_dir.join("logs"));
-        let mut wg_buf = vec![0u8; 65535];
+        let mut wg_buf = vec![0u8; 65535 + 64];
         let mut udp_buf = vec![0u8; 65535];
         let candidates = endpoint_candidates(&cfg);
         append_log(
@@ -645,6 +668,10 @@ impl WarpTunnel {
         let mut tried = 0usize;
         let mut last_err = String::new();
         'cand: for cand in &candidates {
+            if cancelled() {
+                append_log(data_dir, "preflight cancelled");
+                return Err("preflight cancelled".into());
+            }
             if Instant::now() >= deadline {
                 break;
             }
@@ -675,6 +702,10 @@ impl WarpTunnel {
             let mut ok = false;
             let mut last_init = Instant::now();
             while sent && Instant::now() < attempt_deadline {
+                if cancelled() {
+                    append_log(data_dir, "preflight cancelled");
+                    return Err("preflight cancelled".into());
+                }
                 // Повтор handshake-init каждые 350 мс (UDP может потеряться).
                 if last_init.elapsed() >= Duration::from_millis(350) {
                     last_init = Instant::now();
@@ -696,8 +727,8 @@ impl WarpTunnel {
                                 break;
                             }
                             TunnResult::Done => {
-                                ok = true;
-                                break;
+                                // Cookie reply / служебный пакет: handshake ещё
+                                // не завершён, продолжаем ждать ответ.
                             }
                             TunnResult::WriteToTunnelV4(..) => {
                                 ok = true;
@@ -765,7 +796,7 @@ impl WarpTunnel {
             reserved,
             warp_ip,
             nat: HashMap::new(),
-            tcp_seen: HashSet::new(),
+            tcp_seen: HashMap::new(),
             wg_buf,
             udp_buf,
             ready: true,
@@ -778,8 +809,6 @@ impl WarpTunnel {
             last_rx: Some(now),
             last_timer: now,
             last_prune: now,
-            last_parent: now,
-            parent_pid,
             log_path,
             tunneled_packets: 0,
             inbound_packets: 0,
@@ -819,6 +848,11 @@ impl WarpTunnel {
         if total < 20 || total > pkt.len() {
             return false;
         }
+        if total > MAX_INNER_LEN {
+            // Не влезет в wg_buf (boringtun паникует при dst.len() < src.len()+32) —
+            // поглощаем пакет, чтобы не отправить его в обход туннеля.
+            return true;
+        }
         let pkt = &mut pkt[..total];
         if read_u16(pkt, 6) & 0x3fff != 0 {
             return false;
@@ -846,16 +880,29 @@ impl WarpTunnel {
         };
         let _ = dport;
         let (if_idx, sub_if_idx) = addr_if_indices(addr);
+        let now = Instant::now();
+        let mut tcp_close_key: Option<u32> = None;
         if proto == 6 {
             let flags = pkt[ihl + 13];
             let key = nat_key(6, sport);
             if flags & 0x02 != 0 {
                 // SYN — новое соединение, дальше его пакеты идут через WARP.
                 if self.tcp_seen.len() > 8192 {
-                    self.tcp_seen.clear();
+                    // Не очищаем всю таблицу (иначе активные соединения получат
+                    // RST): сначала удаляем старые записи, потом самые давние.
+                    self.tcp_seen
+                        .retain(|_, t| now.duration_since(*t) < Duration::from_secs(300));
+                    if self.tcp_seen.len() > 8192 {
+                        let mut v: Vec<(u32, Instant)> = self.tcp_seen.drain().collect();
+                        v.sort_unstable_by_key(|(_, t)| *t);
+                        let skip = v.len() / 2;
+                        for (k, t) in v.into_iter().skip(skip) {
+                            self.tcp_seen.insert(k, t);
+                        }
+                    }
                 }
-                self.tcp_seen.insert(key);
-            } else if !self.tcp_seen.contains(&key) {
+                self.tcp_seen.insert(key, now);
+            } else if !self.tcp_seen.contains_key(&key) {
                 // TCP-соединение было установлено до включения туннеля (SYN
                 // ушёл мимо). Через WARP сервер его не примет — отправляем
                 // локальный RST, чтобы приложение сразу переподключилось
@@ -868,14 +915,18 @@ impl WarpTunnel {
                 }
                 return true;
             }
+            if flags & 0x04 != 0 {
+                tcp_close_key = Some(key);
+            }
         }
+        let nk = nat_key(proto, sport);
         self.nat.insert(
-            nat_key(proto, sport),
+            nk,
             NatEntry {
                 local_ip: src_ip,
                 if_idx,
                 sub_if_idx,
-                seen: Instant::now(),
+                seen: now,
             },
         );
         pkt[12..16].copy_from_slice(&self.warp_ip.octets());
@@ -886,9 +937,11 @@ impl WarpTunnel {
             }
         }
         if recompute_checksums(pkt).is_none() {
-            return false;
+            // Пакет уже изменён — поглощаем (нельзя отдавать его в обход
+            // туннеля с подменённым src=warp_ip).
+            self.nat.remove(&nk);
+            return true;
         }
-        let now = Instant::now();
         if self.first_tx.is_none() {
             self.first_tx = Some(now);
         }
@@ -903,10 +956,13 @@ impl WarpTunnel {
                 } else {
                     self.udp_out += 1;
                 }
+                if let Some(k) = tcp_close_key {
+                    self.tcp_seen.remove(&k);
+                }
                 true
             }
             TunnResult::Done => {
-                // пакет поставлен в очередь до завершения handshake
+                // пакет поставлен в очередь до завершения handshake/рекея
                 self.tunneled_packets += 1;
                 if proto == 6 {
                     self.tcp_out += 1;
@@ -916,10 +972,15 @@ impl WarpTunnel {
                 true
             }
             TunnResult::Err(e) => {
+                // Не отдаём изменённый пакет в обход туннеля — дропаем.
+                self.nat.remove(&nk);
                 eprintln!("warp-tunnel: encapsulate: {:?}", e);
-                false
+                true
             }
-            _ => false,
+            _ => {
+                self.nat.remove(&nk);
+                true
+            }
         }
     }
 
@@ -940,7 +1001,7 @@ impl WarpTunnel {
                 Err(_) => break,
             };
             let now = Instant::now();
-            self.last_rx = Some(now);
+            let mut authenticated = false;
             let mut flush = false;
             match self
                 .tunn
@@ -948,11 +1009,15 @@ impl WarpTunnel {
             {
                 TunnResult::WriteToNetwork(data) => {
                     self.ready = true;
+                    self.first_tx = None;
+                    authenticated = true;
                     send_wg(&self.outer, self.endpoint, data, self.reserved);
                     flush = true;
                 }
                 TunnResult::WriteToTunnelV4(inner, _) => {
                     self.ready = true;
+                    self.first_tx = None;
+                    authenticated = true;
                     self.inbound_packets += 1;
                     let proto = inner.get(9).copied().unwrap_or(0);
                     if inject_inbound(inner, handle, &mut self.nat, self.warp_ip) {
@@ -967,15 +1032,24 @@ impl WarpTunnel {
                 }
                 TunnResult::WriteToTunnelV6(_, _) => {
                     self.ready = true;
+                    self.first_tx = None;
+                    authenticated = true;
                 }
                 TunnResult::Done => {
                     self.ready = true;
+                    self.first_tx = None;
+                    authenticated = true;
                 }
                 TunnResult::Err(e) => {
                     if !matches!(e, WireGuardError::IncorrectPacketLength) {
                         eprintln!("warp-tunnel: decapsulate: {:?}", e);
                     }
                 }
+            }
+            // last_rx обновляем только по аутентифицированному пакету, а не по
+            // любому мусору с IP endpoint'а.
+            if authenticated {
+                self.last_rx = Some(now);
             }
             if self.ready && !self.ready_logged {
                 self.ready_logged = true;
@@ -1020,7 +1094,20 @@ impl WarpTunnel {
                 TunnResult::WriteToNetwork(data) => {
                     send_wg(&self.outer, self.endpoint, data, self.reserved);
                 }
-                TunnResult::Err(WireGuardError::ConnectionExpired) => {}
+                TunnResult::Err(WireGuardError::ConnectionExpired) => {
+                    // Сессия истекла (сон/долгий простой): переводим в режим
+                    // переустановки handshake; следующий исходящий пакет
+                    // инициирует новый handshake, а handshake_dead ограничит
+                    // ожидание 8 секундами.
+                    if self.ready {
+                        self.ready = false;
+                        self.ready_logged = false;
+                        self.first_tx = None;
+                        self.last_tx = None;
+                        self.last_rx = None;
+                        self.log("session expired, re-handshaking");
+                    }
+                }
                 TunnResult::Err(_) => {}
                 _ => {}
             }
@@ -1030,16 +1117,17 @@ impl WarpTunnel {
                 .first_tx
                 .map(|t| !self.ready && t.elapsed() >= HANDSHAKE_TIMEOUT)
                 .unwrap_or(false);
-            // Только при активной отправке (не в простое меню): если прямо
-            // сейчас шлём пакеты, а ответов нет 25 с — считаем связь мёртвой.
-            let link_dead = match (self.last_tx, self.last_rx) {
-                (Some(tx), Some(rx)) => {
-                    tx > rx
-                        && rx.elapsed() >= DEAD_TIMEOUT
-                        && tx.elapsed() <= Duration::from_secs(5)
-                }
-                _ => false,
-            };
+            // Только при установленной сессии и активной отправке (не в
+            // простое меню): шлём пакеты, а подтверждённых ответов нет 25 с.
+            let link_dead = self.ready
+                && match (self.last_tx, self.last_rx) {
+                    (Some(tx), Some(rx)) => {
+                        tx > rx
+                            && rx.elapsed() >= DEAD_TIMEOUT
+                            && tx.elapsed() <= Duration::from_secs(5)
+                    }
+                    _ => false,
+                };
             if handshake_dead || link_dead {
                 self.fail_open = true;
                 if !self.fail_logged {
@@ -1069,15 +1157,8 @@ impl WarpTunnel {
         if self.last_prune.elapsed() >= Duration::from_secs(30) {
             self.last_prune = now;
             self.nat.retain(|_, e| e.seen.elapsed() < Duration::from_secs(600));
-        }
-        if self.last_parent.elapsed() >= Duration::from_secs(1) {
-            self.last_parent = now;
-            if let Some(pid) = self.parent_pid {
-                if pid != 0 && !crate::procs::process_alive(pid) {
-                    self.log("parent process exited, stopping engine");
-                    return false;
-                }
-            }
+            self.tcp_seen
+                .retain(|_, t| now.duration_since(*t) < Duration::from_secs(600));
         }
         true
     }
@@ -1146,6 +1227,11 @@ fn inject_inbound(
     }
     let proto = pkt[9];
     if proto != 6 && proto != 17 {
+        return false;
+    }
+    // Фрагменты не инжектим: у не-первого фрагмента нет L4-заголовка, и
+    // пересчёт контрольной суммы по «портам» из данных испортил бы payload.
+    if read_u16(pkt, 6) & 0x3fff != 0 {
         return false;
     }
     let ihl = ((pkt[0] & 0x0f) as usize) * 4;

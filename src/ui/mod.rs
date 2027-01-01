@@ -77,6 +77,10 @@ pub struct App {
     mica_dark: Option<bool>,
     hotkey_down: bool,
     lang_used: String,
+    /// Фоновое скачивание обновления: (скачано?, версия, сообщение) или ошибка.
+    pub update_rx: Option<std::sync::mpsc::Receiver<Result<(bool, String, String), String>>>,
+    /// Колбэки завершения фоновых задач (DoH/PowerShell и т.п.), выполняются в UI-потоке.
+    pub bg_rx: Vec<std::sync::mpsc::Receiver<Box<dyn FnOnce(&mut App) + Send>>>,
 }
 
 pub fn resolve_light(pref: &str) -> bool {
@@ -206,6 +210,8 @@ impl App {
             mica_dark: None,
             hotkey_down: false,
             lang_used,
+            update_rx: None,
+            bg_rx: Vec::new(),
         };
         let hwnd = main_window_hwnd(cc);
         tray::init_service(
@@ -317,6 +323,22 @@ impl App {
 
     pub fn toast(&mut self, msg: Option<String>) {
         self.toast = msg.map(|m| (m, Instant::now()));
+    }
+
+    /// Выполнить тяжёлую операцию (PowerShell/сеть) в фоне и вернуть результат
+    /// в UI-поток через колбэк `Box<dyn FnOnce(&mut App)>`.
+    pub fn spawn_bg<F>(&mut self, ctx: &egui::Context, f: F)
+    where
+        F: FnOnce() -> Box<dyn FnOnce(&mut App) + Send> + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_rx.push(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let cb = f();
+            let _ = tx.send(cb);
+            ctx.request_repaint();
+        });
     }
 
     pub fn show_main_window(&mut self, ctx: &egui::Context) {
@@ -600,7 +622,8 @@ impl App {
                 let icon = if self.light { IconKind::Sun } else { IconKind::Moon };
                 if icon_btn(ui, &p, icon, 36.0).clicked() {
                     let new_pref = if self.light { "dark" } else { "light" };
-                    self.theme_pref_used = new_pref.to_string();
+                    // theme_pref_used обновит update() при применении новой темы
+                    // (если выставить его здесь, условие применения не сработает).
                     self.set_cfg(|c| c.theme = new_pref.to_string());
                 }
             });
@@ -825,6 +848,75 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.snap = self.backend.snapshot();
         self.cfg = self.backend.config();
+        // Колбэки фоновых задач (DoH и т.п.).
+        if !self.bg_rx.is_empty() {
+            let mut callbacks: Vec<Box<dyn FnOnce(&mut App) + Send>> = Vec::new();
+            let mut i = 0;
+            while i < self.bg_rx.len() {
+                let mut remove = false;
+                match self.bg_rx[i].try_recv() {
+                    Ok(cb) => {
+                        callbacks.push(cb);
+                        remove = true;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => remove = true,
+                }
+                if remove {
+                    self.bg_rx.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            for cb in callbacks {
+                cb(self);
+            }
+        }
+        // Результат фоновой проверки/скачивания обновления.
+        {
+            let mut clear = false;
+            let mut result = None;
+            if let Some(rx) = self.update_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(r) => {
+                        result = Some(r);
+                        clear = true;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => clear = true,
+                }
+            }
+            if clear {
+                self.update_rx = None;
+            }
+            if let Some(res) = result {
+                match res {
+                    Ok((true, ver, msg)) => {
+                        self.backend.push_event(
+                            1,
+                            crate::i18n::t("Обновление загружено"),
+                            &crate::i18n::fmt_t(
+                                "{} — установится при выходе из Просвета",
+                                &[format!("{}", msg)],
+                            ),
+                        );
+                        self.toast(Some(crate::i18n::fmt_t(
+                            "Обновление {} загружено — установится при выходе",
+                            &[ver],
+                        )));
+                    }
+                    Ok((false, _, _)) => {
+                        self.toast(Some(crate::i18n::fmt_t(
+                            "Установлена последняя версия ({})",
+                            &[format!("{}", crate::VERSION)],
+                        )));
+                    }
+                    Err(e) => {
+                        self.toast(Some(crate::util::truncate_chars(&e, 140)));
+                    }
+                }
+            }
+        }
         tray::set_close_policy(self.cfg.close_to_tray && self.tray.is_some());
         if self.cfg.lang != self.lang_used {
             self.lang_used = self.cfg.lang.clone();
@@ -938,11 +1030,15 @@ impl Drop for App {
         // применяем его после завершения процесса и перезапускаем Просвет.
         if crate::update::read_staged(&self.backend.paths.data_dir).is_some() {
             let active = self.backend.snapshot().status.is_active();
-            let _ = crate::update::spawn_apply(
+            if crate::update::spawn_apply(
                 &self.backend.paths.data_dir,
                 std::process::id(),
                 active,
-            );
+            )
+            .is_err()
+            {
+                crate::update::discard_staged(&self.backend.paths.data_dir);
+            }
         }
         // Backend::drop останавливает движок и контроллер
     }

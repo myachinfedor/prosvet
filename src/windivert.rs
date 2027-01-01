@@ -5,7 +5,6 @@
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::OnceLock;
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -17,25 +16,36 @@ type RecvFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut
 type SendFn = unsafe extern "C" fn(*mut c_void, *const c_void, u32, *mut u32, *const c_void) -> i32;
 type CloseFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type SetParamFn = unsafe extern "C" fn(*mut c_void, i32, u64) -> i32;
+type ShutdownFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 
-/// WINDIVERT_PARAM_RECV_TIMEOUT (windivert.h: QUEUE_LENGTH=0, QUEUE_TIME=1, QUEUE_SIZE=2, RECV_TIMEOUT=3)
-const PARAM_RECV_TIMEOUT: i32 = 3;
+/// WINDIVERT_SHUTDOWN_RECV из windivert.h (Recv=1, Send=2, Both=3).
+const SHUTDOWN_RECV: u32 = 1;
 
 struct Api {
     open: OpenFn,
     recv: RecvFn,
     send: SendFn,
     close: CloseFn,
+    #[allow(dead_code)]
     set_param: Option<SetParamFn>,
+    shutdown: Option<ShutdownFn>,
     _module: isize,
 }
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
-static API: OnceLock<Result<Api, String>> = OnceLock::new();
+// Кэшируем только успешную загрузку: временная ошибка (например, DLL занята
+// антивирусом при первом вызове) не должна навсегда ломать WinDivert в процессе.
+static API: std::sync::Mutex<Option<&'static Api>> = std::sync::Mutex::new(None);
 
 fn api(dll: &Path) -> Result<&'static Api, String> {
-    let res = API.get_or_init(|| unsafe {
+    let mut guard = API
+        .lock()
+        .map_err(|_| "windivert api lock poisoned".to_string())?;
+    if let Some(a) = *guard {
+        return Ok(a);
+    }
+    let loaded = unsafe {
         let wide: Vec<u16> = dll
             .as_os_str()
             .encode_wide()
@@ -49,7 +59,7 @@ fn api(dll: &Path) -> Result<&'static Api, String> {
                 .ok_or_else(|| format!("в WinDivert.dll нет экспорта {}", name))?;
             Ok(p as usize)
         };
-        Ok(Api {
+        Api {
             open: std::mem::transmute(sym("WinDivertOpen")?),
             recv: std::mem::transmute(sym("WinDivertRecv")?),
             send: std::mem::transmute(sym("WinDivertSend")?),
@@ -57,13 +67,15 @@ fn api(dll: &Path) -> Result<&'static Api, String> {
             set_param: sym("WinDivertSetParam")
                 .ok()
                 .map(|a| std::mem::transmute::<usize, SetParamFn>(a)),
+            shutdown: sym("WinDivertShutdown")
+                .ok()
+                .map(|a| std::mem::transmute::<usize, ShutdownFn>(a)),
             _module: module.0 as isize,
-        })
-    });
-    match res {
-        Ok(a) => Ok(a),
-        Err(e) => Err(e.clone()),
-    }
+        }
+    };
+    let leaked: &'static Api = Box::leak(Box::new(loaded));
+    *guard = Some(leaked);
+    Ok(leaked)
 }
 
 pub struct Handle {
@@ -71,6 +83,12 @@ pub struct Handle {
     api: &'static Api,
 }
 unsafe impl Send for Handle {}
+// WinDivert-хэндл потокобезопасен (IOCTL recv/send/shutdown можно вызывать из
+// разных потоков): нужен для фонового потока-читателя пакетов.
+unsafe impl Sync for Handle {}
+
+/// Пакет из WinDivert вместе с WINDIVERT_ADDRESS.
+pub type RecvPacket = (Vec<u8>, [u8; 128]);
 
 impl Handle {
     /// Открыть WinDivert. layer=0 (NETWORK), priority=0.
@@ -92,12 +110,15 @@ impl Handle {
         Ok(Handle { h, api: a })
     }
 
-    /// Таймаут WinDivertRecv в миллисекундах (0 — без таймаута).
-    /// При таймауте recv вернёт ошибку с кодом 232 (ERROR_NO_DATA).
-    pub fn set_recv_timeout(&self, ms: u64) -> bool {
-        match self.api.set_param {
-            Some(f) => unsafe { (f)(self.h, PARAM_RECV_TIMEOUT, ms) != 0 },
-            None => false,
+    /// Разбудить заблокированный WinDivertRecv (после этого recv вернёт ошибку,
+    /// и поток-читатель завершится). В WinDivert 2.2 нет параметра RECV_TIMEOUT
+    /// (WinDivertSetParam(3) — это VERSION_MAJOR, только чтение), поэтому
+    /// таймаутов у WinDivertRecv нет — используем поток-читатель + shutdown.
+    pub fn shutdown_recv(&self) {
+        if let Some(f) = self.api.shutdown {
+            unsafe {
+                let _ = f(self.h, SHUTDOWN_RECV);
+            }
         }
     }
 
@@ -188,4 +209,33 @@ impl Drop for Handle {
             (self.api.close)(self.h);
         }
     }
+}
+
+/// Фоновый поток-читатель пакетов WinDivert. Нужен, чтобы основной цикл мог
+/// периодически (recv_timeout) обслуживать poll_inbound/tick/управление даже
+/// при полном отсутствии пакетов — WinDivertRecv сам по себе блокирующий.
+pub fn spawn_reader(
+    handle: std::sync::Arc<Handle>,
+) -> (
+    std::sync::mpsc::Receiver<RecvPacket>,
+    std::thread::JoinHandle<()>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = handle;
+    let join = std::thread::spawn(move || {
+        let mut buf = vec![0u8; 65535];
+        let mut addr = [0u8; 128];
+        loop {
+            match h.recv_with_addr(&mut buf, &mut addr) {
+                Ok(n) => {
+                    let pkt = buf[..n].to_vec();
+                    if tx.send((pkt, addr)).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (rx, join)
 }

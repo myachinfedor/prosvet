@@ -318,39 +318,48 @@ impl NativeStrategy {
             let Some(name) = name else { continue };
             // сегменты по --payload= внутри чанка
             let mut groups: Vec<ActionGroup> = Vec::new();
-            let mut cur_kind: Option<PayloadKind> = None;
+            let mut cur_kinds: Vec<PayloadKind> = Vec::new();
             let add_action = |groups: &mut Vec<ActionGroup>,
-                                  cur_kind: &mut Option<PayloadKind>,
+                                  cur_kinds: &[PayloadKind],
                                   act: LuaAction| {
                 if matches!(act, LuaAction::Ignore) {
                     return;
                 }
-                let kind = cur_kind.unwrap_or(PayloadKind::All);
-                if let Some(g) = groups.iter_mut().find(|g| g.kind == kind) {
-                    g.actions.push(act);
+                let kinds: Vec<PayloadKind> = if cur_kinds.is_empty() {
+                    vec![PayloadKind::All]
                 } else {
-                    groups.push(ActionGroup {
-                        kind,
-                        actions: vec![act],
-                    });
+                    cur_kinds.to_vec()
+                };
+                // Действие из --payload=tls_client_hello,http_req попадает во
+                // все перечисленные группы, а не только в первую.
+                for kind in kinds {
+                    if let Some(g) = groups.iter_mut().find(|g| g.kind == kind) {
+                        g.actions.push(act.clone());
+                    } else {
+                        groups.push(ActionGroup {
+                            kind,
+                            actions: vec![act.clone()],
+                        });
+                    }
                 }
             };
             for a in &chunk {
                 if let Some(rest) = a.strip_prefix("--payload=") {
                     // В одном --payload может быть список (tls_client_hello,http_req, ...).
-                    // Для простоты берём первый поддерживаемый тип.
-                    let mut chosen = PayloadKind::Unknown;
+                    let mut chosen: Vec<PayloadKind> = Vec::new();
                     for p in rest.split(',') {
                         let k = PayloadKind::parse_one(p);
-                        if k != PayloadKind::Unknown {
-                            chosen = k;
-                            break;
+                        if k != PayloadKind::Unknown && !chosen.contains(&k) {
+                            chosen.push(k);
                         }
                     }
-                    cur_kind = Some(chosen);
+                    if chosen.is_empty() {
+                        chosen.push(PayloadKind::Unknown);
+                    }
+                    cur_kinds = chosen;
                 } else if let Some(spec) = a.strip_prefix("--lua-desync=") {
                     let act = parse_lua_action(spec);
-                    add_action(&mut groups, &mut cur_kind, act);
+                    add_action(&mut groups, &cur_kinds, act);
                 }
             }
             if !groups.is_empty() {

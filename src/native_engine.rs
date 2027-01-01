@@ -69,18 +69,27 @@ pub fn sniff_timed(
     idle_timeout_ms: u64,
     matcher: &DomainMatcher,
 ) -> Result<SniffStats, String> {
-    let handle = Handle::open(dll, filter, FLAG_SNIFF)?;
-    if idle_timeout_ms > 0 {
-        handle.set_recv_timeout(idle_timeout_ms);
-    }
+    let handle = std::sync::Arc::new(Handle::open(dll, filter, FLAG_SNIFF)?);
+    let (rx, join) = crate::windivert::spawn_reader(handle.clone());
     let mut stats = SniffStats::default();
-    let mut buf = vec![0u8; 65535];
     while stats.packets < max_packets {
-        let n = match handle.recv(&mut buf) {
-            Ok(n) => n,
-            Err(e) if e.contains("код 232") => break, // ERROR_NO_DATA — таймаут
-            Err(e) => return Err(e),
+        let recv_res = if idle_timeout_ms > 0 {
+            rx.recv_timeout(std::time::Duration::from_millis(idle_timeout_ms))
+                .map_err(|_| "timeout".to_string())
+        } else {
+            rx.recv().map_err(|_| "closed".to_string())
         };
+        let (pkt, _addr) = match recv_res {
+            Ok(p) => p,
+            Err(e) if e == "timeout" => break,
+            Err(e) => {
+                handle.shutdown_recv();
+                let _ = join.join();
+                return Err(e);
+            }
+        };
+        let buf = &pkt;
+        let n = buf.len();
         stats.packets += 1;
         let Some((proto, _sp, dp, payload)) = parse_ip_payload(&buf[..n]) else {
             continue;
@@ -113,6 +122,8 @@ pub fn sniff_timed(
             _ => {}
         }
     }
+    handle.shutdown_recv();
+    let _ = join.join();
     Ok(stats)
 }
 
@@ -164,6 +175,39 @@ fn record_profile(stats: &mut InterceptStats, p: crate::flow::Profile) {
         crate::flow::Profile::Telegram => stats.by_telegram += 1,
         crate::flow::Profile::Dot => stats.by_dot += 1,
         _ => {}
+    }
+}
+
+/// Файл статуса туннеля (`apex_tunnel.status`): пишет только управляющий
+/// движок (control=true), при выходе/ошибке RAII-страж сбрасывает его в "off".
+struct TunnelStatus {
+    path: Option<std::path::PathBuf>,
+}
+
+impl TunnelStatus {
+    fn new(path: Option<std::path::PathBuf>) -> Self {
+        let g = TunnelStatus { path };
+        g.set("off");
+        g
+    }
+    fn set(&self, status: &str) {
+        let Some(p) = self.path.as_ref() else {
+            return;
+        };
+        let tmp = p.with_extension("status.tmp");
+        for _ in 0..3 {
+            if std::fs::write(&tmp, status).is_ok() && std::fs::rename(&tmp, p).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::write(p, status);
+    }
+}
+
+impl Drop for TunnelStatus {
+    fn drop(&mut self) {
+        self.set("off");
     }
 }
 
@@ -237,14 +281,6 @@ pub fn run_intercept(
             _ => TunnelRequest::Off,
         }
     };
-    let write_status = |status: &str| {
-        if let Some(p) = status_path.as_ref() {
-            let tmp = p.with_extension("status.tmp");
-            if std::fs::write(&tmp, status).is_err() || std::fs::rename(&tmp, p).is_err() {
-                let _ = std::fs::write(p, status);
-            }
-        }
-    };
     let log_tunnel = |msg: &str| {
         if let Some(d) = data_dir.as_ref() {
             crate::warp_tunnel::append_log(d, msg);
@@ -252,26 +288,30 @@ pub fn run_intercept(
         println!("warp-tunnel: {}", msg);
     };
 
+    // WinDivertRecv — блокирующий (в WinDivert 2.2 нет RECV_TIMEOUT), поэтому
+    // пакеты читает фоновый поток в канал, а основной цикл ждёт с таймаутом и
+    // успевает обслуживать poll_inbound/tick/управление даже в полном простое.
+    let mut handle = std::sync::Arc::new(Handle::open(dll, filter, 0)?);
+    let (mut pkt_rx, mut reader_join) = crate::windivert::spawn_reader(handle.clone());
     let control = data_dir.is_some() && !force_off;
+    let status = TunnelStatus::new(if control { status_path.clone() } else { None });
+    let parent_pid = std::env::var("PROSVET_PARENT_PID")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let mut last_parent_check = Instant::now();
     let mut want = TunnelRequest::Off;
     let mut active_scope: Option<TunnelRequest> = None;
     let mut warp: Option<crate::warp_tunnel::WarpTunnel> = None;
     type PreflightResult = Result<(crate::warp_tunnel::WarpTunnel, String), String>;
     let mut preflight_rx: Option<mpsc::Receiver<PreflightResult>> = None;
     let mut preflight_scope: Option<TunnelRequest> = None;
+    let mut preflight_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
     let mut next_try = Instant::now();
-    write_status("off");
-
-    let mut handle = Handle::open(dll, filter, 0)?;
-    if control {
-        // Таймаут нужен, чтобы крутить poll_inbound/tick и проверять запрос.
-        handle.set_recv_timeout(25);
-    }
 
     let mut table = FlowTable::new(16384, 120_000);
     let mut stats = InterceptStats::default();
     let mut buf = vec![0u8; 65535];
-    let mut addr = [0u8; 128];
+    let mut addr: [u8; 128];
 
     // autottl: фоновый SNIFF-хэндл собирает TTL/Hop Limit входящих пакетов по IP сервера
     let ttl_map: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, u8>>> =
@@ -279,17 +319,18 @@ pub fn run_intercept(
     let sniff_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if opts.autottl.is_some() {
         if let Ok(sh) = Handle::open(dll, INBOUND_TTL_FILTER, FLAG_SNIFF) {
+            let sh = std::sync::Arc::new(sh);
             let map = ttl_map.clone();
             let stop = sniff_stop.clone();
             std::thread::spawn(move || {
-                let _ = sh.set_recv_timeout(500);
-                let mut sbuf = vec![0u8; 65535];
+                let (rx, j) = crate::windivert::spawn_reader(sh.clone());
                 loop {
                     if stop.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                    match sh.recv(&mut sbuf) {
-                        Ok(n) => {
+                    match rx.recv_timeout(Duration::from_millis(300)) {
+                        Ok((sbuf, _)) => {
+                            let n = sbuf.len();
                             let parsed: Option<(std::net::IpAddr, u8)> = if n >= 20 && (sbuf[0] >> 4) == 4 && sbuf[8] > 0 {
                                 Some((
                                     std::net::IpAddr::V4(std::net::Ipv4Addr::new(
@@ -316,10 +357,12 @@ pub fn run_intercept(
                                 }
                             }
                         }
-                        Err(e) if e.contains("код 232") => continue,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(_) => break,
                     }
                 }
+                sh.shutdown_recv();
+                let _ = j.join();
             });
         }
     }
@@ -342,9 +385,20 @@ pub fn run_intercept(
         }};
     }
     loop {
+        // Сторож родителя (Prosvet.exe): работает всегда, даже без активного
+        // туннеля, чтобы осиротевший движок не держал WinDivert-хэндл.
+        if last_parent_check.elapsed() >= Duration::from_secs(1) {
+            last_parent_check = Instant::now();
+            if let Some(pid) = parent_pid {
+                if pid != 0 && !crate::procs::process_alive(pid) {
+                    log_tunnel("parent process exited, stopping engine");
+                    break;
+                }
+            }
+        }
         // 1. Встроенный WARP: принять ответы из туннеля и обслужить таймеры.
         if let Some(w) = warp.as_mut() {
-            w.poll_inbound(&handle);
+            w.poll_inbound(handle.as_ref());
             if !w.tick() {
                 break;
             }
@@ -363,23 +417,37 @@ pub fn run_intercept(
             if want != prev_want && want != TunnelRequest::Off {
                 next_try = Instant::now();
             }
+            // Если запрос снят/сменился, пока идёт фоновый preflight — отменяем его.
+            if let (Some(c), Some(sc)) = (preflight_cancel.as_ref(), preflight_scope) {
+                if want == TunnelRequest::Off || want != sc {
+                    c.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             // Результат фонового preflight
             if let Some(rx) = preflight_rx.as_ref() {
                 match rx.try_recv() {
                     Ok(res) => {
                         let sc = preflight_scope.take().unwrap_or(TunnelRequest::Target);
                         preflight_rx = None;
+                        preflight_cancel = None;
                         match res {
                             Ok((w, flt)) => {
                                 if want != TunnelRequest::Off && want == sc {
                                     match Handle::open(dll, &flt, 0) {
                                         Ok(new_handle) => {
-                                            new_handle.set_recv_timeout(2);
-                                            handle = new_handle;
+                                            // Останавливаем читатель старого узкого
+                                            // хэндла и переключаемся на широкий.
+                                            handle.shutdown_recv();
+                                            let _ = reader_join.join();
+                                            handle = std::sync::Arc::new(new_handle);
+                                            let (rx2, j2) =
+                                                crate::windivert::spawn_reader(handle.clone());
+                                            pkt_rx = rx2;
+                                            reader_join = j2;
                                             warp = Some(w);
                                             active_scope = Some(sc);
                                             logged_targets.clear();
-                                            write_status("on");
+                                            status.set("on");
                                             log_tunnel(&format!(
                                                 "tunnel active scope={}",
                                                 if sc == TunnelRequest::All { "all" } else { "target" }
@@ -387,14 +455,14 @@ pub fn run_intercept(
                                         }
                                         Err(e) => {
                                             let msg = format!("failed: широкий фильтр WinDivert: {}", e);
-                                            write_status(&msg);
+                                            status.set(&msg);
                                             log_tunnel(&msg);
                                             next_try = Instant::now() + Duration::from_secs(15);
                                         }
                                     }
                                 } else {
                                     log_tunnel("preflight result discarded: tunnel no longer requested");
-                                    write_status("off");
+                                    status.set("off");
                                 }
                             }
                             Err(e) => {
@@ -403,11 +471,11 @@ pub fn run_intercept(
                                         "failed: {}",
                                         crate::util::truncate_chars(&e, 140)
                                     );
-                                    write_status(&msg);
+                                    status.set(&msg);
                                     log_tunnel(&format!("preflight failed: {}", e));
                                     next_try = Instant::now() + Duration::from_secs(15);
                                 } else {
-                                    write_status("off");
+                                    status.set("off");
                                 }
                             }
                         }
@@ -415,6 +483,7 @@ pub fn run_intercept(
                     Err(mpsc::TryRecvError::Disconnected) => {
                         preflight_rx = None;
                         preflight_scope = None;
+                        preflight_cancel = None;
                     }
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
@@ -430,8 +499,13 @@ pub fn run_intercept(
                     for _ in 0..3 {
                         match Handle::open(dll, filter, 0) {
                             Ok(h) => {
-                                h.set_recv_timeout(25);
-                                handle = h;
+                                handle.shutdown_recv();
+                                let _ = reader_join.join();
+                                handle = std::sync::Arc::new(h);
+                                let (rx2, j2) =
+                                    crate::windivert::spawn_reader(handle.clone());
+                                pkt_rx = rx2;
+                                reader_join = j2;
                                 restored = true;
                                 break;
                             }
@@ -444,19 +518,19 @@ pub fn run_intercept(
                     if !restored {
                         let msg = "failed: не удалось вернуть обычный фильтр WinDivert";
                         log_tunnel(msg);
-                        write_status(msg);
+                        status.set(msg);
                         return Err(msg.to_string());
                     }
                     if fail_open {
                         let msg = "failed: WARP не отвечает (fail-open)";
-                        write_status(msg);
+                        status.set(msg);
                         log_tunnel("tunnel deactivated: fail-open");
                         next_try = Instant::now() + Duration::from_secs(20);
                     } else if scope_changed && want != TunnelRequest::Off {
-                        write_status("off");
+                        status.set("off");
                         log_tunnel("tunnel deactivated: scope changed");
                     } else {
-                        write_status("off");
+                        status.set("off");
                         log_tunnel("tunnel deactivated: request off");
                     }
                 }
@@ -473,15 +547,30 @@ pub fn run_intercept(
                     let (txp, rxp) = mpsc::channel();
                     preflight_rx = Some(rxp);
                     preflight_scope = Some(sc);
-                    write_status("starting");
+                    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    preflight_cancel = Some(cancel.clone());
+                    status.set("starting");
                     log_tunnel(&format!(
                         "preflight request scope={}",
                         if sc == TunnelRequest::All { "all" } else { "target" }
                     ));
                     let log_dir = data_dir.clone();
                     std::thread::spawn(move || {
-                        let res = crate::warp_tunnel::load_or_register(&dir)
-                            .and_then(|_| crate::warp_tunnel::WarpTunnel::start(&dir));
+                        let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+                        let res = if cancelled() {
+                            Err("preflight cancelled".to_string())
+                        } else {
+                            crate::warp_tunnel::load_or_register(&dir).and_then(|_| {
+                                if cancelled() {
+                                    Err("preflight cancelled".to_string())
+                                } else {
+                                    crate::warp_tunnel::WarpTunnel::start_cancellable(
+                                        &dir,
+                                        cancel.clone(),
+                                    )
+                                }
+                            })
+                        };
                         if let Err(e) = &res {
                             if let Some(d) = log_dir.as_ref() {
                                 crate::warp_tunnel::append_log(
@@ -497,12 +586,19 @@ pub fn run_intercept(
         }
         // 3. Приём пакета из WinDivert (таймаут 25 мс в обычном режиме / 2 мс в
         // туннельном — чтобы крутить poll_inbound, tick и проверку запроса).
-        let n = match handle.recv_with_addr(&mut buf, &mut addr) {
-            Ok(n) => n,
-            Err(e) if control && e.contains("код 232") => continue,
-            Err(e) if e.contains("код 232") => break,
-            Err(e) => return Err(e),
+        let recv_timeout = if warp.is_some() {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(25)
         };
+        let (pkt, addr_in) = match pkt_rx.recv_timeout(recv_timeout) {
+            Ok(p) => p,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let n = pkt.len().min(buf.len());
+        buf[..n].copy_from_slice(&pkt[..n]);
+        addr = addr_in;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -549,7 +645,7 @@ pub fn run_intercept(
                             report_progress!(now_ms);
                             continue;
                         }
-                        if w.route_outbound(&mut buf[..n], &addr, &handle) {
+                        if w.route_outbound(&mut buf[..n], &addr, handle.as_ref()) {
                             stats.passed += 1;
                             report_progress!(now_ms);
                             continue;
@@ -561,8 +657,10 @@ pub fn run_intercept(
 
         let pkt = &buf[..n];
         let plan = if let Some(key) = flow_key_of(pkt) {
-            // Быстрый путь: поток уже обработан/пропущен — не парсим и не ищем процесс.
+            // Быстрый путь: поток уже обработан/пропущен — не парсим и не ищем процесс,
+            // только продлеваем last_seen, чтобы активный поток не «протух» через TTL.
             if table.get(&key).map(|e| e.desync_done).unwrap_or(false) {
+                table.touch(&key, now_ms);
                 (Plan::Pass, crate::flow::Profile::None)
             } else {
                 let proc_info = proc_for_flow(&key, &mut proc_cache, now_ms);
@@ -648,9 +746,11 @@ pub fn run_intercept(
         }
         report_progress!(now_ms);
     }
+    handle.shutdown_recv();
+    let _ = reader_join.join();
     sniff_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if control {
-        write_status("off");
+        status.set("off");
     }
     progress(&stats);
     Ok(stats)

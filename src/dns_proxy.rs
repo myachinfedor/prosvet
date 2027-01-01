@@ -28,9 +28,15 @@ struct Inner {
     stop: Arc<AtomicBool>,
     #[allow(dead_code)]
     cache: Cache,
+    joins: Vec<std::thread::JoinHandle<()>>,
+    tcp_streams: Arc<Mutex<Vec<(u64, TcpStream)>>>,
 }
 
 static PROXY: OnceLock<Mutex<Option<Inner>>> = OnceLock::new();
+/// Максимум одновременно обрабатываемых DNS-запросов (защита от лавины
+/// потоков при медленном/недоступном DoH).
+static INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_INFLIGHT: usize = 64;
 
 fn slot() -> &'static Mutex<Option<Inner>> {
     PROXY.get_or_init(|| Mutex::new(None))
@@ -47,21 +53,41 @@ pub fn start() -> Result<(), String> {
     if g.is_some() {
         return Ok(());
     }
-    let udp = UdpSocket::bind(PROXY_ADDR)
-        .map_err(|e| format!("локальный DNS {} (UDP): {}", PROXY_ADDR, e))?;
+    // После stop() сокеты старого прокси освобождаются в его потоках — даём
+    // им до ~1 с, чтобы быстрое выключение/включение не падало с «порт занят».
+    let mut udp = None;
+    let mut last_err = String::new();
+    for _ in 0..20 {
+        match UdpSocket::bind(PROXY_ADDR) {
+            Ok(s) => {
+                udp = Some(s);
+                break;
+            }
+            Err(e) => {
+                last_err = format!("локальный DNS {} (UDP): {}", PROXY_ADDR, e);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let udp = udp.ok_or(last_err)?;
     let tcp = TcpListener::bind(PROXY_ADDR)
         .map_err(|e| format!("локальный DNS {} (TCP): {}", PROXY_ADDR, e))?;
     make_non_inheritable(&udp);
     make_non_inheritable(&tcp);
     let stop = Arc::new(AtomicBool::new(false));
     let cache: Cache = Arc::new(Mutex::new(HashMap::new()));
+    let tcp_streams: Arc<Mutex<Vec<(u64, TcpStream)>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut joins: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
-    // UDP-обработчик: поток на запрос, чтобы один медленный DoH не блокировал остальные.
+    // UDP-обработчик: владеет сокетом; запросы обрабатываются в отдельных
+    // потоках (с лимитом), ответы возвращаются через канал — так stop()
+    // реально закрывает сокет и освобождает порт 53.
     {
         let stop = stop.clone();
         let cache = cache.clone();
-        std::thread::spawn(move || {
-            let _ = udp.set_read_timeout(Some(Duration::from_millis(500)));
+        let (resp_tx, resp_rx) = std::sync::mpsc::channel::<(Vec<u8>, std::net::SocketAddr)>();
+        joins.push(std::thread::spawn(move || {
+            let _ = udp.set_read_timeout(Some(Duration::from_millis(10)));
             let mut buf = [0u8; 4096];
             while !stop.load(Ordering::Relaxed) {
                 match udp.recv_from(&mut buf) {
@@ -69,44 +95,77 @@ pub fn start() -> Result<(), String> {
                         if n < 12 {
                             continue;
                         }
+                        let cur = INFLIGHT.load(Ordering::Relaxed);
+                        if cur >= MAX_INFLIGHT {
+                            // Перегрузка: не плодим потоки, клиент повторит запрос.
+                            continue;
+                        }
+                        INFLIGHT.fetch_add(1, Ordering::Relaxed);
                         let q = buf[..n].to_vec();
-                        let sock = udp.try_clone().ok();
                         let cache = cache.clone();
+                        let tx = resp_tx.clone();
                         std::thread::spawn(move || {
                             let resp = resolve_query(&q, &cache);
-                            if let Some(s) = sock {
-                                let _ = s.send_to(&resp, peer);
-                            }
+                            INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+                            let _ = tx.send((resp, peer));
                         });
                     }
                     Err(_) => {}
                 }
+                while let Ok((resp, peer)) = resp_rx.try_recv() {
+                    let _ = udp.send_to(&resp, peer);
+                }
             }
-        });
+        }));
     }
     // TCP-обработчик (DNS over TCP, 2-байтовый префикс длины).
     {
         let stop = stop.clone();
         let cache = cache.clone();
-        std::thread::spawn(move || {
+        let streams = tcp_streams.clone();
+        joins.push(std::thread::spawn(move || {
             let _ = tcp.set_nonblocking(true);
+            let mut next_id: u64 = 1;
             while !stop.load(Ordering::Relaxed) {
                 match tcp.accept() {
                     Ok((stream, _)) => {
+                        let cur = INFLIGHT.load(Ordering::Relaxed);
+                        if cur >= MAX_INFLIGHT {
+                            continue;
+                        }
                         let cache = cache.clone();
+                        let streams = streams.clone();
+                        let stop2 = stop.clone();
+                        let id = next_id;
+                        next_id += 1;
+                        if let Ok(clone) = stream.try_clone() {
+                            if let Ok(mut v) = streams.lock() {
+                                v.push((id, clone));
+                            }
+                        }
+                        INFLIGHT.fetch_add(1, Ordering::Relaxed);
                         std::thread::spawn(move || {
-                            let _ = handle_tcp(stream, &cache);
+                            let _ = handle_tcp(stream, &cache, &stop2);
+                            INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+                            if let Ok(mut v) = streams.lock() {
+                                v.retain(|(i, _)| *i != id);
+                            }
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(150));
+                        std::thread::sleep(Duration::from_millis(40));
                     }
-                    Err(_) => std::thread::sleep(Duration::from_millis(150)),
+                    Err(_) => std::thread::sleep(Duration::from_millis(40)),
                 }
             }
-        });
+        }));
     }
-    *g = Some(Inner { stop, cache });
+    *g = Some(Inner {
+        stop,
+        cache,
+        joins,
+        tcp_streams,
+    });
 
     // Прогрев в фоне: заранее находим рабочие edge-IP для частых Meta-хостов
     // и открываем keep-alive соединения с doh.sb, чтобы первые DNS-запросы
@@ -145,11 +204,23 @@ fn make_non_inheritable<S: std::os::windows::io::AsRawSocket>(s: &S) {
     }
 }
 
-/// Остановить прокси (сокеты закроются после выхода из потоков).
+/// Остановить прокси: дождаться выхода потоков-слушателей и закрыть активные
+/// TCP-соединения, чтобы порт 53 освободился до возврата из stop().
 pub fn stop() {
-    if let Ok(mut g) = slot().lock() {
-        if let Some(inner) = g.take() {
-            inner.stop.store(true, Ordering::Relaxed);
+    let inner = slot()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(inner) = inner {
+        inner.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut v) = inner.tcp_streams.lock() {
+            for (_, s) in v.iter() {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            v.clear();
+        }
+        for j in inner.joins {
+            let _ = j.join();
         }
     }
 }
@@ -624,36 +695,66 @@ fn rewrite_a_records(resp: &mut [u8], ip: Ipv4Addr, ttl: u32) {
     }
 }
 
-/// SERVFAIL (RCODE=2, QR=1), ID/SRD от исходного запроса.
+/// SERVFAIL (RCODE=2, QR=1), ID/SRD от исходного запроса; вопрос (если он
+/// корректно разбирается) сохраняется, лишние секции отбрасываются.
 fn servfail(q: &[u8]) -> Vec<u8> {
-    let mut r = q.to_vec();
-    if r.len() < 12 {
+    if q.len() < 12 {
         return vec![0, 0, 0x80, 0x82, 0, 0, 0, 0, 0, 0, 0, 0];
     }
-    r[2] |= 0x80;
-    r[3] = (r[3] & 0xF0) | 0x82;
-    for b in r.iter_mut().take(12).skip(4) {
-        *b = 0;
-    }
+    let qd = u16::from_be_bytes([q[4], q[5]]);
+    let q_end = if qd >= 1 {
+        skip_dns_name(q, 12).and_then(|p| p.checked_add(4)).filter(|p| *p <= q.len())
+    } else {
+        Some(12)
+    };
+    let mut r = Vec::with_capacity(q_end.unwrap_or(12));
+    r.extend_from_slice(&q[..12]);
+    r[2] = (r[2] & 0x01) | 0x80; // QR=1, сохраняем RD
+    r[3] = (r[3] & 0xF0) | 0x02; // RCODE=SERVFAIL
+    let (qd_out, qbytes) = match q_end {
+        Some(end) => (1u16, &q[12..end]),
+        None => (0u16, &q[12..12]),
+    };
+    r[4..6].copy_from_slice(&qd_out.to_be_bytes());
+    r[6..12].copy_from_slice(&[0u8; 6]);
+    r.extend_from_slice(qbytes);
     r
 }
 
-fn handle_tcp(mut s: TcpStream, cache: &Cache) -> std::io::Result<()> {
+fn handle_tcp(mut s: TcpStream, cache: &Cache, stop: &AtomicBool) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(3)))?;
-    let mut len_buf = [0u8; 2];
-    s.read_exact(&mut len_buf)?;
-    let len = u16::from_be_bytes(len_buf) as usize;
-    if len == 0 {
-        return Ok(());
+    s.set_write_timeout(Some(Duration::from_secs(3)))?;
+    // Несколько последовательных запросов в одном TCP-соединении (RFC 7766).
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut len_buf = [0u8; 2];
+        match s.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::UnexpectedEof
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::ConnectionReset
+                    || e.kind() == std::io::ErrorKind::BrokenPipe =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if len == 0 {
+            return Ok(());
+        }
+        let mut q = vec![0u8; len];
+        s.read_exact(&mut q)?;
+        let resp = resolve_query(&q, cache);
+        let rl = resp.len().min(65535) as u16;
+        s.write_all(&rl.to_be_bytes())?;
+        s.write_all(&resp[..rl as usize])?;
+        s.flush()?;
     }
-    let mut q = vec![0u8; len];
-    s.read_exact(&mut q)?;
-    let resp = resolve_query(&q, cache);
-    let rl = resp.len().min(65535) as u16;
-    s.write_all(&rl.to_be_bytes())?;
-    s.write_all(&resp[..rl as usize])?;
-    s.flush()?;
-    Ok(())
 }
 
 #[cfg(test)]

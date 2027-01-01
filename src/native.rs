@@ -727,13 +727,25 @@ pub fn parse_quic_initial_sni(payload: &[u8]) -> Option<String> {
                 }
             }
             0x06 => {
+                // CRYPTO-фрейм: offset/len приходят из расшифрованного
+                // (публичными initial-ключами) пакета — ограничиваем буфер,
+                // иначе один пакет с offset ~1 GiB даёт OOM/abort движка.
+                const MAX_CRYPTO: u64 = 16 * 1024;
                 p += 1;
-                let offset = read_quic_varint(plain, &mut p)? as usize;
-                let len = read_quic_varint(plain, &mut p)? as usize;
+                let offset_u = read_quic_varint(plain, &mut p)?;
+                let len_u = read_quic_varint(plain, &mut p)?;
+                if offset_u > MAX_CRYPTO || len_u > MAX_CRYPTO {
+                    return None;
+                }
+                let offset = offset_u as usize;
+                let len = len_u as usize;
                 if p + len > plain.len() {
                     return None;
                 }
                 let end = offset.checked_add(len)?;
+                if end > MAX_CRYPTO as usize {
+                    return None;
+                }
                 if crypto.len() < end {
                     crypto.resize(end, 0);
                 }

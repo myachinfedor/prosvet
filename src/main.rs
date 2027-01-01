@@ -6,7 +6,7 @@ use prosvet::ui::{App, LaunchOpts};
 /// за winws2). Возвращает HANDLE мьютекса, который нужно держать до выхода.
 fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
     let name: Vec<u16> = "Local\\ProsvetSingleton\0".encode_utf16().collect();
     unsafe {
@@ -19,7 +19,7 @@ fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
                     Some(h)
                 }
             }
-            Err(_) => Some(HANDLE(std::ptr::null_mut())),
+            Err(_) => None,
         }
     }
 }
@@ -39,13 +39,20 @@ fn main() -> eframe::Result<()> {
     }
     // Небольшая ретрай-петля: при перезапуске с UAC старый процесс может ещё
     // несколько миллисекунд держать мьютекс.
+    // При перезапуске с повышением прав (--elevated) старый экземпляр ещё
+    // завершает backend и держит мьютекс — ждём его выхода дольше. Обычный
+    // повторный запуск при уже работающем Просвете выходит почти сразу.
+    let relaunch = args.iter().any(|a| a == "--elevated");
+    let tries = if relaunch { 25 } else { 2 };
     let mut instance = None;
-    for _ in 0..4 {
+    for i in 0..tries {
         instance = acquire_single_instance();
         if instance.is_some() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(700));
+        if i + 1 < tries {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
     }
     let _instance = match instance {
         Some(h) => h,

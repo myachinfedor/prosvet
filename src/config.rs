@@ -214,23 +214,48 @@ impl Paths {
     }
 }
 
+fn parse_config_file(path: &Path) -> Option<Config> {
+    let bytes = std::fs::read(path).ok()?;
+    // UTF-8 BOM (PowerShell) и возможные не-UTF-8 байты не должны приводить к
+    // молчаливой потере конфига: декодируем lossy (JSON-структура ASCII-байтами
+    // сохраняется) и снимаем BOM.
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim_start_matches('\u{feff}');
+    serde_json::from_str(text).ok()
+}
+
 pub fn load(data_dir: &Path) -> Config {
     let file = data_dir.join("config.json");
-    match std::fs::read_to_string(&file) {
-        // UTF-8 BOM (например, после записи из PowerShell) ломает serde_json —
-        // без снятия BOM конфиг молча сбрасывался в Default.
-        Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}')).unwrap_or_default(),
-        Err(_) => Config::default(),
+    let backup = data_dir.join("config.json.bak");
+    if let Some(c) = parse_config_file(&file) {
+        return c;
     }
+    if file.exists() {
+        // Битый конфиг: сохраняем копию для ручного восстановления, затем
+        // пробуем резервную копию.
+        let bad = data_dir.join("config.json.bad");
+        let _ = std::fs::copy(&file, &bad);
+    }
+    parse_config_file(&backup).unwrap_or_default()
 }
 
 pub fn save(data_dir: &Path, cfg: &Config) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let file = data_dir.join("config.json");
-    let tmp = data_dir.join("config.json.tmp");
+    let backup = data_dir.join("config.json.bak");
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = data_dir.join(format!("config.json.tmp.{}.{}", std::process::id(), n));
     let data = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+    if file.exists() && parse_config_file(&file).is_some() {
+        let _ = std::fs::copy(&file, &backup);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     Ok(())
 }
 
@@ -300,6 +325,42 @@ mod tests {
         c2.doh_proxy_migrated = false;
         assert!(c2.migrate());
         assert!(!c2.doh_proxy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_config_falls_back_to_backup_and_preserves_bad_copy() {
+        let dir = std::env::temp_dir().join(format!("prosvet-cfg-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut good = Config::default();
+        good.strategy = "ALT9".into();
+        good.protected_apps = vec!["game.exe".into()];
+        save(&dir, &good).unwrap();
+        // вторая запись создаёт .bak с предыдущей версией
+        good.strategy = "ALT13".into();
+        save(&dir, &good).unwrap();
+        // портим основной файл
+        std::fs::write(dir.join("config.json"), b"{not json").unwrap();
+        let loaded = load(&dir);
+        assert_eq!(loaded.strategy, "ALT9"); // из .bak (предыдущая сохранённая версия)
+        assert_eq!(loaded.protected_apps, vec!["game.exe".to_string()]);
+        assert!(dir.join("config.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_utf8_config_is_read_lossy() {
+        let dir = std::env::temp_dir().join(format!("prosvet-cfg-enc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut raw = b"{\"strategy\":\"ALT13\",\"protected_apps\":[\"".to_vec();
+        raw.push(0xC0); // не-UTF-8 байт (CP1251 'А')
+        raw.extend_from_slice(b".exe\"]}");
+        std::fs::write(dir.join("config.json"), raw).unwrap();
+        let c = load(&dir);
+        assert_eq!(c.strategy, "ALT13");
+        assert_eq!(c.protected_apps.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

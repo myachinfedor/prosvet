@@ -498,6 +498,46 @@ fn lock_cfg(cfg: &Arc<Mutex<Config>>) -> Config {
     cfg.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
+/// Изменить конфиг в памяти и сохранить на диск под тем же мьютексом.
+/// Раньше автопилот мутировал клон из `lock_cfg` и писал только файл —
+/// память/UI/движок оставались со старыми настройками, а следующее
+/// сохранение из UI затирало результат автопилота.
+fn update_config<F: FnOnce(&mut Config) -> bool>(
+    cfg: &Arc<Mutex<Config>>,
+    data_dir: &Path,
+    f: F,
+) {
+    let mut guard = match cfg.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    if f(&mut guard) {
+        let _ = config::save(data_dir, &guard);
+    }
+}
+
+/// Флаг отмены длительного автопилота (выход из трея/Stop/Shutdown не должны
+/// ждать его завершения по 5-секундному таймауту, оставляя движок сиротой).
+static AUTOPILOT_CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn autopilot_cancelled() -> bool {
+    AUTOPILOT_CANCEL.load(Ordering::Relaxed)
+}
+
+/// Сон с проверкой отмены автопилота (шагами по 100 мс).
+fn sleep_cancellable(ms: u64) -> bool {
+    let mut left = ms;
+    while left > 0 {
+        if autopilot_cancelled() {
+            return false;
+        }
+        let step = left.min(100);
+        std::thread::sleep(Duration::from_millis(step));
+        left -= step;
+    }
+    !autopilot_cancelled()
+}
+
 fn upd_snap<F: FnOnce(&mut Snapshot)>(snap: &Arc<Mutex<Snapshot>>, f: F) {
     if let Ok(mut s) = snap.lock() {
         f(&mut s);
@@ -1383,9 +1423,13 @@ fn run_autopilot(
         s.test_progress = Some((0, library.len(), String::new()));
     });
 
+    AUTOPILOT_CANCEL.store(false, Ordering::Relaxed);
     let total = library.len();
     let mut rows: Vec<TestRow> = Vec::new();
     for (i, strat) in library.iter().enumerate() {
+        if autopilot_cancelled() {
+            break;
+        }
         upd_snap(snap, |s| {
             s.test_progress = Some((i + 1, total, strat.name.clone()));
             s.busy = Some(crate::i18n::fmt_t(
@@ -1401,7 +1445,11 @@ fn run_autopilot(
             &std::collections::BTreeMap::new(),
         ) {
             Ok(mut child) => {
-                std::thread::sleep(Duration::from_millis(550));
+                if !sleep_cancellable(550) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
                 let exited = child.try_wait().ok().flatten().is_some();
                 let row = if exited {
                     let tail = log_tail(&ctl.log_path, 1200);
@@ -1441,6 +1489,13 @@ fn run_autopilot(
             });
         });
     }
+    if autopilot_cancelled() {
+        upd_snap(snap, |s| {
+            s.busy = None;
+            s.test_progress = None;
+        });
+        return;
+    }
 
     let best = pick_best(&rows);
 
@@ -1449,17 +1504,20 @@ fn run_autopilot(
     let overrides = choose_service_overrides(&rows, best.as_deref());
     let old_strategy = lock_cfg(cfg).strategy.clone();
     if let Some(b) = &best {
-        let mut c = lock_cfg(cfg);
-        if c.autopilot {
-            c.strategy = b.clone();
+        let b2 = b.clone();
+        update_config(cfg, &paths.data_dir, |c| {
+            if !c.autopilot {
+                return false;
+            }
+            c.strategy = b2;
             for g in ["google", "discord", "general"] {
                 c.service_strategies.remove(g);
             }
             for (g, s) in &overrides {
                 c.service_strategies.insert(g.clone(), s.clone());
             }
-            let _ = config::save(&paths.data_dir, &c);
-        }
+            true
+        });
     }
     if let Some(b) = &best {
         if *b != old_strategy {
@@ -1591,7 +1649,11 @@ fn probe_compat_library(
             &std::collections::BTreeMap::new(),
         ) {
             Ok(mut child) => {
-                std::thread::sleep(Duration::from_millis(550));
+                if !sleep_cancellable(550) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
                 let exited = child.try_wait().ok().flatten().is_some();
                 let row = if exited {
                     let tail = log_tail(&ctl.log_path, 1200);
@@ -1672,8 +1734,12 @@ fn run_native_autopilot(
         s.native_stats = None;
     });
 
+    AUTOPILOT_CANCEL.store(false, Ordering::Relaxed);
     let mut rows: Vec<TestRow> = Vec::new();
     for (i, strat) in library.iter().enumerate() {
+        if autopilot_cancelled() {
+            break;
+        }
         upd_snap(snap, |s| {
             s.test_progress = Some((i + 1, total, strat.name.clone()));
             s.busy = Some(crate::i18n::fmt_t(
@@ -1691,7 +1757,11 @@ fn run_native_autopilot(
             false,
         ) {
             Ok(mut child) => {
-                std::thread::sleep(Duration::from_millis(800));
+                if !sleep_cancellable(800) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
                 let exited = child.try_wait().ok().flatten().is_some();
                 let row = if exited {
                     let tail = log_tail(&ctl.log_path, 1200);
@@ -1730,6 +1800,13 @@ fn run_native_autopilot(
                 done: false,
             });
         });
+    }
+    if autopilot_cancelled() {
+        upd_snap(snap, |s| {
+            s.busy = None;
+            s.test_progress = None;
+        });
+        return;
     }
 
     let native_best = pick_best(&rows);
@@ -1784,9 +1861,12 @@ fn run_native_autopilot(
     let overrides = choose_service_overrides_for(&final_rows, final_best.as_deref(), ov_groups);
     let old_cfg = lock_cfg(cfg);
     if let Some(b) = &final_best {
-        let mut c = lock_cfg(cfg);
-        if c.autopilot {
-            c.strategy = b.clone();
+        let b2 = b.clone();
+        update_config(cfg, &paths.data_dir, |c| {
+            if !c.autopilot {
+                return false;
+            }
+            c.strategy = b2;
             if switched_to_compat {
                 c.engine_mode = "compat".into();
             }
@@ -1796,8 +1876,8 @@ fn run_native_autopilot(
             for (g, s) in &overrides {
                 c.service_strategies.insert(g.clone(), s.clone());
             }
-            let _ = config::save(&paths.data_dir, &c);
-        }
+            true
+        });
     }
     if let Some(b) = &final_best {
         let detail = final_rows
@@ -1841,6 +1921,9 @@ fn run_native_autopilot(
     upd_snap(snap, |s| {
         s.test_progress = None;
         s.busy = None;
+        if let Some(b) = &final_best {
+            s.strategy = b.clone();
+        }
         if let Some(t) = s.test.as_mut() {
             t.done = true;
             t.best = final_best.clone();
@@ -2211,7 +2294,9 @@ fn controller_loop(
                             || ctl.game_filter != c.game_filter
                             || ctl.service_key != service_key(&c.service_strategies)
                             || ctl.native != (c.engine_mode == "native")
-                            || (c.engine_mode == "native" && ctl.native_preset != c.native_preset))
+                            || (c.engine_mode == "native"
+                                && ctl.native_preset
+                                    != crate::planner::find_native_preset(&c.native_preset).id))
                     {
                         stop_child(&mut ctl);
                         ctl.paused_apps.clear();
@@ -2333,7 +2418,7 @@ fn controller_loop(
                     }
                     // Деградация: не проходит хотя бы один из core-сервисов.
                     // Не переключаемся сразу — подтверждаем повторной проверкой.
-                    if !manual && total > 0 && ok < total && c.auto_switch && c.autopilot {
+                    if !manual && total > 0 && ok < total && c.auto_switch && c.autopilot && ctl.child.is_some() {
                         let busy = snap.lock().map(|s| s.busy.is_some()).unwrap_or(false);
                         let cooldown_ok = last_auto_switch
                             .map(|t| t.elapsed() >= Duration::from_secs(switch_cooldown_secs))
@@ -2375,7 +2460,12 @@ fn controller_loop(
                             confirmed: still_degraded,
                         });
                     });
-                    if still_degraded && c.auto_switch && c.autopilot {
+                    if still_degraded
+                        && c.auto_switch
+                        && c.autopilot
+                        && ctl.child.is_some()
+                        && ctl.paused_apps.is_empty()
+                    {
                         let busy = snap.lock().map(|s| s.busy.is_some()).unwrap_or(false);
                         let can_autopilot = ctl.native || !library.is_empty();
                         if !busy && can_autopilot {
@@ -2448,7 +2538,8 @@ fn controller_loop(
                                 use std::os::windows::process::CommandExt;
                                 let addr = format!("127.0.0.1:{}", port);
                                 Command::new(&exe)
-                                    .args(vec!["tg-check".to_string(), addr, secret])
+                                    .args(vec!["tg-check".to_string(), addr])
+                                    .env("PROSVET_TG_SECRET", &secret)
                                     .stdin(std::process::Stdio::null())
                                     .stdout(std::process::Stdio::piped())
                                     .stderr(std::process::Stdio::piped())
@@ -2605,9 +2696,11 @@ fn controller_loop(
                 }
                 Cmd::ListsDone(res) => match res {
                     Ok(stats) => {
-                        let mut c = lock_cfg(&cfg);
-                        c.last_update = Some(util::now_unix());
-                        let _ = config::save(&paths.data_dir, &c);
+                        let now = util::now_unix();
+                        update_config(&cfg, &paths.data_dir, |c| {
+                            c.last_update = Some(now);
+                            true
+                        });
                         let d = crate::i18n::fmt_t(
                             "{} доменов · {} IP · конфликтов {}",
                             &[
@@ -2622,12 +2715,21 @@ fn controller_loop(
                             s.lists_message = Some(crate::i18n::fmt_t("Обновлено: {}", &[d.clone()]));
                         });
                         push_event(&snap, 1, "Списки обновлены", &d);
+                        // Применить новые списки к работающему движку (он читает
+                        // их только при старте).
+                        if ctl.child.is_some() {
+                            stop_child(&mut ctl);
+                            ctl.paused_apps.clear();
+                            let lib = snap.lock().map(|s| s.library.clone()).unwrap_or_default();
+                            do_start(&mut ctl, &paths, &cfg, &snap, &lib);
+                        }
                     }
                     Err(e) => {
                         let short = util::truncate_chars(&e, 90);
+                        let msg = crate::i18n::fmt_t("Ошибка: {}", &[short.clone()]);
                         upd_snap(&snap, |s| {
                             s.lists_updating = false;
-                            s.lists_message = Some(format!("Ошибка: {}", short));
+                            s.lists_message = Some(msg);
                         });
                         push_event(&snap, 3, "Не удалось обновить списки", &short);
                     }
@@ -2672,9 +2774,11 @@ impl BackendControl {
         let _ = self.tx.send(Cmd::Start);
     }
     pub fn stop(&self) {
+        AUTOPILOT_CANCEL.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Stop);
     }
     pub fn pause_hour(&self) {
+        AUTOPILOT_CANCEL.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::PauseHour);
     }
     pub fn push_event(&self, kind: u8, title: &str, detail: &str) {
@@ -2684,6 +2788,7 @@ impl BackendControl {
     }
     /// Остановить движок/Telegram-прокси и дождаться завершения контроллера.
     pub fn shutdown_and_wait(&self, timeout: Duration) {
+        AUTOPILOT_CANCEL.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Stop);
         let _ = self.tx.send(Cmd::Shutdown);
         let deadline = Instant::now() + timeout;
@@ -2815,12 +2920,14 @@ impl Backend {
                     };
                     if desired != written {
                         let tmp = req_path.with_extension("request.tmp");
-                        if std::fs::write(&tmp, desired).is_err()
-                            || std::fs::rename(&tmp, &req_path).is_err()
-                        {
-                            let _ = std::fs::write(&req_path, desired);
+                        let ok = (std::fs::write(&tmp, desired).is_ok()
+                            && std::fs::rename(&tmp, &req_path).is_ok())
+                            || std::fs::write(&req_path, desired).is_ok();
+                        // Обновляем запомненное состояние только при успешной
+                        // записи — иначе повторим на следующей итерации.
+                        if ok {
+                            written = desired.to_string();
                         }
-                        written = desired.to_string();
                     }
                     // Статус из движка: off | starting | on | failed: ...
                     let status = std::fs::read_to_string(&status_path)
@@ -2878,7 +2985,7 @@ impl Backend {
         }
         // lists auto-update at startup when stale (> 6h)
         let due = {
-            let c = cfg.lock().unwrap();
+            let c = cfg.lock().unwrap_or_else(|e| e.into_inner());
             c.lists_auto_update
                 && c.last_update
                     .map(|t| util::now_unix().saturating_sub(t) > 6 * 3600)
@@ -2908,20 +3015,28 @@ impl Backend {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.snap.lock().unwrap().clone()
+        self.snap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn config(&self) -> Config {
-        self.cfg.lock().unwrap().clone()
+        self.cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn start(&self) {
         let _ = self.tx.send(Cmd::Start);
     }
     pub fn stop(&self) {
+        AUTOPILOT_CANCEL.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Stop);
     }
     pub fn pause_hour(&self) {
+        AUTOPILOT_CANCEL.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::PauseHour);
     }
     pub fn toggle(&self) {
@@ -2940,12 +3055,12 @@ impl Backend {
     /// Mutate + persist config and notify the controller.
     pub fn set_config(&self, f: impl FnOnce(&mut Config)) -> Result<(), String> {
         let res = {
-            let mut c = self.cfg.lock().unwrap();
+            let mut c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
             f(&mut c);
             config::save(&self.paths.data_dir, &c)
         };
         if let Err(e) = &res {
-            let mut s = self.snap.lock().unwrap();
+            let mut s = self.snap.lock().unwrap_or_else(|e| e.into_inner());
             s.last_config_error = Some(e.clone());
         }
         let _ = self.tx.send(Cmd::ConfigChanged);

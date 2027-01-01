@@ -427,9 +427,11 @@ fn load_meta_persist(dir: &Path, g: &mut MetaCache) {
         if age > EDGE_MAX_AGE_SECS {
             continue;
         }
-        let at = Instant::now()
-            .checked_sub(Duration::from_secs(age))
-            .unwrap_or_else(Instant::now);
+        // Если uptime меньше возраста записи (после перезагрузки), checked_sub
+        // вернёт None — считаем запись устаревшей, а не «свежей» (Instant::now).
+        let Some(at) = Instant::now().checked_sub(Duration::from_secs(age)) else {
+            continue;
+        };
         g.edges.insert(k, MetaEdge { ip, at, unix: v.unix });
     }
 }
@@ -741,27 +743,37 @@ pub fn backup_path(data_dir: &Path) -> PathBuf {
 
 /// Запустить PowerShell-скрипт (через временный .ps1 с UTF-8 BOM) скрыто и
 /// вернуть stdout. Скрипт печатает "OK" при успехе или "ERR <причина>".
-fn run_ps(data_dir: &Path, script: &str) -> Result<String, String> {
-    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-    let path = data_dir.join("doh_setup.ps1");
-    let mut bytes = Vec::with_capacity(script.len() + 3);
-    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]); // UTF-8 BOM (кириллица в ошибках)
-    bytes.extend_from_slice(script.as_bytes());
-    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-    let out = Command::new("powershell")
+fn run_ps(_data_dir: &Path, script: &str) -> Result<String, String> {
+    // Скрипт передаём через -EncodedCommand (UTF-16LE base64), а не файлом в
+    // %APPDATA%: файл в пользовательском каталоге можно подменить между
+    // записью и запуском, а приложение работает с повышенными правами.
+    use base64::Engine as _;
+    let mut utf16 = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16);
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let ps_exe = if ps_exe.exists() {
+        ps_exe
+    } else {
+        PathBuf::from("powershell")
+    };
+    let out = Command::new(ps_exe)
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
-            "-File",
-            &path.to_string_lossy(),
+            "-EncodedCommand",
+            &encoded,
         ])
         .creation_flags(crate::util::CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(&path);
-    let out = out?;
+        .map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if let Some(rest) = stdout.lines().find_map(|l| l.trim().strip_prefix("ERR ")) {
@@ -899,6 +911,30 @@ fn wait_pid_exit(pid: u32) -> bool {
 /// Наследует права родителя (запущенный от администратора сторож тоже сможет
 /// менять системный DNS).
 pub fn spawn_dns_watchdog() {
+    // Один сторож на запущенный экземпляр приложения: именованный мьютекс
+    // живёт, пока жив родитель (его handle хранится в OnceLock до выхода).
+    // Иначе каждый клик DoH/прокси плодил новый --dns-watchdog, и после
+    // выхода сторожа видели друг друга как «перезапущенный Просвет».
+    static WATCHDOG_MUTEX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if WATCHDOG_MUTEX.get().is_some() {
+        return;
+    }
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+        let name: Vec<u16> = "Local\\ProsvetDnsWatchdog\0".encode_utf16().collect();
+        match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+            Ok(h) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(h);
+                    return;
+                }
+                let _ = WATCHDOG_MUTEX.set(h.0 as usize);
+            }
+            Err(_) => return,
+        }
+    }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -912,21 +948,63 @@ pub fn spawn_dns_watchdog() {
         .spawn();
 }
 
+/// Запущен ли основной экземпляр Просвета (по его single-instance мьютексу
+/// `Local\ProsvetSingleton`), в отличие от процессов-сторожей.
+fn main_instance_running() -> bool {
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+        use windows::Win32::System::Threading::{
+            OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS,
+        };
+        let name: Vec<u16> = "Local\\ProsvetSingleton\0".encode_utf16().collect();
+        match OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+            false,
+            PCWSTR(name.as_ptr()),
+        ) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => GetLastError() == ERROR_ACCESS_DENIED,
+        }
+    }
+}
+
 /// Тело сторожа: ждёт выхода Prosvet и возвращает системный DNS в рабочее
 /// состояние — удалённые DoH-серверы (doh.sb/NextDNS), если DoH включён в
 /// конфиге, иначе исходные DNS из бэкапа. Если Просвет уже перезапущен —
 /// ничего не делает (новый экземпляр сам управляет DNS).
 pub fn watchdog_run(parent_pid: u32) {
-    if parent_pid != 0 && !wait_pid_exit(parent_pid) {
-        return;
+    if parent_pid != 0 {
+        // Если родитель уже завершился (OpenProcess не удался) — тоже
+        // восстанавливаем DNS, а не выходим молча.
+        let _ = wait_pid_exit(parent_pid);
     }
     // Даём возможному новому экземпляру приложения время подняться.
     std::thread::sleep(Duration::from_secs(2));
-    let me = std::process::id();
-    let another = crate::procs::enumerate_processes()
-        .iter()
-        .any(|p| p.pid != me && p.exe_lower() == "prosvet.exe");
-    if another {
+    if main_instance_running() {
+        return;
+    }
+    // Восстанавливает DNS только один сторож (остальные выходят).
+    let restore_guard = unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+        let name: Vec<u16> = "Local\\ProsvetDnsWatchdogRestore\0".encode_utf16().collect();
+        match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+            Ok(h) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(h);
+                    return;
+                }
+                Some(h)
+            }
+            Err(_) => return,
+        }
+    };
+    if main_instance_running() {
         return;
     }
     let data_dir = std::env::var_os("PROSVET_DATA")
@@ -942,6 +1020,11 @@ pub fn watchdog_run(parent_pid: u32) {
         let _ = apply_system(&data_dir);
     } else {
         let _ = revert_system(&data_dir);
+    }
+    if let Some(h) = restore_guard {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+        }
     }
 }
 
@@ -970,12 +1053,12 @@ try {{
     foreach ($i in Get-NetIPInterface -AddressFamily IPv4) {{
       if ($i.ConnectionState -ne 'Connected') {{ continue }}
       $d = Get-DnsClientServerAddress -InterfaceIndex $i.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
-      if ($d -and ($d.ServerAddresses -contains '45.11.45.11' -or $d.ServerAddresses -contains '217.146.2.63' -or $d.ServerAddresses -contains '127.0.0.1' -or $d.ServerAddresses -contains '1.1.1.1' -or $d.ServerAddresses -contains '8.8.8.8')) {{
+      if ($d -and ($d.ServerAddresses -contains '45.11.45.11' -or $d.ServerAddresses -contains '217.146.2.63' -or $d.ServerAddresses -contains '127.0.0.1')) {{
         Set-DnsClientServerAddress -InterfaceIndex $i.InterfaceIndex -ResetServerAddresses -ErrorAction Stop | Out-Null
       }}
     }}
   }}
-  foreach ($ip in @('45.11.45.11','217.146.2.63','1.1.1.1','8.8.8.8')) {{
+  foreach ($ip in @('45.11.45.11','217.146.2.63')) {{
     & netsh dns set encryption ("server=" + $ip) autoupgrade=no udpfallback=no 2>&1 | Out-Null
   }}
   if (Test-Path $backup) {{ Remove-Item $backup -Force -ErrorAction SilentlyContinue }}

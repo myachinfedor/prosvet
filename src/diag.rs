@@ -19,21 +19,64 @@ pub struct DiagInput<'a> {
 
 fn run_capture(program: &str, args: &[&str]) -> String {
     use std::os::windows::process::CommandExt;
-    match std::process::Command::new(program)
-        .args(args)
-        .creation_flags(crate::util::CREATE_NO_WINDOW)
-        .output()
-    {
-        Ok(o) => {
-            let mut s = String::from_utf8_lossy(&o.stdout).to_string();
-            if !o.stderr.is_empty() {
-                s.push_str("\n[stderr]\n");
-                s.push_str(&String::from_utf8_lossy(&o.stderr));
-            }
-            s.trim().to_string()
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(crate::util::CREATE_NO_WINDOW);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return format!("(не удалось запустить {}: {})", program, e),
+    };
+    let mut so = child.stdout.take();
+    let mut se = child.stderr.take();
+    let t_out = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        if let Some(s) = so.as_mut() {
+            let _ = s.read_to_end(&mut v);
         }
-        Err(e) => format!("(не удалось запустить {}: {})", program, e),
+        v
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        if let Some(s) = se.as_mut() {
+            let _ = s.read_to_end(&mut v);
+        }
+        v
+    });
+    // Ограничение времени: зависший PowerShell/netsh не должен навсегда
+    // оставлять diag_busy=true и блокировать сбор диагностики.
+    let start = Instant::now();
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if start.elapsed() >= Duration::from_secs(12) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => break,
+        }
     }
+    let out = t_out.join().unwrap_or_default();
+    let err = t_err.join().unwrap_or_default();
+    let mut s = String::from_utf8_lossy(&out).to_string();
+    if !err.is_empty() {
+        s.push_str("\n[stderr]\n");
+        s.push_str(&String::from_utf8_lossy(&err));
+    }
+    if timed_out {
+        s.push_str(&format!("\n[timeout {}s: {}]", 12, program));
+    }
+    s.trim().to_string()
 }
 
 fn relevant_processes() -> String {
@@ -128,6 +171,30 @@ fn write_tail(dst: &Path, src: &Path, max_bytes: u64) {
     let _ = std::fs::write(dst, data);
 }
 
+/// Как `write_tail`, но с маскированием секретов в тексте лога.
+fn write_tail_sanitized(dst: &Path, src: &Path, max_bytes: u64, secret: &str) {
+    let Ok(mut f) = std::fs::File::open(src) else {
+        return;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max_bytes {
+        let _ = f.seek(SeekFrom::Start(len - max_bytes));
+    }
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let clean = sanitize_text(&text, secret);
+    let mut data = format!(
+        "# {} (tail {} of {} bytes; secrets masked)\n",
+        src.display(),
+        buf.len(),
+        len
+    )
+    .into_bytes();
+    data.extend_from_slice(clean.as_bytes());
+    let _ = std::fs::write(dst, data);
+}
+
 /// Вытащить из всего engine.log строки встроенного WARP (и начала сессий),
 /// чтобы они не терялись, даже если хвост 1.5 МБ занят обычными progress-логами.
 fn write_warp_lines(dst: &Path, src: &Path) {
@@ -147,6 +214,43 @@ fn write_warp_lines(dst: &Path, src: &Path) {
         }
     }
     let _ = std::fs::write(dst, out);
+}
+
+/// Убрать из текста секреты Telegram-прокси и ссылки подключения
+/// (`tg://proxy?...secret=...`, `Secret: ...`).
+fn sanitize_text(text: &str, secret: &str) -> String {
+    let mut s = text.to_string();
+    let sec = secret.trim();
+    if !sec.is_empty() {
+        s = s.replace(sec, "***");
+    }
+    let mut out = String::with_capacity(s.len());
+    for line in s.split_inclusive('\n') {
+        let lower = line.to_ascii_lowercase();
+        if let Some(pos) = lower.find("secret=") {
+            let start = pos + "secret=".len();
+            let rest = &line[start..];
+            let end = rest
+                .find(|c: char| c == '&' || c == '#' || c.is_whitespace() || c == '"' || c == '\'')
+                .unwrap_or(rest.len());
+            if end > 0 {
+                out.push_str(&line[..start]);
+                out.push_str("***");
+                out.push_str(&rest[end..]);
+                continue;
+            }
+        }
+        if let Some(pos) = lower.find("secret:") {
+            let start = pos + "secret:".len();
+            let ws = line[start..].len() - line[start..].trim_start().len();
+            out.push_str(&line[..start + ws]);
+            out.push_str("***");
+            out.push('\n');
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 fn sanitized_config(cfg: &Config) -> Config {
@@ -229,10 +333,12 @@ pub fn collect(paths: &Paths, input: &DiagInput) -> Result<String, String> {
     if let Ok(s) = serde_json::to_string_pretty(&sanitized_config(input.cfg)) {
         let _ = std::fs::write(dir.join("config.sanitized.json"), s);
     }
-    write_tail(
+    let secret = input.cfg.tg_proxy_secret.clone();
+    write_tail_sanitized(
         &dir.join("engine.log"),
         &paths.logs().join("engine.log"),
         1_500_000,
+        &secret,
     );
     let warp_log = paths.logs().join("warp_tunnel.log");
     if warp_log.exists() {
@@ -240,10 +346,11 @@ pub fn collect(paths: &Paths, input: &DiagInput) -> Result<String, String> {
     } else {
         write_warp_lines(&dir.join("warp_tunnel.log"), &paths.logs().join("engine.log"));
     }
-    write_tail(
+    write_tail_sanitized(
         &dir.join("tg_proxy.log"),
         &paths.logs().join("tg_proxy.log"),
         1_000_000,
+        &secret,
     );
     for name in ["meta_edges.json", "doh_backup.json"] {
         let src = paths.data_dir.join(name);
@@ -314,5 +421,23 @@ mod tests {
         let c2 = sanitized_config(&cfg);
         assert_eq!(c2.tg_proxy_secret, "***");
         assert_eq!(c2.tg_proxy_port, cfg.tg_proxy_port);
+    }
+
+    #[test]
+    fn log_secrets_are_sanitized() {
+        let sec = "0123456789abcdef0123456789abcdef";
+        let raw = format!(
+            "info: Secret:        {}\ninfo: tg://proxy?server=x&port=1444&secret={}\nother line\n",
+            sec, sec
+        );
+        let out = sanitize_text(&raw, sec);
+        assert!(!out.contains(sec), "{}", out);
+        assert!(out.contains("Secret:        ***"));
+        assert!(out.contains("secret=***"));
+        assert!(out.contains("other line"));
+        // незнакомый секрет в secret=... тоже маскируется
+        let out2 = sanitize_text("tg://proxy?server=a&secret=deadbeefdeadbeef&port=1", "");
+        assert!(!out2.contains("deadbeef"), "{}", out2);
+        assert!(out2.contains("secret=***&port=1"));
     }
 }

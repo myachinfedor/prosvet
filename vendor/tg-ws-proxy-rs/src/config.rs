@@ -1216,7 +1216,7 @@ impl Config {
 /// Decode a hex secret and strip its optional `dd`/`ee` mode prefix, leaving
 /// the raw key used for MTProto key derivation.
 fn decode_secret_key(secret: &str) -> Vec<u8> {
-    let raw = hex::decode(secret).expect("secret must be valid hex");
+    let raw = hex::decode(secret.trim()).unwrap_or_default();
 
     crypto::secret_key(&raw).to_vec()
 }

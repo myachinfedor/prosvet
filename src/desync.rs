@@ -597,7 +597,9 @@ pub fn tcp_multidisorder(
         let last = *e == payload.len();
         let mut data: Vec<u8> = Vec::with_capacity(e - s + seqovl);
         let mut seq_delta = *s as i64;
-        if i == 0 && seqovl > 0 && seqovl <= *s {
+        // Как и в multisplit: у первой части seqovl-префикс перекрывает
+        // предыдущие байты потока (s=0, seq уходит в отрицательное смещение).
+        if i == 0 && seqovl > 0 {
             let pat: &[u8] = if pattern.is_empty() { &[0u8] } else { pattern };
             for k in 0..seqovl {
                 data.push(pat[k % pat.len()]);

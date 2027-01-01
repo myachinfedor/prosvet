@@ -174,10 +174,17 @@ pub fn show_main_window(hwnd: isize) {
 }
 
 fn quit_now(ctrl: &BackendControl, data_dir: &Path) {
+    // Повторный WM_CLOSE/Quit не должен запускать второй apply_update.
+    static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if QUITTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     // Скачанное обновление применяем ДО выхода: PowerShell ждёт завершения
     // нашего pid, заменяет exe и перезапускает Просвет.
     if crate::update::read_staged(data_dir).is_some() {
-        let _ = crate::update::spawn_apply(data_dir, std::process::id(), ctrl.is_active());
+        if crate::update::spawn_apply(data_dir, std::process::id(), ctrl.is_active()).is_err() {
+            crate::update::discard_staged(data_dir);
+        }
     }
     ctrl.shutdown_and_wait(Duration::from_secs(5));
     std::process::exit(0);

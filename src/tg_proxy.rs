@@ -341,7 +341,7 @@ fn build_args(cfg: &Config, port: u16, secret: &str) -> String {
         "--port".into(),
         port.to_string(),
         "--secret".into(),
-        secret.into(),
+        secret.trim().to_ascii_lowercase(),
         "--pool-size".into(),
         "4".into(),
         "--pool-auto-renew".into(),

@@ -36,6 +36,11 @@ pub struct Staged {
     pub cli_target: String,
     pub cli_new: String,
     pub cli_present: bool,
+    /// SHA-256 скачанных файлов — перепроверяются при применении.
+    #[serde(default)]
+    pub exe_sha256: String,
+    #[serde(default)]
+    pub cli_sha256: String,
 }
 
 /// Числовые компоненты версии: "v0.8.1" → [0, 8, 1].
@@ -44,7 +49,7 @@ pub fn parse_version(v: &str) -> Vec<u64> {
         .trim_start_matches(['v', 'V'])
         .split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<u64>().ok())
+        .map(|s| s.parse::<u64>().unwrap_or(u64::MAX))
         .collect()
 }
 
@@ -105,12 +110,15 @@ pub fn fetch_manifest(url: &str) -> Result<Manifest, String> {
         .call()
         .map_err(|e| format!("манифест: {}", e))?;
     let text = resp.into_string().map_err(|e| e.to_string())?;
-    let m: Manifest = serde_json::from_str(&text).map_err(|e| format!("JSON манифеста: {}", e))?;
+    let text = text.trim_start_matches('\u{feff}');
+    let m: Manifest = serde_json::from_str(text).map_err(|e| format!("JSON манифеста: {}", e))?;
     if m.version.trim().is_empty() || m.url.trim().is_empty() {
         return Err("в манифесте нет version/url".into());
     }
     Ok(m)
 }
+
+const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 
 fn download(url: &str) -> Result<Vec<u8>, String> {
     let resp = download_agent()
@@ -119,25 +127,33 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("скачивание {}: {}", url, e))?;
     let mut buf = Vec::new();
     resp.into_reader()
+        .take(MAX_DOWNLOAD_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_DOWNLOAD_BYTES {
+        return Err(format!("файл по {} слишком большой", url));
+    }
     Ok(buf)
 }
 
 fn check_sha(label: &str, expected: &str, data: &[u8]) -> Result<(), String> {
-    if expected.trim().is_empty() {
-        return Ok(());
+    let expected = expected.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{}: в манифесте нет корректного SHA-256", label));
     }
     let got = sha256_hex(data);
-    if !got.eq_ignore_ascii_case(expected.trim()) {
+    if !got.eq_ignore_ascii_case(expected) {
         return Err(format!(
             "{}: SHA-256 не совпал (ожидался {}, получен {})",
-            label,
-            expected.trim(),
-            got
+            label, expected, got
         ));
     }
     Ok(())
+}
+
+fn file_sha256(path: &Path) -> Result<String, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(sha256_hex(&data))
 }
 
 pub fn update_dir(data_dir: &Path) -> PathBuf {
@@ -153,32 +169,69 @@ pub fn read_staged(data_dir: &Path) -> Option<Staged> {
     serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()
 }
 
+/// Убрать staged-обновление (например, если оно не прошло проверку при применении).
+pub fn discard_staged(data_dir: &Path) {
+    let _ = std::fs::remove_file(staged_file(data_dir));
+}
+
 /// Скачать файлы обновления, проверить SHA-256 и сохранить в data_dir/update.
 /// Возвращает сообщение для UI. Замена файлов произойдёт при выходе (spawn_apply).
 pub fn download_and_stage(m: &Manifest, data_dir: &Path, app_dir: &Path) -> Result<String, String> {
     let dir = update_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Сначала скачиваем и проверяем ВСЁ, ничего не перезаписывая: при сбое
+    // остаётся прежнее (согласованное) состояние staging.
     let exe_bytes = download(&m.url)?;
     check_sha("Prosvet.exe", &m.sha256, &exe_bytes)?;
-    let exe_new = dir.join("Prosvet.exe.new");
-    std::fs::write(&exe_new, &exe_bytes).map_err(|e| e.to_string())?;
+    let exe_sha = sha256_hex(&exe_bytes);
     let mut cli_present = false;
+    let mut cli_bytes: Vec<u8> = Vec::new();
+    let mut cli_sha = String::new();
     if !m.url_cli.trim().is_empty() {
-        let cli_bytes = download(&m.url_cli)?;
+        cli_bytes = download(&m.url_cli)?;
         check_sha("Prosvet-cli.exe", &m.sha256_cli, &cli_bytes)?;
-        std::fs::write(dir.join("Prosvet-cli.exe.new"), &cli_bytes).map_err(|e| e.to_string())?;
+        cli_sha = sha256_hex(&cli_bytes);
         cli_present = true;
+    }
+    let exe_new = dir.join("Prosvet.exe.new");
+    let cli_new = dir.join("Prosvet-cli.exe.new");
+    let exe_tmp = dir.join("Prosvet.exe.new.tmp");
+    let cli_tmp = dir.join("Prosvet-cli.exe.new.tmp");
+    std::fs::write(&exe_tmp, &exe_bytes).map_err(|e| e.to_string())?;
+    if cli_present {
+        if let Err(e) = std::fs::write(&cli_tmp, &cli_bytes) {
+            let _ = std::fs::remove_file(&exe_tmp);
+            return Err(e.to_string());
+        }
+    }
+    // Убираем старый staged.json ДО замены файлов: при сбое посередине
+    // приложение не должно применить новый exe со старой метаинформацией.
+    let _ = std::fs::remove_file(staged_file(data_dir));
+    if cli_present {
+        if let Err(e) = std::fs::rename(&cli_tmp, &cli_new) {
+            let _ = std::fs::remove_file(&exe_tmp);
+            let _ = std::fs::remove_file(&cli_tmp);
+            return Err(e.to_string());
+        }
+    }
+    if let Err(e) = std::fs::rename(&exe_tmp, &exe_new) {
+        let _ = std::fs::remove_file(&exe_tmp);
+        return Err(e.to_string());
     }
     let staged = Staged {
         version: m.version.clone(),
         exe_target: app_dir.join("Prosvet.exe").display().to_string(),
         exe_new: exe_new.display().to_string(),
         cli_target: app_dir.join("Prosvet-cli.exe").display().to_string(),
-        cli_new: dir.join("Prosvet-cli.exe.new").display().to_string(),
+        cli_new: cli_new.display().to_string(),
         cli_present,
+        exe_sha256: exe_sha,
+        cli_sha256: cli_sha,
     };
     let json = serde_json::to_string_pretty(&staged).map_err(|e| e.to_string())?;
-    std::fs::write(staged_file(data_dir), json).map_err(|e| e.to_string())?;
+    let tmp = dir.join("staged.json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, staged_file(data_dir)).map_err(|e| e.to_string())?;
     Ok(format!("Загружено обновление {}", m.version))
 }
 
@@ -191,88 +244,197 @@ fn ps_escape(s: &str) -> String {
 /// если файл ещё занят), перезапускает Просвет и удаляет папку update только
 /// после успешной замены. `start_bypass` — перезапустить с `--start`, если
 /// обход был включён до выхода.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_start_matches(r"\\?\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
 pub fn spawn_apply(data_dir: &Path, pid: u32, start_bypass: bool) -> Result<(), String> {
     let Some(st) = read_staged(data_dir) else {
         return Err("нет загруженного обновления".into());
     };
-    if !Path::new(&st.exe_new).exists() {
+    let upd_dir = update_dir(data_dir);
+    let exe_new = PathBuf::from(&st.exe_new);
+    let exe_target = PathBuf::from(&st.exe_target);
+    let cli_target = PathBuf::from(&st.cli_target);
+    let cli_new = PathBuf::from(&st.cli_new);
+    let cur_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+
+    // staged.json лежит в пользовательском каталоге, поэтому при применении
+    // (с повышенными правами) не доверяем произвольным путям из файла:
+    // цель — только текущий exe и соседний Prosvet-cli.exe, источники — только
+    // файлы .new из каталога update/.
+    if !same_path(&exe_target, &cur_exe) {
+        return Err("staged.json: цель обновления не совпадает с текущим exe".into());
+    }
+    let expected_cli = exe_target
+        .parent()
+        .map(|p| p.join("Prosvet-cli.exe"))
+        .unwrap_or_default();
+    if st.cli_present && !same_path(&cli_target, &expected_cli) {
+        return Err("staged.json: неверный путь Prosvet-cli.exe".into());
+    }
+    let in_upd = |p: &Path, name: &str| -> bool {
+        same_path(p.parent().unwrap_or_else(|| Path::new("")), &upd_dir)
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+    };
+    if !in_upd(&exe_new, "Prosvet.exe.new") || !exe_new.exists() {
         return Err("файл обновления не найден".into());
     }
-    let dir = update_dir(data_dir);
-    let script_path = dir.join("apply_update.ps1");
+    if st.cli_present && (!in_upd(&cli_new, "Prosvet-cli.exe.new") || !cli_new.exists()) {
+        return Err("файл обновления Prosvet-cli.exe не найден".into());
+    }
+    // Перепроверяем SHA-256 скачанных файлов прямо перед применением.
+    let valid_sha = |s: &str| s.trim().len() == 64 && s.trim().bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid_sha(&st.exe_sha256) {
+        return Err("staged.json: нет корректного SHA-256 для Prosvet.exe".into());
+    }
+    if !file_sha256(&exe_new)?.eq_ignore_ascii_case(st.exe_sha256.trim()) {
+        return Err("Prosvet.exe.new: SHA-256 не совпал при применении".into());
+    }
+    if st.cli_present {
+        if !valid_sha(&st.cli_sha256) {
+            return Err("staged.json: нет корректного SHA-256 для Prosvet-cli.exe".into());
+        }
+        if !file_sha256(&cli_new)?.eq_ignore_ascii_case(st.cli_sha256.trim()) {
+            return Err("Prosvet-cli.exe.new: SHA-256 не совпал при применении".into());
+        }
+    }
+
     let log_path = data_dir.join("update_apply.log");
-    let workdir = Path::new(&st.exe_target)
+    let staged_path = staged_file(data_dir);
+    let workdir = exe_target
         .parent()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
+    // Сохраняем --data/--runtime, если приложение запущено с ними.
+    let mut extra: Vec<String> = Vec::new();
+    if start_bypass {
+        extra.push("--start".into());
+    }
+    if let Ok(d) = std::env::var("PROSVET_DATA") {
+        if !d.trim().is_empty() {
+            extra.push(format!("--data \"{}\"", d.trim()));
+        }
+    }
+    if let Ok(r) = std::env::var("PROSVET_RUNTIME") {
+        if !r.trim().is_empty() {
+            extra.push(format!("--runtime \"{}\"", r.trim()));
+        }
+    }
+    let args_ps = if extra.is_empty() {
+        String::new()
+    } else {
+        format!(" -ArgumentList '{}'", ps_escape(&extra.join(" ")))
+    };
+
     let mut ps = String::new();
     ps.push_str("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n");
     ps.push_str("$ErrorActionPreference = 'Continue'\n");
-    ps.push_str(&format!(
-        "$log = '{}'\n",
-        ps_escape(&log_path.display().to_string())
-    ));
+    ps.push_str(&format!("$log = '{}'\n", ps_escape(&log_path.display().to_string())));
     ps.push_str("function Log($m) { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) -Encoding UTF8 }\n");
     ps.push_str(&format!("Log 'apply start pid={}'\n", pid));
-    // Ждём завершения основного процесса (не дольше 60 с) без Wait-Process:
-    // он есть не во всех PowerShell 5.1 и исключение прерывало бы скрипт.
     ps.push_str(&format!(
         "for ($i = 0; $i -lt 240; $i++) {{ if (-not (Get-Process -Id {} -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 250 }}\n",
         pid
     ));
     ps.push_str("Start-Sleep -Milliseconds 500\n");
-    // Замена exe с повторами: файл может ещё удерживаться антивирусом/системой.
-    ps.push_str("$ok = $false\n");
     ps.push_str(&format!(
-        "for ($i = 0; $i -lt 30 -and -not $ok; $i++) {{ try {{ Copy-Item -LiteralPath '{}' -Destination '{}' -Force -ErrorAction Stop; $ok = $true }} catch {{ Start-Sleep -Milliseconds 300 }} }}\n",
-        ps_escape(&st.exe_new),
-        ps_escape(&st.exe_target)
+        "$target = '{}'\n$workdir = '{}'\n",
+        ps_escape(&exe_target.display().to_string()),
+        ps_escape(&workdir)
     ));
+    if st.cli_present {
+        ps.push_str(&format!(
+            "$cliTarget = '{}'\n$cliNew = '{}'\n$cliBak = $cliTarget + '.bak'\n",
+            ps_escape(&cli_target.display().to_string()),
+            ps_escape(&cli_new.display().to_string())
+        ));
+        ps.push_str("if (Test-Path -LiteralPath $cliTarget) { Copy-Item -LiteralPath $cliTarget -Destination $cliBak -Force -ErrorAction SilentlyContinue }\n");
+        ps.push_str("$clok = $false\n");
+        ps.push_str("for ($i = 0; $i -lt 30 -and -not $clok; $i++) { try { Copy-Item -LiteralPath $cliNew -Destination $cliTarget -Force -ErrorAction Stop; $clok = $true } catch { Start-Sleep -Milliseconds 300 } }\n");
+        ps.push_str("Log ('cli copied=' + $clok)\n");
+    } else {
+        ps.push_str("$clok = $true\n");
+    }
+    ps.push_str("$ok = $false\n");
+    ps.push_str("if ($clok) {\n");
+    ps.push_str(&format!(
+        "  for ($i = 0; $i -lt 30 -and -not $ok; $i++) {{ try {{ Copy-Item -LiteralPath '{}' -Destination $target -Force -ErrorAction Stop; $ok = $true }} catch {{ Start-Sleep -Milliseconds 300 }} }}\n",
+        ps_escape(&exe_new.display().to_string())
+    ));
+    ps.push_str("}\n");
     ps.push_str("Log ('exe copied=' + $ok)\n");
     if st.cli_present {
-        ps.push_str("$clok = $false\n");
-        ps.push_str(&format!(
-            "for ($i = 0; $i -lt 30 -and -not $clok; $i++) {{ try {{ Copy-Item -LiteralPath '{}' -Destination '{}' -Force -ErrorAction Stop; $clok = $true }} catch {{ Start-Sleep -Milliseconds 300 }} }}\n",
-            ps_escape(&st.cli_new),
-            ps_escape(&st.cli_target)
-        ));
-        ps.push_str("Log ('cli copied=' + $clok)\n");
+        ps.push_str("if (-not $ok -and $clok -and (Test-Path -LiteralPath $cliBak)) { Copy-Item -LiteralPath $cliBak -Destination $cliTarget -Force -ErrorAction SilentlyContinue; Log 'cli restored' }\n");
     }
-    ps.push_str("if ($ok) {\n");
-    let args = if start_bypass { " -ArgumentList '--start'" } else { "" };
+    // Перезапускаем приложение в любом случае: при успехе — новую версию,
+    // при ошибке копирования — существующую (чтобы Просвет не «исчез»).
     ps.push_str(&format!(
-        "  Start-Process -FilePath '{}' -WorkingDirectory '{}'{}\n",
-        ps_escape(&st.exe_target),
-        ps_escape(&workdir),
-        args
+        "Start-Process -FilePath $target -WorkingDirectory $workdir{}\n",
+        args_ps
     ));
-    ps.push_str("  Log 'restarted'\n");
+    ps.push_str("if ($ok) {\n");
+    ps.push_str("  Log 'restarted new version'\n");
     ps.push_str("  Start-Sleep -Milliseconds 700\n");
     ps.push_str(&format!(
         "  Remove-Item -LiteralPath '{}' -Recurse -Force -ErrorAction SilentlyContinue\n",
-        ps_escape(&dir.display().to_string())
+        ps_escape(&upd_dir.display().to_string())
     ));
-    ps.push_str("} else { Log 'exe copy failed; update left staged' }\n");
-    let mut bytes = vec![0xEF, 0xBB, 0xBF];
-    bytes.extend_from_slice(ps.as_bytes());
-    std::fs::write(&script_path, bytes).map_err(|e| e.to_string())?;
+    ps.push_str("} else {\n");
+    ps.push_str(&format!(
+        "  Move-Item -LiteralPath '{}' -Destination '{}' -Force -ErrorAction SilentlyContinue\n",
+        ps_escape(&staged_path.display().to_string()),
+        ps_escape(&staged_path.with_extension("failed.json").display().to_string())
+    ));
+    ps.push_str("  Log 'update failed; restarted existing version'\n");
+    ps.push_str("}\n");
+
+    // Передаём скрипт через -EncodedCommand (UTF-16LE base64): не создаём
+    // исполняемый .ps1 в пользовательском %APPDATA% (TOCTOU/подмена файла).
+    use base64::Engine as _;
+    let mut utf16 = Vec::with_capacity(ps.len() * 2);
+    for u in ps.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16);
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let ps_exe = if ps_exe.exists() {
+        ps_exe
+    } else {
+        PathBuf::from("powershell")
+    };
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("powershell")
+        std::process::Command::new(ps_exe)
             .args([
                 "-NoProfile",
                 "-WindowStyle",
                 "Hidden",
                 "-ExecutionPolicy",
                 "Bypass",
-                "-File",
+                "-EncodedCommand",
+                &encoded,
             ])
-            .arg(&script_path)
             .creation_flags(crate::util::CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
+    #[cfg(not(windows))]
+    let _ = &ps_exe;
     Ok(())
 }
 
@@ -319,5 +481,22 @@ mod tests {
         let st = read_staged(&dir).expect("staged with BOM");
         assert_eq!(st.version, "1.2.3");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_or_wrong_sha_is_rejected() {
+        assert!(check_sha("Prosvet.exe", "", b"data").is_err());
+        assert!(check_sha("Prosvet.exe", "nothex", b"data").is_err());
+        let good = sha256_hex(b"data");
+        assert!(check_sha("Prosvet.exe", &good, b"data").is_ok());
+        assert!(check_sha("Prosvet.exe", &good, b"other").is_err());
+    }
+
+    #[test]
+    fn huge_version_component_does_not_wrap_low() {
+        let v = parse_version("1.999999999999999999999999999");
+        assert_eq!(v[0], 1);
+        assert_eq!(v[1], u64::MAX);
+        assert!(is_newer("1.999999999999999999999999999", "1.0.12"));
     }
 }

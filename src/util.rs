@@ -44,6 +44,9 @@ pub fn human_bytes(n: u64) -> String {
 }
 
 pub fn truncate_chars(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -86,7 +89,9 @@ pub fn net_fingerprint() -> u64 {
         if size == 0 {
             return 0;
         }
-        let mut buf = vec![0u8; size as usize];
+        // Выровненный буфер (Vec<u8> имеет выравнивание 1 — каст к MIB_IPADDRTABLE UB).
+        let mut buf = vec![0u64; (size as usize + 7) / 8];
+        let buf_bytes = buf.len() * 8;
         if GetIpAddrTable(
             Some(buf.as_mut_ptr() as *mut MIB_IPADDRTABLE),
             &mut size,
@@ -96,7 +101,9 @@ pub fn net_fingerprint() -> u64 {
             return 0;
         }
         let table = &*(buf.as_ptr() as *const MIB_IPADDRTABLE);
-        let n = (table.dwNumEntries as usize).min(buf.len() / std::mem::size_of::<u32>());
+        let row_sz = std::mem::size_of::<windows::Win32::NetworkManagement::IpHelper::MIB_IPADDRROW_XP>();
+        let n = (table.dwNumEntries as usize)
+            .min(buf_bytes.saturating_sub(4) / row_sz.max(1));
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), n);
         let mut vals: Vec<(u32, u32)> = rows
             .iter()
@@ -173,10 +180,10 @@ pub fn stop_legacy_zapret() -> bool {
     for _ in 0..25 {
         std::thread::sleep(Duration::from_millis(150));
         if !zapret_service_running() {
-            break;
+            return true;
         }
     }
-    true
+    false
 }
 
 /// Завершить оставшиеся процессы winws2 (осиротевшие после сбоя или
@@ -195,7 +202,23 @@ pub fn kill_winws2_processes() {
 pub fn set_autostart(enable: bool, start_minimized: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     if enable {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let current = std::env::current_exe().map_err(|e| e.to_string())?;
+        // Если команду вызвали из Prosvet-cli.exe, задача должна запускать GUI
+        // Prosvet.exe (а не CLI, который не понимает --start/--minimized).
+        let mut exe = current.clone();
+        if current
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("prosvet-cli.exe"))
+            .unwrap_or(false)
+        {
+            if let Some(dir) = current.parent() {
+                let gui = dir.join("Prosvet.exe");
+                if gui.exists() {
+                    exe = gui;
+                }
+            }
+        }
         let mut tr = format!("\"{}\" --start", exe.display());
         if start_minimized {
             tr.push_str(" --minimized");

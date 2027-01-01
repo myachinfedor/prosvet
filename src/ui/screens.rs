@@ -833,7 +833,14 @@ impl App {
         let q = self.svc_search.trim().to_ascii_lowercase();
         let list: Vec<&Svc> = SVCS
             .iter()
-            .filter(|s| q.is_empty() || s.name.to_ascii_lowercase().contains(&q) || s.id.contains(&q) || s.desc.to_ascii_lowercase().contains(&q))
+            .filter(|s| {
+                q.is_empty()
+                    || s.name.to_ascii_lowercase().contains(&q)
+                    || crate::i18n::t(s.name).to_ascii_lowercase().contains(&q)
+                    || s.id.contains(&q)
+                    || s.desc.to_ascii_lowercase().contains(&q)
+                    || crate::i18n::t(s.desc).to_ascii_lowercase().contains(&q)
+            })
             .collect();
         if list.is_empty() {
             card(ui, &p, pad, |ui| {
@@ -1984,7 +1991,7 @@ impl App {
                     ui,
                     msg.clone(),
                     12.0,
-                    if msg.starts_with(crate::i18n::t("Ошибка")) { p.warn } else { p.green_txt },
+                    if msg.starts_with(crate::i18n::t("Ошибка")) || msg.starts_with("Error") { p.warn } else { p.green_txt },
                 );
             }
             if !snap.library_errors.is_empty() {
@@ -2133,64 +2140,79 @@ impl App {
             if proxy_changed {
                 self.set_cfg(|c| c.doh_proxy = proxy_on);
                 if doh_on && elevated {
+                    let data_dir = self.backend.paths.data_dir.clone();
+                    let ctx = ui.ctx().clone();
                     if proxy_on {
-                        match crate::dns_proxy::start() {
-                            Ok(()) => match crate::doh::apply_system_local(&self.backend.paths.data_dir) {
-                                Ok(msg) => {
-                                    self.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
-                                    self.toast(Some(msg));
-                                }
-                                Err(e) => self.toast(Some(util::truncate_chars(&e, 140))),
-                            },
-                            Err(e) => self.toast(Some(util::truncate_chars(
-                                &crate::i18n::fmt_t(
+                        self.spawn_bg(&ctx, move || {
+                            let res = match crate::dns_proxy::start() {
+                                Ok(()) => crate::doh::apply_system_local(&data_dir),
+                                Err(e) => Err(crate::i18n::fmt_t(
                                     "Локальный DNS-прокси не запущен: {} (порт 53 занят другим приложением?)",
                                     &[e],
-                                ),
-                                140,
-                            ))),
-                        }
-                    } else if crate::doh::apply_system(&self.backend.paths.data_dir).is_ok() {
-                        crate::dns_proxy::stop();
+                                )),
+                            };
+                            Box::new(move |app: &mut crate::ui::App| match res {
+                                Ok(msg) => {
+                                    app.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
+                                    app.toast(Some(msg));
+                                }
+                                Err(e) => app.toast(Some(util::truncate_chars(&e, 140))),
+                            })
+                        });
+                    } else {
+                        self.spawn_bg(&ctx, move || {
+                            let ok = crate::doh::apply_system(&data_dir).is_ok();
+                            Box::new(move |_app: &mut crate::ui::App| {
+                                if ok {
+                                    crate::dns_proxy::stop();
+                                }
+                            })
+                        });
                     }
                 }
             }
             if let Some(apply) = doh_action {
                 if !elevated {
                     self.toast(Some(crate::i18n::t("Для настройки DoH запустите приложение от имени администратора").into()));
-                } else if apply {
-                    let res = if cfg.doh_proxy {
-                        match crate::dns_proxy::start() {
-                            Ok(()) => crate::doh::apply_system_local(&self.backend.paths.data_dir),
-                            Err(e) => Err(crate::i18n::fmt_t(
-                                "Локальный DNS-прокси не запущен: {} (порт 53 занят другим приложением?)",
-                                &[e],
-                            )),
-                        }
-                    } else {
-                        crate::doh::apply_system(&self.backend.paths.data_dir)
-                    };
-                    match res {
-                        Ok(msg) => {
-                            self.set_cfg(|c| c.doh_enabled = true);
-                            self.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
-                            self.toast(Some(msg));
-                        }
-                        Err(e) => self.toast(Some(util::truncate_chars(&e, 140))),
-                    }
                 } else {
-                    match crate::doh::revert_system(&self.backend.paths.data_dir) {
-                        Ok(msg) => {
-                            self.set_cfg(|c| c.doh_enabled = false);
-                            if cfg.doh_proxy {
-                                crate::dns_proxy::stop();
+                    // PowerShell/netsh — в фоне, чтобы UI не замирал на несколько секунд.
+                    let data_dir = self.backend.paths.data_dir.clone();
+                    let proxy = cfg.doh_proxy;
+                    let ctx = ui.ctx().clone();
+                    self.spawn_bg(&ctx, move || {
+                        let res = if apply {
+                            if proxy {
+                                match crate::dns_proxy::start() {
+                                    Ok(()) => crate::doh::apply_system_local(&data_dir),
+                                    Err(e) => Err(crate::i18n::fmt_t(
+                                        "Локальный DNS-прокси не запущен: {} (порт 53 занят другим приложением?)",
+                                        &[e],
+                                    )),
+                                }
+                            } else {
+                                crate::doh::apply_system(&data_dir)
                             }
-                            crate::dns_proxy::stop();
-                            self.backend.push_event(2, crate::i18n::t("DoH выключен"), &msg);
-                            self.toast(Some(msg));
-                        }
-                        Err(e) => self.toast(Some(util::truncate_chars(&e, 140))),
-                    }
+                        } else {
+                            crate::doh::revert_system(&data_dir)
+                        };
+                        Box::new(move |app: &mut crate::ui::App| match res {
+                            Ok(msg) => {
+                                if apply {
+                                    app.set_cfg(|c| c.doh_enabled = true);
+                                    app.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
+                                } else {
+                                    app.set_cfg(|c| c.doh_enabled = false);
+                                    if proxy {
+                                        crate::dns_proxy::stop();
+                                    }
+                                    crate::dns_proxy::stop();
+                                    app.backend.push_event(2, crate::i18n::t("DoH выключен"), &msg);
+                                }
+                                app.toast(Some(msg));
+                            }
+                            Err(e) => app.toast(Some(util::truncate_chars(&e, 140))),
+                        })
+                    });
                 }
             }
             dim_label(ui, crate::i18n::fmt_t("Конфигурация: {}", &[format!("{}", self.backend.paths.config_file().display())]), 11.0, p.dim);
@@ -2388,34 +2410,38 @@ impl App {
                     11.5,
                     p.dim,
                 );
-                if btn(ui, &p, crate::i18n::t("Проверить обновления"), false, true, true) {
-                    let u = crate::update::DEFAULT_UPDATE_URL.to_string();
-                    match crate::update::fetch_manifest(&u) {
-                        Ok(m) => {
-                            if crate::update::is_newer(&m.version, crate::VERSION) {
-                                match crate::update::download_and_stage(
-                                    &m,
-                                    &self.backend.paths.data_dir,
-                                    &self.backend.paths.exe_dir,
-                                ) {
-                                    Ok(msg) => {
-                                        self.backend.push_event(
-                                            1,
-                                            crate::i18n::t("Обновление загружено"),
-                                            &crate::i18n::fmt_t("{} — установится при выходе из Просвета", &[format!("{}", msg)]),
-                                        );
-                                        self.toast(Some(crate::i18n::fmt_t("Обновление {} загружено — установится при выходе", &[format!("{}", m.version)])));
-                                    }
-                                    Err(e) => {
-                                        self.toast(Some(crate::util::truncate_chars(&e, 140)))
-                                    }
-                                }
-                            } else {
-                                self.toast(Some(crate::i18n::fmt_t("Установлена последняя версия ({})", &[format!("{}", crate::VERSION)])));
+                let upd_busy = self.update_rx.is_some();
+                if btn(
+                    ui,
+                    &p,
+                    if upd_busy {
+                        crate::i18n::t("Проверка обновлений…")
+                    } else {
+                        crate::i18n::t("Проверить обновления")
+                    },
+                    false,
+                    true,
+                    !upd_busy,
+                ) {
+                    // Проверка и скачивание — в фоновом потоке, чтобы окно не
+                    // зависало на время сетевых запросов (до минут на медленном канале).
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.update_rx = Some(rx);
+                    let data_dir = self.backend.paths.data_dir.clone();
+                    let exe_dir = self.backend.paths.exe_dir.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let res = (|| -> Result<(bool, String, String), String> {
+                            let m = crate::update::fetch_manifest(crate::update::DEFAULT_UPDATE_URL)?;
+                            if !crate::update::is_newer(&m.version, crate::VERSION) {
+                                return Ok((false, m.version, String::new()));
                             }
-                        }
-                        Err(e) => self.toast(Some(crate::util::truncate_chars(&e, 140))),
-                    }
+                            let msg = crate::update::download_and_stage(&m, &data_dir, &exe_dir)?;
+                            Ok((true, m.version, msg))
+                        })();
+                        let _ = tx.send(res);
+                        ctx.request_repaint();
+                    });
                 }
             });
             ui.add_space(6.0);
@@ -2444,8 +2470,9 @@ impl App {
                             p.dim,
                         );
                         if btn(ui, &p, crate::i18n::t("Открыть папку"), false, true, true) {
+                            use std::os::windows::process::CommandExt as _;
                             let _ = std::process::Command::new("explorer")
-                                .arg(format!("/select,{}", path))
+                                .raw_arg(format!("/select,\"{}\"", path))
                                 .spawn();
                         }
                     } else {

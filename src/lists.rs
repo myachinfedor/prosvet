@@ -225,10 +225,9 @@ fn normalize_cidr(raw: &str) -> Option<String> {
         None => (s, None),
     };
     if addr.contains(':') {
-        // IPv6: простая проверка символов
-        if !addr.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') || !addr.contains(':') {
-            return None;
-        }
+        // IPv6: строгая проверка через стандартный парсер (отсекает "::::",
+        // "12345::", несколько "::" и т.п.).
+        addr.parse::<std::net::Ipv6Addr>().ok()?;
         if let Some(p) = prefix {
             let n: u32 = p.parse().ok()?;
             if n > 128 {
@@ -357,7 +356,7 @@ pub fn assemble_ipset(paths: &Paths) -> Result<usize, String> {
 pub fn update_lists(paths: &Paths) -> Result<ListStats, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(30))
-        .user_agent("Prosvet/0.3")
+        .user_agent(concat!("Prosvet/", env!("CARGO_PKG_VERSION")))
         .build();
     let sources: [(&str, &str); 5] = [
         ("list-general.txt", "/lists/list-general.txt"),
@@ -371,8 +370,14 @@ pub fn update_lists(paths: &Paths) -> Result<ListStats, String> {
         let url = format!("{}{}", FLOWSEAL_RAW, rel);
         let text = fetch(&agent, &url)?;
         if name == "ipset-base.txt" {
-            // sanity: at least looks like an ipset
-            if !text.lines().take(5).all(|l| l.trim().contains('/')) {
+            // sanity: первые значимые строки должны выглядеть как CIDR
+            let significant: Vec<&str> = text
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .take(5)
+                .collect();
+            if significant.is_empty() || !significant.iter().all(|l| l.contains('/')) {
                 return Err("ipset-service.txt не похож на список IP".into());
             }
         }
@@ -391,12 +396,14 @@ pub fn update_lists(paths: &Paths) -> Result<ListStats, String> {
     for rel in ["/domains_all.lst", "/ooni_domains.lst", "/community.lst"] {
         let url = format!("{}{}", REFILTER_RAW, rel);
         if let Ok(text) = fetch(&agent, &url) {
-            if merge_domains(&mut domains, &text) > 0 || !text.is_empty() {
+            if merge_domains(&mut domains, &text) > 0 {
                 domain_ok += 1;
             }
         }
     }
-    if domain_ok > 0 && !domains.is_empty() {
+    // Не затираем старый список, если доступен только один (или ни один)
+    // из источников — иначе при частичном сбое теряются сотни доменов.
+    if domain_ok >= 2 && !domains.is_empty() {
         let mut out = String::from("# Re:filter — заблокированные домены (домены РКН, OONI, сообщество)\n");
         // домены защищённых приложений (игры, лаунчеры, банки) не добавляем:
         // щит совместимости не должен конфликтовать со списком обхода
@@ -415,12 +422,12 @@ pub fn update_lists(paths: &Paths) -> Result<ListStats, String> {
     for rel in ["/ipsum.lst", "/community_ips.lst", "/discord_ips.lst"] {
         let url = format!("{}{}", REFILTER_RAW, rel);
         if let Ok(text) = fetch(&agent, &url) {
-            if merge_cidrs(&mut ips, &text) > 0 || !text.is_empty() {
+            if merge_cidrs(&mut ips, &text) > 0 {
                 ip_ok += 1;
             }
         }
     }
-    if ip_ok > 0 && !ips.is_empty() {
+    if ip_ok >= 2 && !ips.is_empty() {
         let mut out = String::from("# Re:filter — суммированные IP-подсети заблокированных ресурсов\n");
         for ip in &ips {
             out.push_str(ip);
@@ -451,11 +458,19 @@ const HOSTS_BEGIN: &str = "# >>> PROSVET HOSTS BEGIN (Telegram web / Discord) >>
 const HOSTS_END: &str = "# <<< PROSVET HOSTS END <<<";
 
 pub fn hosts_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
+    std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join(r"System32\drivers\etc\hosts")
 }
 
 /// Убрать наш блок из текста hosts (чистая функция — тестируется).
 pub fn strip_hosts_block(text: &str) -> String {
+    // Повреждённый блок без закрывающего маркера не трогаем: лучше оставить
+    // лишние строки, чем удалить пользовательские записи до конца файла.
+    if text.contains(HOSTS_BEGIN) && !text.contains(HOSTS_END) {
+        return text.to_string();
+    }
     let mut out = String::new();
     let mut skipping = false;
     for line in text.lines() {
@@ -515,12 +530,35 @@ pub fn hosts_entries(paths: &Paths) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// Прочитать hosts для изменения: файл может быть в CP1251/любой кодировке,
+/// поэтому читаем байты и декодируем lossy (ASCII-записи сохраняются полностью).
+/// При ошибке чтения (кроме «файла нет») возвращаем Err — НЕ пустую строку,
+/// иначе apply/remove затрёт пользовательские записи.
+fn read_hosts_lossy(hp: &std::path::Path) -> Result<String, String> {
+    let bytes = match std::fs::read(hp) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(format!("не удалось прочитать hosts: {}", e)),
+    };
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            // Сохраняем исходные байты в резервную копию перед перезаписью.
+            let backup = hp.with_extension("prosvet-backup");
+            if !backup.exists() {
+                let _ = std::fs::write(&backup, e.as_bytes());
+            }
+            Ok(String::from_utf8_lossy(e.as_bytes()).into_owned())
+        }
+    }
+}
+
 /// Применить hosts-записи Flowseal (Telegram web/API и Discord CDN) в системный hosts.
 /// Требует прав администратора.
 pub fn apply_hosts(paths: &Paths) -> Result<usize, String> {
     let entries = hosts_entries(paths)?;
     let hp = hosts_path();
-    let old = std::fs::read_to_string(&hp).unwrap_or_default();
+    let old = read_hosts_lossy(&hp)?;
     let new = merge_hosts_block(&old, &entries.join("\n"));
     std::fs::write(&hp, new).map_err(|e| format!("нет доступа к hosts (нужны права администратора): {}", e))?;
     Ok(entries.len())
@@ -529,7 +567,7 @@ pub fn apply_hosts(paths: &Paths) -> Result<usize, String> {
 /// Убрать наш блок из системного hosts.
 pub fn remove_hosts() -> Result<(), String> {
     let hp = hosts_path();
-    let old = std::fs::read_to_string(&hp).unwrap_or_default();
+    let old = read_hosts_lossy(&hp)?;
     let new = strip_hosts_block(&old);
     std::fs::write(&hp, new).map_err(|e| format!("нет доступа к hosts (нужны права администратора): {}", e))?;
     Ok(())
@@ -558,12 +596,14 @@ pub fn add_user_domain(paths: &Paths, raw: &str) -> Result<(), String> {
     if s.is_empty() {
         return Err("пустое значение".into());
     }
-    if s.contains(' ') || s.contains('%') || s.contains('"') {
+    if s.chars().any(|c| c.is_whitespace() || c.is_control())
+        || s.contains('%')
+        || s.contains('"')
+        || s.contains('#')
+    {
         return Err("домен содержит недопустимые символы".into());
     }
-    if !s.contains('.') {
-        return Err("укажите домен, например example.com".into());
-    }
+    let s = normalize_domain(&s).ok_or_else(|| "укажите домен, например example.com".to_string())?;
     let file = paths.lists().join("list-general-user.txt");
     ensure_user_files(paths);
     let mut content = std::fs::read_to_string(&file).unwrap_or_default();

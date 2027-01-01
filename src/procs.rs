@@ -19,8 +19,15 @@ pub fn process_alive(pid: u32) -> bool {
         return true;
     }
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
+        let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(_) => {
+                // Отказ в доступе (например, защищённый/повышенный процесс) не
+                // означает, что процесс мёртв — считаем живым; остальные ошибки
+                // (неверный PID) — процесса нет.
+                let err = windows::Win32::Foundation::GetLastError();
+                return err == windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+            }
         };
         let mut code = 0u32;
         let ok = GetExitCodeProcess(h, &mut code).is_ok();
@@ -90,45 +97,91 @@ pub fn enumerate_processes() -> Vec<ProcInfo> {
     out
 }
 
+/// Выровненный (8 байт) буфер для Win32-таблиц: `Vec<u8>` имеет выравнивание 1,
+/// и кастовать его к структурам с u32/u64 — формально UB.
+struct Align8(Vec<u64>);
+
+impl Align8 {
+    fn zeroed(bytes: usize) -> Self {
+        Align8(vec![0u64; (bytes + 7) / 8])
+    }
+    fn len_bytes(&self) -> usize {
+        self.0.len() * 8
+    }
+    fn as_mut_ptr<T>(&mut self) -> *mut T {
+        self.0.as_mut_ptr() as *mut T
+    }
+    fn as_ptr<T>(&self) -> *const T {
+        self.0.as_ptr() as *const T
+    }
+}
+
+const AF_INET: u32 = 2;
+const AF_INET6: u32 = 23;
+
 /// PID процесса, владеющего локальным UDP-портом (GetExtendedUdpTable,
-/// UDP_TABLE_OWNER_PID). Нужен для Discord Voice и будущего мультипроцессного
-/// маршрута. None — порт не найден/нет прав.
+/// UDP_TABLE_OWNER_PID) — сначала IPv4-таблица, затем IPv6/dual-stack.
+/// None — порт не найден/нет прав.
 pub fn udp_owner_pid(local_port: u16) -> Option<u32> {
     use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedUdpTable, MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
+        GetExtendedUdpTable, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID,
+        MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
     };
     if local_port == 0 {
         return None;
     }
     unsafe {
-        let mut size: u32 = 0;
         let no_order = windows::Win32::Foundation::BOOL(0);
-        let _ = GetExtendedUdpTable(None, &mut size, no_order, 2, UDP_TABLE_OWNER_PID, 0);
-        if size < std::mem::size_of::<MIB_UDPTABLE_OWNER_PID>() as u32 {
-            return None;
+        let mut size: u32 = 0;
+        let _ = GetExtendedUdpTable(None, &mut size, no_order, AF_INET, UDP_TABLE_OWNER_PID, 0);
+        if size >= 4 {
+            let mut buf = Align8::zeroed(size as usize);
+            let rc = GetExtendedUdpTable(
+                Some(buf.as_mut_ptr::<core::ffi::c_void>()),
+                &mut size,
+                no_order,
+                AF_INET,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+            if rc == 0 {
+                let table = &*buf.as_ptr::<MIB_UDPTABLE_OWNER_PID>();
+                let max_n = buf.len_bytes().saturating_sub(4) / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+                let n = (table.dwNumEntries as usize).min(max_n);
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), n);
+                for row in rows {
+                    // dwLocalPort хранится в сетевом порядке байт в младших 16 битах
+                    let port = u16::from_be(row.dwLocalPort as u16);
+                    if port == local_port {
+                        return Some(row.dwOwningPid);
+                    }
+                }
+            }
         }
-        let mut buf = vec![0u8; size as usize];
-        let rc = GetExtendedUdpTable(
-            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-            &mut size,
-            no_order,
-            2,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-        if rc != 0 {
-            return None;
-        }
-        let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-        let n = table.dwNumEntries as usize;
-        let max_n = (size as usize).saturating_sub(4) / std::mem::size_of::<windows::Win32::NetworkManagement::IpHelper::MIB_UDPROW_OWNER_PID>();
-        let n = n.min(max_n);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), n);
-        for row in rows {
-            // dwLocalPort хранится в сетевом порядке байт в младших 16 битах
-            let port = u16::from_be(row.dwLocalPort as u16);
-            if port == local_port {
-                return Some(row.dwOwningPid);
+        // IPv6 / dual-stack сокеты
+        let mut size6: u32 = 0;
+        let _ = GetExtendedUdpTable(None, &mut size6, no_order, AF_INET6, UDP_TABLE_OWNER_PID, 0);
+        if size6 >= 4 {
+            let mut buf = Align8::zeroed(size6 as usize);
+            let rc = GetExtendedUdpTable(
+                Some(buf.as_mut_ptr::<core::ffi::c_void>()),
+                &mut size6,
+                no_order,
+                AF_INET6,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+            if rc == 0 {
+                let table = &*buf.as_ptr::<MIB_UDP6TABLE_OWNER_PID>();
+                let max_n = buf.len_bytes().saturating_sub(4) / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+                let n = (table.dwNumEntries as usize).min(max_n);
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), n);
+                for row in rows {
+                    let port = u16::from_be(row.dwLocalPort as u16);
+                    if port == local_port {
+                        return Some(row.dwOwningPid);
+                    }
+                }
             }
         }
     }
@@ -136,43 +189,68 @@ pub fn udp_owner_pid(local_port: u16) -> Option<u32> {
 }
 
 /// PID процесса, владеющего локальным TCP-портом (GetExtendedTcpTable,
-/// TCP_TABLE_OWNER_PID_ALL). remote_port=0 — любой удалённый порт.
+/// TCP_TABLE_OWNER_PID_ALL; IPv4, затем IPv6/dual-stack).
+/// remote_port=0 — любой удалённый порт.
 pub fn tcp_owner_pid(local_port: u16, remote_port: u16) -> Option<u32> {
     use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
     };
     if local_port == 0 {
         return None;
     }
     unsafe {
-        let mut size: u32 = 0;
         let no_order = windows::Win32::Foundation::BOOL(0);
-        let _ = GetExtendedTcpTable(None, &mut size, no_order, 2, TCP_TABLE_OWNER_PID_ALL, 0);
-        if size < std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() as u32 {
-            return None;
+        let mut size: u32 = 0;
+        let _ = GetExtendedTcpTable(None, &mut size, no_order, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+        if size >= 4 {
+            let mut buf = Align8::zeroed(size as usize);
+            let rc = GetExtendedTcpTable(
+                Some(buf.as_mut_ptr::<core::ffi::c_void>()),
+                &mut size,
+                no_order,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if rc == 0 {
+                let table = &*buf.as_ptr::<MIB_TCPTABLE_OWNER_PID>();
+                let max_n = buf.len_bytes().saturating_sub(4) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                let n = (table.dwNumEntries as usize).min(max_n);
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), n);
+                for row in rows {
+                    let lp = u16::from_be(row.dwLocalPort as u16);
+                    let rp = u16::from_be(row.dwRemotePort as u16);
+                    if lp == local_port && (remote_port == 0 || rp == remote_port) {
+                        return Some(row.dwOwningPid);
+                    }
+                }
+            }
         }
-        let mut buf = vec![0u8; size as usize];
-        let rc = GetExtendedTcpTable(
-            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-            &mut size,
-            no_order,
-            2,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if rc != 0 {
-            return None;
-        }
-        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-        let n = (table.dwNumEntries as usize).min(
-            (size as usize).saturating_sub(4) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>(),
-        );
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), n);
-        for row in rows {
-            let lp = u16::from_be(row.dwLocalPort as u16);
-            let rp = u16::from_be(row.dwRemotePort as u16);
-            if lp == local_port && (remote_port == 0 || rp == remote_port) {
-                return Some(row.dwOwningPid);
+        let mut size6: u32 = 0;
+        let _ = GetExtendedTcpTable(None, &mut size6, no_order, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
+        if size6 >= 4 {
+            let mut buf = Align8::zeroed(size6 as usize);
+            let rc = GetExtendedTcpTable(
+                Some(buf.as_mut_ptr::<core::ffi::c_void>()),
+                &mut size6,
+                no_order,
+                AF_INET6,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if rc == 0 {
+                let table = &*buf.as_ptr::<MIB_TCP6TABLE_OWNER_PID>();
+                let max_n = buf.len_bytes().saturating_sub(4) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+                let n = (table.dwNumEntries as usize).min(max_n);
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), n);
+                for row in rows {
+                    let lp = u16::from_be(row.dwLocalPort as u16);
+                    let rp = u16::from_be(row.dwRemotePort as u16);
+                    if lp == local_port && (remote_port == 0 || rp == remote_port) {
+                        return Some(row.dwOwningPid);
+                    }
+                }
             }
         }
     }
@@ -256,7 +334,18 @@ pub fn relaunch_elevated(extra_args: &[&str]) -> Result<(), String> {
         "Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs",
         exe_s, args_s
     );
-    let status = Command::new("powershell")
+    // Абсолютный путь к powershell, а не поиск по PATH/текущему каталогу
+    // (иначе подложенный powershell.exe выполнится с повышением прав).
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let ps_exe = if ps_exe.exists() {
+        ps_exe
+    } else {
+        std::path::PathBuf::from("powershell")
+    };
+    let status = Command::new(ps_exe)
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
@@ -289,4 +378,19 @@ pub fn user_facing_processes(all: &[ProcInfo]) -> Vec<ProcInfo> {
     }
     out.sort_by(|a, b| a.exe_lower().cmp(&b.exe_lower()));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_udp_socket_owner_is_detected() {
+        // Чистый IPv6-сокет есть только в таблице AF_INET6.
+        let Ok(sock) = std::net::UdpSocket::bind("[::1]:0") else {
+            return;
+        };
+        let port = sock.local_addr().unwrap().port();
+        assert_eq!(udp_owner_pid(port), Some(std::process::id()));
+    }
 }

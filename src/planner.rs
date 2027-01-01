@@ -593,11 +593,21 @@ fn dst_hit(key: &FlowKey, matcher: &IpMatcher, exclude: &IpMatcher) -> bool {
 /// Похож ли payload на Telegram MTProto (obfuscated2 / intermediate / abridged).
 /// Используется только вместе с проверкой dst по диапазонам Telegram.
 pub fn looks_like_mtproto(payload: &[u8]) -> bool {
-    if payload.len() >= 64 && payload[56..60] == [0xEE, 0xEE, 0xEE, 0xEE] {
-        return true; // obfuscated2 nonce: bytes 56..59 == 0xEEEEEEEE
+    if payload.len() >= 64 {
+        let tag = &payload[56..60];
+        // obfuscated2 nonce: intermediate (0xEE), abridged (0xEF), padded intermediate (0xDD)
+        if tag == [0xEE, 0xEE, 0xEE, 0xEE]
+            || tag == [0xEF, 0xEF, 0xEF, 0xEF]
+            || tag == [0xDD, 0xDD, 0xDD, 0xDD]
+        {
+            return true;
+        }
     }
     if payload.len() >= 4 && payload[0..4] == [0xEE, 0xEE, 0xEE, 0xEE] {
         return true; // intermediate transport
+    }
+    if payload.len() >= 4 && payload[0..4] == [0xEF, 0xEF, 0xEF, 0xEF] {
+        return true; // abridged transport (4-byte marker)
     }
     payload.len() >= 16 && payload[0] == 0xEF // abridged transport
 }
@@ -638,7 +648,7 @@ fn resolve_pos_expr(expr: &str, payload: &[u8]) -> Option<usize> {
             _ => return None,
         }
     };
-    let v = base + sign * off;
+    let v = base.checked_add(sign.checked_mul(off)?)?;
     if v <= 0 || v >= payload.len() as i64 {
         None
     } else {
@@ -974,7 +984,10 @@ fn exec_actions(
                 if is_udp {
                     continue;
                 }
-                let Some(m) = sni_markers(payload) else {
+                let host_range = sni_markers(payload)
+                    .map(|m| (m.host, m.endhost))
+                    .or_else(|| find_http_host_range(payload));
+                let Some((h_start, h_end)) = host_range else {
                     continue;
                 };
                 let mid = midhost
@@ -987,7 +1000,7 @@ fn exec_actions(
                 };
                 let hf = hostfakesplit_packets(
                     pkt,
-                    (m.host, m.endhost),
+                    (h_start, h_end),
                     host,
                     mid,
                     *repeats,
