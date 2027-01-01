@@ -589,7 +589,7 @@ fn main() {
             }
         }
         _ => {
-            println!("prosvet-cli commands: parse|args|try|stats|update|appupdate check|download|add|shields|procs|probe|doh|hosts|tg-check|diag|autostart <runtime_dir>");
+            println!("prosvet-cli commands: parse|args|try|stats|update|appupdate check|download|add|shields|procs|probe|doh|hosts|tg-check|diag|warp-reg|sniff|intercept|autostart [on|off] (runtime_dir for parse/args/try/sniff/intercept)");
         }
     }
 }

@@ -325,8 +325,29 @@ pub fn is_elevated() -> bool {
         .unwrap_or(false)
 }
 
+/// Аргументы перезапуска с повышением прав: сохраняют --data/--runtime,
+/// если приложение запущено с нестандартными каталогами.
+pub fn elevated_relaunch_args() -> Vec<String> {
+    let mut v = vec!["--elevated".to_string(), "--start".to_string()];
+    if let Ok(d) = std::env::var("PROSVET_DATA") {
+        let d = d.trim();
+        if !d.is_empty() {
+            v.push("--data".to_string());
+            v.push(format!("\"{}\"", d));
+        }
+    }
+    if let Ok(r) = std::env::var("PROSVET_RUNTIME") {
+        let r = r.trim();
+        if !r.is_empty() {
+            v.push("--runtime".to_string());
+            v.push(format!("\"{}\"", r));
+        }
+    }
+    v
+}
+
 /// Relaunch this executable elevated (UAC prompt) with extra arguments.
-pub fn relaunch_elevated(extra_args: &[&str]) -> Result<(), String> {
+pub fn relaunch_elevated(extra_args: &[String]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe_s = exe.display().to_string().replace('\'', "''");
     let args_s = extra_args.join(" ").replace('\'', "''");

@@ -75,8 +75,8 @@ pub struct App {
     /// Фирменный знак (icon-64.png) для бейджа в сайдбаре — как иконка приложения.
     brand_tex: Option<egui::TextureHandle>,
     mica_dark: Option<bool>,
-    hotkey_down: bool,
     lang_used: String,
+    tray_retry_at: Option<Instant>,
     /// Фоновое скачивание обновления: (скачано?, версия, сообщение) или ошибка.
     pub update_rx: Option<std::sync::mpsc::Receiver<Result<(bool, String, String), String>>>,
     /// Колбэки завершения фоновых задач (DoH/PowerShell и т.п.), выполняются в UI-потоке.
@@ -208,8 +208,8 @@ impl App {
                     })
             },
             mica_dark: None,
-            hotkey_down: false,
             lang_used,
+            tray_retry_at: None,
             update_rx: None,
             bg_rx: Vec::new(),
         };
@@ -253,7 +253,6 @@ impl App {
         // переприменяем системные настройки при старте и чистим DNS-кэш: иначе
         // Windows может держать старые DNS/ответы и Instagram не откроется, пока
         // не переключить тумблер DoH вручную.
-        let mut doh_note: Option<(bool, String)> = None;
         let mut dns_proxy_err: Option<String> = None;
         if app.cfg.doh_enabled && app.cfg.doh_proxy {
             if let Err(e) = crate::dns_proxy::start() {
@@ -261,21 +260,33 @@ impl App {
             }
         }
         if app.cfg.doh_enabled && app.snap.elevated {
-            let res = if app.cfg.doh_proxy {
-                match dns_proxy_err.clone() {
-                    Some(e) => Err(crate::i18n::fmt_t(
-                        "Локальный DNS-прокси не запущен: {} (порт 53 занят другим приложением?)",
-                        &[e],
-                    )),
-                    None => crate::doh::apply_system_local(&app.backend.paths.data_dir),
+            // PowerShell/netsh применяем в фоне: окно появляется сразу, а не
+            // после 1–5 секунд ожидания синхронного запуска PowerShell.
+            let data_dir = app.backend.paths.data_dir.clone();
+            let proxy = app.cfg.doh_proxy;
+            let ctrl = app.backend.control();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let res = if proxy {
+                    match dns_proxy_err {
+                        Some(e) => Err(crate::i18n::fmt_t(
+                            "Локальный DNS-прокси не запущен: {} (порт 53 занят другим приложением?)",
+                            &[e],
+                        )),
+                        None => crate::doh::apply_system_local(&data_dir),
+                    }
+                } else {
+                    crate::doh::apply_system(&data_dir)
+                };
+                match res {
+                    Ok(msg) => ctrl.push_event(1, crate::i18n::t("DoH применён при старте"), &msg),
+                    Err(e) => {
+                        let m = crate::i18n::fmt_t("DoH не применён при старте: {}", &[format!("{}", e)]);
+                        ctrl.push_event(3, crate::i18n::t("DoH не применён при старте"), &m);
+                    }
                 }
-            } else {
-                crate::doh::apply_system(&app.backend.paths.data_dir)
-            };
-            match res {
-                Ok(msg) => doh_note = Some((false, msg)),
-                Err(e) => doh_note = Some((true, crate::i18n::fmt_t("DoH не применён при старте: {}", &[format!("{}", e)]))),
-            }
+                ctx.request_repaint();
+            });
         } else if app.cfg.doh_enabled && app.cfg.doh_proxy {
             // Запуск без прав администратора: локальный DNS-прокси работает, но
             // системный DNS переключится только после повышения прав (кнопка питания).
@@ -298,14 +309,6 @@ impl App {
         }
         if opts.start && app.snap.elevated {
             app.backend.start();
-        }
-        if let Some((is_err, msg)) = doh_note {
-            if is_err {
-                app.backend.push_event(3, crate::i18n::t("DoH не применён при старте"), &msg);
-                app.toast(Some(util::truncate_chars(&msg, 140)));
-            } else {
-                app.backend.push_event(1, crate::i18n::t("DoH применён при старте"), &msg);
-            }
         }
         if opts.minimized {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -357,7 +360,7 @@ impl App {
             self.backend.start();
         } else {
             // без прав администратора движок не запустить — перезапускаем приложение с UAC
-            match procs::relaunch_elevated(&["--elevated", "--start"]) {
+            match procs::relaunch_elevated(&procs::elevated_relaunch_args()) {
                 Ok(()) => std::process::exit(0),
                 Err(e) => self.toast(Some(crate::i18n::fmt_t("Нужны права администратора: {}", &[format!("{}", e)]))),
             }
@@ -917,15 +920,34 @@ impl eframe::App for App {
                 }
             }
         }
-        tray::set_close_policy(self.cfg.close_to_tray && self.tray.is_some());
         if self.cfg.lang != self.lang_used {
             self.lang_used = self.cfg.lang.clone();
             crate::i18n::set_english(self.cfg.lang == "en");
             self.tray = tray::Tray::new();
+            if self.tray.is_some() {
+                self.tray_retry_at = None;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                 crate::i18n::t("Просвет").to_string(),
             ));
         }
+        // Если трей не создался при старте (например, Explorer ещё не готов
+        // после входа в Windows) — периодически пробуем снова.
+        if self.tray.is_none() {
+            let due = self
+                .tray_retry_at
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true);
+            if due {
+                self.tray = tray::Tray::new();
+                if self.tray.is_some() {
+                    self.tray_retry_at = None;
+                } else {
+                    self.tray_retry_at = Some(Instant::now() + Duration::from_secs(5));
+                }
+            }
+        }
+        tray::set_close_policy(self.cfg.close_to_tray && self.tray.is_some());
 
         // Трей: меню и двойной клик по иконке
         for act in tray::Tray::poll_actions() {
@@ -970,13 +992,6 @@ impl eframe::App for App {
             };
             t.set_tooltip(&crate::i18n::fmt_t("Просвет · {}", &[format!("{}", st)]));
         }
-        // Глобальная горячая клавиша Ctrl+Alt+P — вкл/выкл обход
-        let hk = procs::hotkey_ctrl_alt_p();
-        if hk && !self.hotkey_down {
-            self.power_clicked();
-        }
-        self.hotkey_down = hk;
-
         if self.cfg.theme != self.theme_pref_used {
             self.theme_pref_used = self.cfg.theme.clone();
             let light = resolve_light(&self.cfg.theme);

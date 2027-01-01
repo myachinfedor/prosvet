@@ -6,9 +6,11 @@ if (-not (Test-Path (Join-Path $src "Prosvet.exe"))) {
 }
 $dst = Join-Path $env:LOCALAPPDATA "Programs\Prosvet"
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
-Get-Process Prosvet -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process Prosvet,Prosvet-cli,winws2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 600
 Copy-Item (Join-Path $src "*") $dst -Recurse -Force
+$uninst = Join-Path $PSScriptRoot "uninstall.ps1"
+if (Test-Path -LiteralPath $uninst) { Copy-Item -LiteralPath $uninst (Join-Path $dst "uninstall.ps1") -Force }
 $exe = Join-Path $dst "Prosvet.exe"
 $ws = New-Object -ComObject WScript.Shell
 $lnkPath = Join-Path ([Environment]::GetFolderPath("Desktop")) "Просвет.lnk"

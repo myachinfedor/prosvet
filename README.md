@@ -1,6 +1,6 @@
-# Просвет 1.0.12 — исходники и сборка
+# Просвет 1.0.13 — исходники и сборка
 
-**Скачать:** [Prosvet 1.0.12 (Releases)](https://github.com/myachinfedor/prosvet/releases) — `Prosvet-Setup-1.0.12.exe`, `Prosvet-1.0.12.zip`, `SHA256SUMS.txt`.
+**Скачать:** [Prosvet 1.0.13 (Releases)](https://github.com/myachinfedor/prosvet/releases) — `Prosvet-Setup-1.0.13.exe`, `Prosvet-1.0.13.zip`, `SHA256SUMS.txt`.
 
 Рабочее приложение (M1): Rust + egui/eframe, два движка обхода — native (Rust+WinDivert,
 разбирает стратегии Flowseal `general*.bat` в собственные профили: fake/split/multisplit/
@@ -18,7 +18,7 @@ prosvet/
 ├─ src/
 │  ├─ lib.rs                  модули
 │  ├─ main.rs                 GUI (eframe)
-│  ├─ bin/prosvet-cli.rs      CLI для отладки: parse|args|try|stats|update|add|shields|procs|probe|autostart
+│  ├─ bin/prosvet-cli.rs      CLI: parse|args|try|stats|update|add|shields|procs|probe|doh|hosts|tg-check|diag|appupdate|warp-reg|sniff|intercept|autostart
 │  ├─ config.rs               конфиг (%APPDATA%\Prosvet\config.json), пути runtime
 │  ├─ strategies.rs           разбор general*.bat Flowseal → argv для winws2.exe (+ тесты)
 │  ├─ native_strategy.rs      разбор general*.bat → native-дескриптор (fake/split/hostfakesplit/…)
@@ -43,7 +43,7 @@ prosvet/
 ├─ scripts/build.ps1          тесты + release-сборка + копирование в dist
 ├─ scripts/ci.ps1             локальный CI: тесты + сборка (флаг -Release)
 ├─ scripts/make_update_manifest.ps1  генерация dist\latest.json (автообновление)
-├─ scripts/sign_release.ps1   подпись exe/установщика (signtool, сертификат/FDX)
+├─ scripts/sign_release.ps1   подпись exe/установщика (signtool, сертификат/PFX)
 ├─ scripts/shoot.ps1          скриншоты окна для проверки UI (dev)
 ├─ vendor/flowseal/           исходный бандл Flowseal (источник runtime)
 └─ vendor/tg-ws-proxy-rs/     ядро Telegram-прокси (MIT, valnesfjord/tg-ws-proxy-rs — порт Flowseal/tg-ws-proxy)
@@ -102,17 +102,17 @@ C:\prosvet-build\debug\prosvet.exe
   `%BIN% %LISTS% %LUA% %GameFilter% %YoutubeWSOptions% %YoutubeWSProfile%`.
 - Запуск/остановка `winws2.exe` без консоли, лог в `%APPDATA%\Prosvet\logs\engine.log`,
   контроль завершения, автоперезапуск при смене стратегии / Game Filter.
-- Щит совместимости: 14 встроенных лаунчеров/игр + эвристика по папкам игр + ручные
+- Щит совместимости: 9 встроенных лаунчеров + эвристика по папкам игр + ручные
   приложения; при запущенной игре compat-обход встаёт на паузу и возобновляется после выхода.
   Лаунчеры в трее (Steam, Epic…) паузу не вызывают.
 - Обнаружение и автостоп старой службы `zapret` (Flowseal) + осиротевших `winws2.exe`.
-- Автопилот: последовательный замер всех стратегий (6 целей, TLS), выбор лучшей, прогресс.
-- Проверка: 9 сервисов (TLS-рукопожатие, общий дедлайн), чек-лист, журнал.
+- Автопилот: последовательный замер всех стратегий (5 целей, TLS), выбор лучшей, прогресс.
+- Проверка: 20 сервисов (TLS-рукопожатие, общий дедлайн), чек-лист, журнал.
 - Списки: статистика, обновление из Flowseal (5 файлов), пользовательские файлы, свои домены.
 - Telegram-прокси: встроенное ядро `tg-ws-proxy-rs` (MIT), MTProto → WebSocket через Cloudflare; свой домен
   Cloudflare (`kws1`–`kws5`) или Worker; ссылка `tg://proxy?...` и кнопка «Подключить Telegram».
 - UI: 7 экранов, тёмная/светлая/системная тема, компактный режим, модалки, тосты.
-- CLI `Prosvet-cli.exe`: parse/args/try/stats/update/add/shields/procs/probe/autostart.
+- CLI `Prosvet-cli.exe`: parse/args/try/stats/update/add/shields/procs/probe/doh/hosts/tg-check/diag/appupdate/warp-reg/sniff/intercept/autostart.
 
 ## Дальше (M2+)
 

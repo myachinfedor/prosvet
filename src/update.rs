@@ -349,36 +349,69 @@ pub fn spawn_apply(data_dir: &Path, pid: u32, start_bypass: bool) -> Result<(), 
     ));
     ps.push_str("Start-Sleep -Milliseconds 500\n");
     ps.push_str(&format!(
-        "$target = '{}'\n$workdir = '{}'\n",
+        "$target = '{}'\n$workdir = '{}'\n$exeNew = '{}'\n$cliNew = '{}'\n$expectedVersion = '{}'\n$manifestUrl = '{}'\n",
         ps_escape(&exe_target.display().to_string()),
-        ps_escape(&workdir)
+        ps_escape(&workdir),
+        ps_escape(&exe_new.display().to_string()),
+        ps_escape(&cli_new.display().to_string()),
+        ps_escape(st.version.trim()),
+        ps_escape(DEFAULT_UPDATE_URL),
     ));
+    // Защита от подмены локальных файлов в %APPDATA%: перед применением
+    // заново получаем манифест по HTTPS, проверяем версию/URL/хэши и, если
+    // локальный .new не совпал по SHA-256, перекачиваем файл с GitHub.
+    ps.push_str("[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n");
+    ps.push_str("$verified = $false\n");
+    ps.push_str("try {\n");
+    ps.push_str("  $m = Invoke-RestMethod -Uri $manifestUrl -UseBasicParsing -TimeoutSec 25 -ErrorAction Stop\n");
+    ps.push_str("  $urlRe = '^https://github\\.com/myachinfedor/prosvet/releases/download/'\n");
+    ps.push_str("  $good = ($m.version -eq $expectedVersion) -and ($m.url -is [string]) -and ($m.url -match $urlRe) -and ($m.sha256 -is [string]) -and ($m.sha256 -match '^[0-9a-fA-F]{64}$')\n");
+    ps.push_str("  $needCli = [bool]$m.url_cli\n");
+    ps.push_str("  if ($needCli) { $good = $good -and ($m.url_cli -match $urlRe) -and ($m.sha256_cli -is [string]) -and ($m.sha256_cli -match '^[0-9a-fA-F]{64}$') }\n");
+    ps.push_str("  if ($good) {\n");
+    ps.push_str("    function Get-Verified([string]$local, [string]$url, [string]$sha) {\n");
+    ps.push_str("      if ((Test-Path -LiteralPath $local) -and ((Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash.ToLower() -eq $sha.ToLower())) { return $true }\n");
+    ps.push_str("      $tmp = $local + '.dl'\n");
+    ps.push_str("      try {\n");
+    ps.push_str("        Log ('redownloading ' + $url)\n");
+    ps.push_str("        Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -TimeoutSec 180 -ErrorAction Stop\n");
+    ps.push_str("        if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLower() -ne $sha.ToLower()) { Log 'hash mismatch after download'; Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; return $false }\n");
+    ps.push_str("        Move-Item -LiteralPath $tmp -Destination $local -Force\n");
+    ps.push_str("        return $true\n");
+    ps.push_str("      } catch { Log ('download failed: ' + $_.Exception.Message); Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; return $false }\n");
+    ps.push_str("    }\n");
+    ps.push_str("    $eok2 = Get-Verified $exeNew $m.url $m.sha256\n");
+    ps.push_str("    $cok2 = $true\n");
+    ps.push_str("    if ($needCli) { $cok2 = Get-Verified $cliNew $m.url_cli $m.sha256_cli }\n");
+    ps.push_str("    $verified = $eok2 -and $cok2\n");
+    ps.push_str("    Log ('manifest verified=' + $verified + ' version=' + $m.version)\n");
+    ps.push_str("  } else { Log 'manifest rejected (version/url/hash mismatch)' }\n");
+    ps.push_str("} catch { Log ('manifest fetch failed: ' + $_.Exception.Message) }\n");
     if st.cli_present {
         ps.push_str(&format!(
-            "$cliTarget = '{}'\n$cliNew = '{}'\n$cliBak = $cliTarget + '.bak'\n",
+            "$cliTarget = '{}'\n$cliBak = $cliTarget + '.bak'\n",
             ps_escape(&cli_target.display().to_string()),
-            ps_escape(&cli_new.display().to_string())
         ));
-        ps.push_str("if (Test-Path -LiteralPath $cliTarget) { Copy-Item -LiteralPath $cliTarget -Destination $cliBak -Force -ErrorAction SilentlyContinue }\n");
-        ps.push_str("$clok = $false\n");
-        ps.push_str("for ($i = 0; $i -lt 30 -and -not $clok; $i++) { try { Copy-Item -LiteralPath $cliNew -Destination $cliTarget -Force -ErrorAction Stop; $clok = $true } catch { Start-Sleep -Milliseconds 300 } }\n");
-        ps.push_str("Log ('cli copied=' + $clok)\n");
-    } else {
-        ps.push_str("$clok = $true\n");
     }
-    ps.push_str("$ok = $false\n");
-    ps.push_str("if ($clok) {\n");
-    ps.push_str(&format!(
-        "  for ($i = 0; $i -lt 30 -and -not $ok; $i++) {{ try {{ Copy-Item -LiteralPath '{}' -Destination $target -Force -ErrorAction Stop; $ok = $true }} catch {{ Start-Sleep -Milliseconds 300 }} }}\n",
-        ps_escape(&exe_new.display().to_string())
-    ));
+    ps.push_str("$clok = $false\n$ok = $false\n");
+    ps.push_str("if ($verified) {\n");
+    if st.cli_present {
+        ps.push_str("  if (Test-Path -LiteralPath $cliTarget) { Copy-Item -LiteralPath $cliTarget -Destination $cliBak -Force -ErrorAction SilentlyContinue }\n");
+        ps.push_str("  for ($i = 0; $i -lt 30 -and -not $clok; $i++) { try { Copy-Item -LiteralPath $cliNew -Destination $cliTarget -Force -ErrorAction Stop; $clok = $true } catch { Start-Sleep -Milliseconds 300 } }\n");
+        ps.push_str("  Log ('cli copied=' + $clok)\n");
+    } else {
+        ps.push_str("  $clok = $true\n");
+    }
+    ps.push_str("  if ($clok) {\n");
+    ps.push_str("    for ($i = 0; $i -lt 30 -and -not $ok; $i++) { try { Copy-Item -LiteralPath $exeNew -Destination $target -Force -ErrorAction Stop; $ok = $true } catch { Start-Sleep -Milliseconds 300 } }\n");
+    ps.push_str("  }\n");
+    if st.cli_present {
+        ps.push_str("  if (-not $ok -and $clok -and (Test-Path -LiteralPath $cliBak)) { Copy-Item -LiteralPath $cliBak -Destination $cliTarget -Force -ErrorAction SilentlyContinue; Log 'cli restored' }\n");
+    }
     ps.push_str("}\n");
     ps.push_str("Log ('exe copied=' + $ok)\n");
-    if st.cli_present {
-        ps.push_str("if (-not $ok -and $clok -and (Test-Path -LiteralPath $cliBak)) { Copy-Item -LiteralPath $cliBak -Destination $cliTarget -Force -ErrorAction SilentlyContinue; Log 'cli restored' }\n");
-    }
     // Перезапускаем приложение в любом случае: при успехе — новую версию,
-    // при ошибке копирования — существующую (чтобы Просвет не «исчез»).
+    // при ошибке — существующую (чтобы Просвет не «исчез»).
     ps.push_str(&format!(
         "Start-Process -FilePath $target -WorkingDirectory $workdir{}\n",
         args_ps

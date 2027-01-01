@@ -85,12 +85,40 @@ mod w32 {
             wparam: usize,
             lparam: isize,
         ) -> isize;
+        pub fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
     }
     pub const SW_HIDE: i32 = 0;
     pub const SW_SHOW: i32 = 5;
     pub const SW_RESTORE: i32 = 9;
     pub const GWLP_WNDPROC: i32 = -4;
     pub const WM_CLOSE: u32 = 0x0010;
+    pub const WM_HOTKEY: u32 = 0x0312;
+    pub const HOTKEY_ID: i32 = 0x5001;
+    pub const MOD_ALT: u32 = 0x0001;
+    pub const MOD_CONTROL: u32 = 0x0002;
+    pub const MOD_NOREPEAT: u32 = 0x4000;
+    pub const VK_P: u32 = 0x50;
+}
+
+/// Переключить обход по глобальной горячей клавише (Ctrl+Alt+P).
+fn hotkey_toggle(ctrl: &BackendControl) {
+    if ctrl.is_active() {
+        ctrl.stop();
+    } else if ctrl.is_elevated() {
+        ctrl.start();
+    } else {
+        match crate::procs::relaunch_elevated(&crate::procs::elevated_relaunch_args()) {
+            Ok(()) => {
+                ctrl.shutdown_and_wait(Duration::from_secs(5));
+                std::process::exit(0);
+            }
+            Err(e) => ctrl.push_event(
+                3,
+                crate::i18n::t("Нужны права администратора"),
+                &format!("{}", e),
+            ),
+        }
+    }
 }
 
 /// Обновлять политику закрытия окна (вызывается из App::update каждый кадр).
@@ -105,6 +133,15 @@ unsafe extern "system" fn close_subclass_proc(
     wparam: usize,
     lparam: isize,
 ) -> isize {
+    if msg == w32::WM_HOTKEY && wparam == w32::HOTKEY_ID as usize {
+        // Горячая клавиша приходит сообщением (короткие нажатия не теряются,
+        // в отличие от опроса GetAsyncKeyState раз в кадр).
+        if let Some((ctrl, _)) = QUIT_INFO.get() {
+            let ctrl = ctrl.clone();
+            std::thread::spawn(move || hotkey_toggle(&ctrl));
+        }
+        return 0;
+    }
     if msg == w32::WM_CLOSE {
         if CLOSE_TO_TRAY.load(Ordering::Relaxed) {
             // Прячем окно в трей напрямую, не полагаясь на egui close_requested.
@@ -151,7 +188,15 @@ pub fn install_close_handler(hwnd: isize) {
         if prev == 0 {
             OLD_WNDPROC.store(0, Ordering::SeqCst);
             INSTALLED_HWND.store(0, Ordering::SeqCst);
+            return;
         }
+        // Ctrl+Alt+P: глобальная горячая клавиша через WM_HOTKEY.
+        let _ = w32::RegisterHotKey(
+            hwnd,
+            w32::HOTKEY_ID,
+            w32::MOD_CONTROL | w32::MOD_ALT | w32::MOD_NOREPEAT,
+            w32::VK_P,
+        );
     }
 }
 
@@ -217,7 +262,7 @@ pub fn init_service(ctrl: BackendControl, ctx: eframe::egui::Context, hwnd: isiz
                     } else if ctrl.is_elevated() {
                         ctrl.start();
                     } else {
-                        match crate::procs::relaunch_elevated(&["--elevated", "--start"]) {
+                        match crate::procs::relaunch_elevated(&crate::procs::elevated_relaunch_args()) {
                             Ok(()) => {
                                 ctrl.shutdown_and_wait(Duration::from_secs(3));
                                 std::process::exit(0);

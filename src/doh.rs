@@ -522,36 +522,40 @@ pub fn remember_meta_canon(host: &str, canonical: &str) {
     }
 }
 
-/// Проверить/перепроверить edge-IP по ключу (canonical-цели).
-fn cached_edge_for_key(g: &mut MetaCache, key: &str, host: &str) -> Option<Ipv4Addr> {
-    let edge = *g.edges.get(key)?;
+/// Последний рабочий edge-IP для домена Meta (по canonical-цели). Свежий
+/// (<15 мин) возвращается без сетевых проверок; более старый перепроверяется
+/// TLS-рукопожатием; недоступный/старше суток — удаляется.
+/// Сетевую проверку выполняем БЕЗ удержания глобального мьютекса кэша,
+/// чтобы не блокировать остальные DNS-потоки на время TLS-рукопожатия.
+pub fn cached_meta_edge(host: &str) -> Option<Ipv4Addr> {
+    let key = norm_host(host);
+    let (canon, edge) = {
+        let g = meta_cache_state().lock().ok()?;
+        let canon = g.canon.get(&key).cloned().unwrap_or_else(|| key.clone());
+        let Some(edge) = g.edges.get(&canon).copied() else {
+            return None;
+        };
+        (canon, edge)
+    };
     let age = edge.at.elapsed();
     if age <= Duration::from_secs(EDGE_FRESH_SECS) {
         return Some(edge.ip);
     }
     if age <= Duration::from_secs(EDGE_MAX_AGE_SECS) && tls_reachable(host, edge.ip, 1200) {
-        let now = Instant::now();
-        if let Some(e) = g.edges.get_mut(key) {
-            e.at = now;
-            e.unix = crate::util::now_unix();
+        if let Ok(mut g) = meta_cache_state().lock() {
+            if let Some(e) = g.edges.get_mut(&canon) {
+                e.at = Instant::now();
+                e.unix = crate::util::now_unix();
+            }
+            save_meta_locked(&g);
         }
-        let ip = edge.ip;
-        save_meta_locked(g);
-        return Some(ip);
+        return Some(edge.ip);
     }
-    g.edges.remove(key);
-    save_meta_locked(g);
+    if let Ok(mut g) = meta_cache_state().lock() {
+        g.edges.remove(&canon);
+        save_meta_locked(&g);
+    }
     None
-}
-
-/// Последний рабочий edge-IP для домена Meta (по canonical-цели). Свежий
-/// (<15 мин) возвращается без сетевых проверок; более старый перепроверяется
-/// TLS-рукопожатием; недоступный/старше суток — удаляется.
-pub fn cached_meta_edge(host: &str) -> Option<Ipv4Addr> {
-    let key = norm_host(host);
-    let mut g = meta_cache_state().lock().ok()?;
-    let canon = g.canon.get(&key).cloned().unwrap_or_else(|| key.clone());
-    cached_edge_for_key(&mut g, &canon, host)
 }
 
 /// Запомнить рабочий edge-IP для домена Meta (под canonical-целью хоста).

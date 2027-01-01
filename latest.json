@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.12",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.12/Prosvet.exe",
-    "sha256":  "0de325d8a8e7f8f8606a701667331d37f0e13ac73b88248419a66e47444edebe",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.12/Prosvet-cli.exe",
-    "sha256_cli":  "07a7621d1a3b7b021e1bcc59b1df6e6a6584ebbd71b485222412ca7f1527f810",
-    "notes":  "Prosvet 1.0.12: bug fixes after full audit (autopilot config persistence, DNS watchdog, WinDivert reader thread, WARP fail-open/overflow, hosts/config/update hardening, UI/i18n, DNS proxy)"
+    "version":  "1.0.13",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.13/Prosvet.exe",
+    "sha256":  "cea7405ff5a0bc755511bb569099df6a9023c0baef2f592e60da844936f6d84d",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.13/Prosvet-cli.exe",
+    "sha256_cli":  "05735e41e61921c33cb68611a45c877eacec8250df95ecf26d740adcd3b67028",
+    "notes":  "Prosvet 1.0.13: secure update apply (HTTPS manifest/hash re-verification + redownload), background startup DoH, tray retry, WM_HOTKEY Ctrl+Alt+P, preserved launch args, misc fixes"
 }
