@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.9",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.9/Prosvet.exe",
-    "sha256":  "57340cc60ba752f56497d6bbcad7184fa5a0722464ba0b61e97b7862aec3efbc",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.9/Prosvet-cli.exe",
-    "sha256_cli":  "6efb30978a0ec985c9f73ab4a52872e9c159fa0ea64d045ad164b4d36e1802cb",
-    "notes":  "Prosvet 1.0.9: fixed window close (X) button via native Win32 handler"
+    "version":  "1.0.10",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.10/Prosvet.exe",
+    "sha256":  "ef00ce8bb0f3618731660fe256af09513d6d68859839bdef101b091d3e9b6417",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.10/Prosvet-cli.exe",
+    "sha256_cli":  "b1ce5a980da4d67c13d3bc30afe5f5c8eb8a40f598205bb01aefc1e4664fdc79",
+    "notes":  "Prosvet 1.0.10: WARP NAT replies by local port, broader EA/EAC/EOS matching, warp_tunnel.log in diagnostics"
 }

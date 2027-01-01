@@ -204,6 +204,7 @@ pub fn is_target_process(info: &ProcInfo) -> bool {
                 | "eosoverlayhost.exe"
         )
         || exe.starts_with("easyanticheat")
+        || exe.starts_with("eaanticheat")
     {
         return true;
     }
@@ -215,6 +216,8 @@ pub fn is_target_process(info: &ProcInfo) -> bool {
             || l.contains("\\ea games\\")
             || l.contains("\\easyanticheat")
             || l.contains("\\eaanticheat")
+            || l.contains("\\ea anticheat")
+            || l.contains("\\common files\\ea")
             || l.contains("\\eadesktop\\")
             || l.contains("\\origin\\")
             || l.contains("\\epic games\\")
@@ -227,12 +230,12 @@ pub fn is_target_process(info: &ProcInfo) -> bool {
     false
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct NatKey {
-    proto: u8,
-    local_port: u16,
-    remote_ip: Ipv4Addr,
-    remote_port: u16,
+/// NAT-таблица по (протокол, локальный порт): для возврата входящего пакета
+/// из WARP достаточно восстановить локальный IP. Ответы игровых/матчмейкинг
+/// серверов могут приходить с другого IP/порта, чем исходящий пакет, поэтому
+/// привязка к remote-паре ломала бы UDP-ответы.
+fn nat_key(proto: u8, local_port: u16) -> u32 {
+    ((proto as u32) << 16) | local_port as u32
 }
 
 struct NatEntry {
@@ -358,7 +361,7 @@ pub struct WarpTunnel {
     endpoint_ip: IpAddr,
     reserved: [u8; 3],
     warp_ip: Ipv4Addr,
-    nat: HashMap<NatKey, NatEntry>,
+    nat: HashMap<u32, NatEntry>,
     wg_buf: Vec<u8>,
     udp_buf: Vec<u8>,
     ready: bool,
@@ -375,6 +378,11 @@ pub struct WarpTunnel {
     parent_pid: Option<u32>,
     pub tunneled_packets: u64,
     pub inbound_packets: u64,
+    tcp_out: u64,
+    udp_out: u64,
+    tcp_in: u64,
+    udp_in: u64,
+    in_dropped: u64,
 }
 
 impl WarpTunnel {
@@ -446,6 +454,11 @@ impl WarpTunnel {
                 parent_pid,
                 tunneled_packets: 0,
                 inbound_packets: 0,
+                tcp_out: 0,
+                udp_out: 0,
+                tcp_in: 0,
+                udp_in: 0,
+                in_dropped: 0,
             },
             filter,
         ))
@@ -491,13 +504,9 @@ impl WarpTunnel {
         let Some((sport, dport)) = ports else {
             return false;
         };
+        let _ = dport;
         self.nat.insert(
-            NatKey {
-                proto,
-                local_port: sport,
-                remote_ip: dst_ip,
-                remote_port: dport,
-            },
+            nat_key(proto, sport),
             NatEntry {
                 local_ip: src_ip,
                 seen: Instant::now(),
@@ -523,11 +532,21 @@ impl WarpTunnel {
             TunnResult::WriteToNetwork(data) => {
                 send_wg(&self.outer, self.endpoint, data, self.reserved);
                 self.tunneled_packets += 1;
+                if proto == 6 {
+                    self.tcp_out += 1;
+                } else {
+                    self.udp_out += 1;
+                }
                 true
             }
             TunnResult::Done => {
                 // пакет поставлен в очередь до завершения handshake
                 self.tunneled_packets += 1;
+                if proto == 6 {
+                    self.tcp_out += 1;
+                } else {
+                    self.udp_out += 1;
+                }
                 true
             }
             TunnResult::Err(e) => {
@@ -569,7 +588,16 @@ impl WarpTunnel {
                 TunnResult::WriteToTunnelV4(inner, _) => {
                     self.ready = true;
                     self.inbound_packets += 1;
-                    inject_inbound(inner, handle, &mut self.nat, self.warp_ip);
+                    let proto = inner.get(9).copied().unwrap_or(0);
+                    if inject_inbound(inner, handle, &mut self.nat, self.warp_ip) {
+                        if proto == 6 {
+                            self.tcp_in += 1;
+                        } else {
+                            self.udp_in += 1;
+                        }
+                    } else {
+                        self.in_dropped += 1;
+                    }
                 }
                 TunnResult::WriteToTunnelV6(_, _) => {
                     self.ready = true;
@@ -598,7 +626,16 @@ impl WarpTunnel {
                         }
                         TunnResult::WriteToTunnelV4(inner, _) => {
                             self.inbound_packets += 1;
-                            inject_inbound(inner, handle, &mut self.nat, self.warp_ip);
+                            let proto = inner.get(9).copied().unwrap_or(0);
+                            if inject_inbound(inner, handle, &mut self.nat, self.warp_ip) {
+                                if proto == 6 {
+                                    self.tcp_in += 1;
+                                } else {
+                                    self.udp_in += 1;
+                                }
+                            } else {
+                                self.in_dropped += 1;
+                            }
                         }
                         TunnResult::Done | TunnResult::Err(_) => break,
                         TunnResult::WriteToTunnelV6(_, _) => {}
@@ -651,9 +688,12 @@ impl WarpTunnel {
         if self.last_stats.elapsed() >= Duration::from_secs(10) {
             self.last_stats = now;
             println!(
-                "warp-tunnel: stats tunneled={} inbound={} ready={} fail_open={} nat={}",
-                self.tunneled_packets,
-                self.inbound_packets,
+                "warp-tunnel: stats out(tcp={},udp={}) in(tcp={},udp={}) in_drop={} ready={} fail_open={} nat={}",
+                self.tcp_out,
+                self.udp_out,
+                self.tcp_in,
+                self.udp_in,
+                self.in_dropped,
                 self.ready,
                 self.fail_open,
                 self.nat.len()
@@ -679,46 +719,39 @@ impl WarpTunnel {
 fn inject_inbound(
     inner: &mut [u8],
     handle: &Handle,
-    nat: &mut HashMap<NatKey, NatEntry>,
+    nat: &mut HashMap<u32, NatEntry>,
     warp_ip: Ipv4Addr,
-) {
+) -> bool {
     if inner.len() < 20 || (inner[0] >> 4) != 4 {
-        return;
+        return false;
     }
     let total = read_u16(inner, 2) as usize;
     if total < 20 || total > inner.len() {
-        return;
+        return false;
     }
     let pkt = &mut inner[..total];
     let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
     if dst_ip != warp_ip {
-        return;
+        return false;
     }
     let proto = pkt[9];
     if proto != 6 && proto != 17 {
-        return;
+        return false;
     }
     let ihl = ((pkt[0] & 0x0f) as usize) * 4;
     if ihl < 20 || ihl > total {
-        return;
+        return false;
     }
-    let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
     let ports = if proto == 6 {
         tcp_ports(pkt, ihl)
     } else {
         udp_ports(pkt, ihl)
     };
-    let Some((remote_port, local_port)) = ports else {
-        return;
+    let Some((_remote_port, local_port)) = ports else {
+        return false;
     };
-    let key = NatKey {
-        proto,
-        local_port,
-        remote_ip: src_ip,
-        remote_port,
-    };
-    let Some(entry) = nat.get(&key) else {
-        return;
+    let Some(entry) = nat.get(&nat_key(proto, local_port)) else {
+        return false;
     };
     let local_ip = entry.local_ip;
     pkt[16..20].copy_from_slice(&local_ip.octets());
@@ -729,8 +762,9 @@ fn inject_inbound(
         }
     }
     if recompute_checksums(pkt).is_some() {
-        let _ = handle.send_inbound(pkt);
+        return handle.send_inbound(pkt).is_ok();
     }
+    false
 }
 
 #[cfg(test)]

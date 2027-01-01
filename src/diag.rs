@@ -128,6 +128,27 @@ fn write_tail(dst: &Path, src: &Path, max_bytes: u64) {
     let _ = std::fs::write(dst, data);
 }
 
+/// Вытащить из всего engine.log строки встроенного WARP (и начала сессий),
+/// чтобы они не терялись, даже если хвост 1.5 МБ занят обычными progress-логами.
+fn write_warp_lines(dst: &Path, src: &Path) {
+    let Ok(data) = std::fs::read(src) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&data);
+    let mut out = String::new();
+    for line in text.lines() {
+        let l = line.trim_end();
+        if l.contains("warp-tunnel") || l.starts_with("intercept:") {
+            out.push_str(l);
+            out.push('\n');
+            if out.len() > 2_000_000 {
+                break;
+            }
+        }
+    }
+    let _ = std::fs::write(dst, out);
+}
+
 fn sanitized_config(cfg: &Config) -> Config {
     let mut c = cfg.clone();
     if !c.tg_proxy_secret.trim().is_empty() {
@@ -213,6 +234,7 @@ pub fn collect(paths: &Paths, input: &DiagInput) -> Result<String, String> {
         &paths.logs().join("engine.log"),
         1_500_000,
     );
+    write_warp_lines(&dir.join("warp_tunnel.log"), &paths.logs().join("engine.log"));
     write_tail(
         &dir.join("tg_proxy.log"),
         &paths.logs().join("tg_proxy.log"),
