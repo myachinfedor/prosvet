@@ -214,6 +214,7 @@ impl App {
             hwnd,
             app.backend.paths.data_dir.clone(),
         );
+        tray::install_close_handler(hwnd);
         app.tray = tray::Tray::new();
         if let Ok(t) = std::env::var("PROSVET_TAB") {
             app.tab = match t.as_str() {
@@ -824,6 +825,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.snap = self.backend.snapshot();
         self.cfg = self.backend.config();
+        tray::set_close_policy(self.cfg.close_to_tray && self.tray.is_some());
         if self.cfg.lang != self.lang_used {
             self.lang_used = self.cfg.lang.clone();
             crate::i18n::set_english(self.cfg.lang == "en");

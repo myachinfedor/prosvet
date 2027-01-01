@@ -3,6 +3,7 @@
 
 use crate::backend::BackendControl;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -38,6 +39,12 @@ impl TrayAction {
 static SERVICE_TX: OnceLock<Mutex<mpsc::Sender<TrayAction>>> = OnceLock::new();
 /// Очередь действий, которым нужен контекст UI (вкладка/окно).
 static UI_QUEUE: OnceLock<Mutex<Vec<TrayAction>>> = OnceLock::new();
+/// Политика кнопки X: true — скрыть в трей, false — выйти из приложения.
+static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
+static OLD_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static INSTALLED_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Backend/каталог данных для корректного выхода по X (когда прятаться не нужно).
+static QUIT_INFO: OnceLock<(BackendControl, PathBuf)> = OnceLock::new();
 
 fn send_service(a: TrayAction) {
     if let Some(m) = SERVICE_TX.get() {
@@ -69,9 +76,83 @@ mod w32 {
         pub fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
         pub fn SetForegroundWindow(hwnd: isize) -> i32;
         pub fn IsIconic(hwnd: isize) -> i32;
+        pub fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        pub fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+        pub fn CallWindowProcW(
+            prev: isize,
+            hwnd: isize,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
     }
+    pub const SW_HIDE: i32 = 0;
     pub const SW_SHOW: i32 = 5;
     pub const SW_RESTORE: i32 = 9;
+    pub const GWLP_WNDPROC: i32 = -4;
+    pub const WM_CLOSE: u32 = 0x0010;
+}
+
+/// Обновлять политику закрытия окна (вызывается из App::update каждый кадр).
+pub fn set_close_policy(close_to_tray: bool) {
+    CLOSE_TO_TRAY.store(close_to_tray, Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn close_subclass_proc(
+    hwnd: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if msg == w32::WM_CLOSE {
+        if CLOSE_TO_TRAY.load(Ordering::Relaxed) {
+            // Прячем окно в трей напрямую, не полагаясь на egui close_requested.
+            w32::ShowWindow(hwnd, w32::SW_HIDE);
+            return 0;
+        }
+        // Выход из приложения: скрываем окно и завершаемся в фоне (как трей-«Выход»).
+        w32::ShowWindow(hwnd, w32::SW_HIDE);
+        if let Some((ctrl, dir)) = QUIT_INFO.get() {
+            let ctrl = ctrl.clone();
+            let dir = dir.clone();
+            std::thread::spawn(move || quit_now(&ctrl, &dir));
+        }
+        return 0;
+    }
+    let old = OLD_WNDPROC.load(Ordering::Relaxed);
+    if old != 0 {
+        w32::CallWindowProcW(old, hwnd, msg, wparam, lparam)
+    } else {
+        0
+    }
+}
+
+/// Подменить оконную процедуру главного окна, чтобы кнопка X (WM_CLOSE)
+/// работала всегда, даже если цикл egui не обрабатывает close_requested.
+pub fn install_close_handler(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    if INSTALLED_HWND.swap(hwnd, Ordering::SeqCst) == hwnd {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        let old = w32::GetWindowLongPtrW(hwnd, w32::GWLP_WNDPROC);
+        if old == 0 {
+            INSTALLED_HWND.store(0, Ordering::SeqCst);
+            return;
+        }
+        OLD_WNDPROC.store(old, Ordering::SeqCst);
+        let new_proc: unsafe extern "system" fn(isize, u32, usize, isize) -> isize =
+            close_subclass_proc;
+        let prev = w32::SetWindowLongPtrW(hwnd, w32::GWLP_WNDPROC, new_proc as isize);
+        if prev == 0 {
+            OLD_WNDPROC.store(0, Ordering::SeqCst);
+            INSTALLED_HWND.store(0, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Показать/восстановить главное окно напрямую через Win32: egui-команды
@@ -114,6 +195,7 @@ pub fn init_service(ctrl: BackendControl, ctx: eframe::egui::Context, hwnd: isiz
     if SERVICE_TX.set(Mutex::new(tx)).is_err() {
         return;
     }
+    let _ = QUIT_INFO.set((ctrl.clone(), data_dir.clone()));
     std::thread::spawn(move || {
         while let Ok(act) = rx.recv() {
             match act {

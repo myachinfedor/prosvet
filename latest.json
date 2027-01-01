@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.8",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.8/Prosvet.exe",
-    "sha256":  "1e2f12a348a152b46d17ad01ad24020b935b81bd26dd61c961d9b4b7eae046e1",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.8/Prosvet-cli.exe",
-    "sha256_cli":  "ccb6d2e407487709ce8054fdf7687d395086b08297c107c28b5ab1a9a61ef725",
-    "notes":  "Prosvet 1.0.8: built-in WARP no longer fails open while idle in menu; tunnel logs kept across restarts; broader Apex/EA/EAC/EOS process matching"
+    "version":  "1.0.9",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.9/Prosvet.exe",
+    "sha256":  "57340cc60ba752f56497d6bbcad7184fa5a0722464ba0b61e97b7862aec3efbc",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.9/Prosvet-cli.exe",
+    "sha256_cli":  "6efb30978a0ec985c9f73ab4a52872e9c159fa0ea64d045ad164b4d36e1802cb",
+    "notes":  "Prosvet 1.0.9: fixed window close (X) button via native Win32 handler"
 }
