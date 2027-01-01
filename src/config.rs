@@ -43,9 +43,13 @@ pub struct Config {
     /// HTTP/2-мультиплексирование медиа через Cloudflare /api
     pub tg_proxy_h2: bool,
     /// Cloudflare-туннель через обычный ws:// (порт 80) без TLS — аналог
-    /// `no_secure` в Flowseal/tg-ws-proxy. Нужен, когда провайдер режет TLS
-    /// к CF-доменам (kws*.co.uk) по SNI; MTProto при этом остаётся зашифрован.
+    /// `no_secure` в Flowseal/tg-ws-proxy. Используется только при
+    /// `tg_proxy_auto_transport = false`.
     pub tg_proxy_cf_plain: bool,
+    /// Автоподбор транспорта Telegram-прокси: проверить доступность
+    /// Cloudflare-доменов по TLS (443) и plain HTTP (80) и выбрать рабочий
+    /// транспорт; TLS используется с авто-фолбэком на порт 80 при таймауте.
+    pub tg_proxy_auto_transport: bool,
     /// "ru" | "en" — язык интерфейса
     pub lang: String,
     /// "dark" | "light" | "system"
@@ -101,6 +105,7 @@ impl Default for Config {
             tg_proxy_default_domains: true,
             tg_proxy_h2: true,
             tg_proxy_cf_plain: true,
+            tg_proxy_auto_transport: true,
             lang: "ru".into(),
             theme: "dark".into(),
             compact: false,
