@@ -88,6 +88,10 @@ pub struct TgProxy {
     probe_rx: Option<std::sync::mpsc::Receiver<(CfTransport, bool)>>,
     /// повторный автоподбор, если первый ничего не подтвердил
     reprobe_at: Option<Instant>,
+    /// время последней пробы транспорта (для периодической перепроверки)
+    last_probe: Option<Instant>,
+    /// backoff перед перезапуском после неожиданного завершения потока
+    restart_at: Option<Instant>,
 }
 
 impl TgProxy {
@@ -107,6 +111,19 @@ impl TgProxy {
         let mut cfg = cfg_arc.lock().map(|c| c.clone()).unwrap_or_default();
         let enabled = cfg.tg_proxy;
         if enabled {
+            // Backoff после неожиданного падения потока прокси.
+            if let Some(t) = self.restart_at {
+                if Instant::now() < t {
+                    let info = self.info(enabled);
+                    if let Ok(mut s) = snap.lock() {
+                        if s.tg_proxy != info {
+                            s.tg_proxy = info;
+                        }
+                    }
+                    return;
+                }
+                self.restart_at = None;
+            }
             // Секрет генерируем один раз и сохраняем в конфиг, чтобы ссылка
             // подключения Telegram оставалась стабильной между запусками.
             if !valid_secret(&cfg.tg_proxy_secret) {
@@ -139,8 +156,22 @@ impl TgProxy {
                     CfTransport::TlsFallback
                 };
                 self.transport = Some(initial);
+                self.last_probe = Some(Instant::now());
                 self.spawn(paths, &cfg, initial);
             } else {
+                // Периодическая перепроверка транспорта (раз в 5 минут), чтобы
+                // выбранный однажды TLS/plain не «залипал» навсегда.
+                if cfg.tg_proxy_auto_transport
+                    && self.probe_rx.is_none()
+                    && self.reprobe_at.is_none()
+                    && self
+                        .last_probe
+                        .map(|t| t.elapsed() >= Duration::from_secs(300))
+                        .unwrap_or(true)
+                {
+                    self.last_probe = Some(Instant::now());
+                    self.start_probe(&paths, &cfg);
+                }
                 if cfg.tg_proxy_auto_transport {
                     let done = self
                         .probe_rx
@@ -204,6 +235,12 @@ impl TgProxy {
                 if sh.error.is_none() {
                     sh.error = Some("прокси неожиданно остановился".into());
                 }
+                drop(sh);
+                // Автоперезапуск с backoff: сбрасываем key, чтобы следующий
+                // tick после паузы заново поднял прокси.
+                self.key.clear();
+                self.probe_rx = None;
+                self.restart_at = Some(Instant::now() + Duration::from_secs(30));
             }
             }
         } else {
@@ -234,6 +271,8 @@ impl TgProxy {
         self.transport = None;
         self.probe_rx = None;
         self.reprobe_at = None;
+        self.last_probe = None;
+        self.restart_at = None;
         invalidate_transport_cache();
         let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         *sh = Shared::default();
@@ -549,6 +588,12 @@ fn probe_cf_host(host: String) -> (bool, bool) {
 /// домены публичного пула Flowseal/tg-ws-proxy (kws2.<base>).
 fn transport_probe_hosts(cfg: &Config) -> Vec<String> {
     let mut bases = split_list(&cfg.tg_proxy_cf_domains);
+    // Worker-домены — первый tier ядра: их тоже нужно проверять.
+    for w in split_list(&cfg.tg_proxy_worker_domains) {
+        if !w.trim().is_empty() && !bases.iter().any(|b| b.eq_ignore_ascii_case(&w)) {
+            bases.push(w);
+        }
+    }
     if bases.is_empty() {
         for d in [
             "pclead.co.uk",

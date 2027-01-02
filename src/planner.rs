@@ -8,7 +8,7 @@
 use crate::desync::{
     fake_from_blob, fake_udp_from_blob, hostfakesplit_packets, ipv4_tcp_multisplit, ipv4_tcp_split,
     tcp_multidisorder, tcp_segment_with_seq, udp_with_payload, with_ip_id_zero, with_tcp_md5,
-    with_tcp_seq_ack, with_ttl, FoolingOpts,
+    with_tcp_seq_ack, with_tcp_ts_up, with_ttl, FoolingOpts,
 };
 use crate::native_strategy::{FoolingSpec, LuaAction, NativeStrategy, PayloadKind};
 use crate::flow::{Action, FlowKey, FlowTable, Profile};
@@ -682,7 +682,13 @@ fn apply_action_fooling(mut p: Vec<u8>, f: &FoolingSpec, opts: &PlanOpts) -> Vec
         tcp_ts_delta: f.tcp_ts,
         ip_id_zero: f.ip_id_zero,
     };
-    fo.apply(&p)
+    let mut out = fo.apply(&p);
+    if f.ts_up {
+        if let Some(x) = with_tcp_ts_up(&out) {
+            out = x;
+        }
+    }
+    out
 }
 
 /// Стратегия для группы сервисов: override из `group_strategies` или основная.
@@ -1006,7 +1012,7 @@ fn exec_actions(
                     tcp_ts_delta: fooling.tcp_ts,
                     ip_id_zero: fooling.ip_id_zero,
                 };
-                let hf = hostfakesplit_packets(
+                let mut hf = hostfakesplit_packets(
                     pkt,
                     (h_start, h_end),
                     host,
@@ -1015,6 +1021,12 @@ fn exec_actions(
                     &fo,
                     &mut rng,
                 );
+                if fooling.ts_up {
+                    hf = hf
+                        .into_iter()
+                        .filter_map(|p| with_tcp_ts_up(&p))
+                        .collect();
+                }
                 if !hf.is_empty() {
                     current = Some(hf);
                 }

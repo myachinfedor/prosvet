@@ -63,7 +63,13 @@ fn run_capture(program: &str, args: &[&str]) -> String {
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
-            Err(_) => break,
+            Err(_) => {
+                // Не оставлять живой процесс с открытыми пайпами: иначе
+                // join() потоков чтения может зависнуть навсегда.
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
         }
     }
     let out = t_out.join().unwrap_or_default();
@@ -218,39 +224,65 @@ fn write_warp_lines(dst: &Path, src: &Path) {
 
 /// Убрать из текста секреты Telegram-прокси и ссылки подключения
 /// (`tg://proxy?...secret=...`, `Secret: ...`).
+fn mask_all_markers(s: &str, marker: &str, stop: impl Fn(char) -> bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    for _ in 0..64 {
+        let lower = rest.to_ascii_lowercase();
+        let Some(pos) = lower.find(marker) else {
+            out.push_str(rest);
+            return out;
+        };
+        let after = pos + marker.len();
+        out.push_str(&rest[..after]);
+        let tail = &rest[after..];
+        let is_colon = marker.ends_with(':');
+        let ws_len: usize = if is_colon {
+            tail.char_indices()
+                .take_while(|(_, c)| *c == ' ' || *c == '\t')
+                .map(|(i, c)| i + c.len_utf8())
+                .last()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if is_colon {
+            out.push_str(&tail[..ws_len]);
+        }
+        let val = &tail[ws_len..];
+        if val.starts_with("***") {
+            out.push_str("***");
+            rest = &val[3..];
+            continue;
+        }
+        let end = val
+            .char_indices()
+            .find(|(_, c)| stop(*c))
+            .map(|(i, _)| i)
+            .unwrap_or(val.len());
+        if end == 0 {
+            rest = val;
+            continue;
+        }
+        out.push_str("***");
+        rest = &val[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn sanitize_text(text: &str, secret: &str) -> String {
     let mut s = text.to_string();
     let sec = secret.trim();
     if !sec.is_empty() {
         s = s.replace(sec, "***");
     }
-    let mut out = String::with_capacity(s.len());
-    for line in s.split_inclusive('\n') {
-        let lower = line.to_ascii_lowercase();
-        if let Some(pos) = lower.find("secret=") {
-            let start = pos + "secret=".len();
-            let rest = &line[start..];
-            let end = rest
-                .find(|c: char| c == '&' || c == '#' || c.is_whitespace() || c == '"' || c == '\'')
-                .unwrap_or(rest.len());
-            if end > 0 {
-                out.push_str(&line[..start]);
-                out.push_str("***");
-                out.push_str(&rest[end..]);
-                continue;
-            }
-        }
-        if let Some(pos) = lower.find("secret:") {
-            let start = pos + "secret:".len();
-            let ws = line[start..].len() - line[start..].trim_start().len();
-            out.push_str(&line[..start + ws]);
-            out.push_str("***");
-            out.push('\n');
-            continue;
-        }
-        out.push_str(line);
-    }
-    out
+    // secret=... (ссылки tg://proxy): до &, #, пробела/кавычек.
+    let s = mask_all_markers(&s, "secret=", |c| {
+        c == '&' || c == '#' || c.is_whitespace() || c == '"' || c == '\''
+    });
+    // Secret: ... (лог ядра): только токен после двоеточия, хвост строки сохраняем.
+    mask_all_markers(&s, "secret:", |c| c.is_whitespace())
 }
 
 fn sanitized_config(cfg: &Config) -> Config {

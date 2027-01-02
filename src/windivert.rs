@@ -11,12 +11,12 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 pub const FLAG_SNIFF: u64 = 1;
 
-type OpenFn = unsafe extern "C" fn(*const i8, i32, i16, u64) -> *mut c_void;
-type RecvFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
-type SendFn = unsafe extern "C" fn(*mut c_void, *const c_void, u32, *mut u32, *const c_void) -> i32;
-type CloseFn = unsafe extern "C" fn(*mut c_void) -> i32;
-type SetParamFn = unsafe extern "C" fn(*mut c_void, i32, u64) -> i32;
-type ShutdownFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+type OpenFn = unsafe extern "system" fn(*const i8, i32, i16, u64) -> *mut c_void;
+type RecvFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
+type SendFn = unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u32, *const c_void) -> i32;
+type CloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
+type SetParamFn = unsafe extern "system" fn(*mut c_void, i32, u64) -> i32;
+type ShutdownFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
 
 /// WINDIVERT_SHUTDOWN_RECV из windivert.h (Recv=1, Send=2, Both=3).
 const SHUTDOWN_RECV: u32 = 1;

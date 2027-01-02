@@ -12,6 +12,7 @@ try {
     cargo build --release --bin prosvet --bin prosvet-cli
     if ($LASTEXITCODE -ne 0) { throw "build failed" }
     function Update-Binary([string]$src, [string]$dst) {
+        if (-not (Test-Path -LiteralPath $src)) { throw "build output missing: $src" }
         try {
             Copy-Item $src $dst -Force -ErrorAction Stop
         } catch {

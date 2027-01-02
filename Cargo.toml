@@ -1,6 +1,6 @@
 [package]
 name = "prosvet"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2021"
 description = "Prosvet — DPI bypass helper for Windows 10/11"
 license = "MIT"
@@ -31,6 +31,7 @@ windows = { version = "0.58", features = [
   "Win32_System_LibraryLoader",
   "Win32_NetworkManagement_IpHelper",
   "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 native-tls = "0.2"
 ureq = { version = "2", default-features = false, features = ["tls"] }

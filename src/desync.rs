@@ -654,6 +654,68 @@ pub fn udp_with_payload(pkt: &[u8], new_payload: &[u8]) -> Option<Vec<u8>> {
 
 /// Добавить TCP MD5 signature option (kind 19, len 18, 16 нулевых байт) в
 /// заголовок TCP (выровнено NOP,NOP; нужно ≥20 свободных байт в опциях).
+/// `tcp_ts_up`: перенести TCP timestamp option (kind=8,len=10) в начало
+/// списка опций (как в zapret). Остальные опции сохраняются, хвост добивается NOP.
+pub fn with_tcp_ts_up(pkt: &[u8]) -> Option<Vec<u8>> {
+    let info = ip_info(pkt)?;
+    if info.proto != 6 || info.total < info.l4 + 20 {
+        return None;
+    }
+    let tcp = info.l4;
+    let doff = ((pkt[tcp + 12] >> 4) as usize) * 4;
+    if doff < 20 || tcp + doff > info.total {
+        return None;
+    }
+    let opts = &pkt[tcp + 20..tcp + doff];
+    if opts.is_empty() || opts[0] == 8 {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut items: Vec<Vec<u8>> = Vec::new();
+    let mut ts: Option<Vec<u8>> = None;
+    while i < opts.len() {
+        let k = opts[i];
+        if k == 0 {
+            break;
+        }
+        if k == 1 {
+            items.push(vec![1]);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= opts.len() {
+            break;
+        }
+        let l = opts[i + 1] as usize;
+        if l < 2 || i + l > opts.len() {
+            break;
+        }
+        let raw = opts[i..i + l].to_vec();
+        if k == 8 && l == 10 && ts.is_none() {
+            ts = Some(raw);
+        } else {
+            items.push(raw);
+        }
+        i += l;
+    }
+    let ts = ts?;
+    // Оставляем место под остальные опции в пределах исходного doff.
+    let mut new_opts = Vec::with_capacity(opts.len());
+    new_opts.extend_from_slice(&ts);
+    for raw in items {
+        if new_opts.len() + raw.len() <= opts.len() {
+            new_opts.extend_from_slice(&raw);
+        }
+    }
+    while new_opts.len() < opts.len() {
+        new_opts.push(1);
+    }
+    let mut out = pkt.to_vec();
+    out[tcp + 20..tcp + doff].copy_from_slice(&new_opts);
+    recompute_checksums(&mut out)?;
+    Some(out)
+}
+
 pub fn with_tcp_md5(pkt: &[u8]) -> Option<Vec<u8>> {
     let info = ip_info(pkt)?;
     if info.proto != 6 || info.total < info.l4 + 20 {

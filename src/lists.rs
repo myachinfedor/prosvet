@@ -534,6 +534,7 @@ pub fn hosts_entries(paths: &Paths) -> Result<Vec<String>, String> {
 /// поэтому читаем байты и декодируем lossy (ASCII-записи сохраняются полностью).
 /// При ошибке чтения (кроме «файла нет») возвращаем Err — НЕ пустую строку,
 /// иначе apply/remove затрёт пользовательские записи.
+#[allow(dead_code)]
 fn read_hosts_lossy(hp: &std::path::Path) -> Result<String, String> {
     let bytes = match std::fs::read(hp) {
         Ok(b) => b,
@@ -553,29 +554,96 @@ fn read_hosts_lossy(hp: &std::path::Path) -> Result<String, String> {
     }
 }
 
+/// Найти подпоследовательность байт.
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Удалить наш блок из hosts на уровне байт (не трогая кодировку остального
+/// файла: CP1251-комментарии и записи сохраняются как есть).
+fn strip_hosts_block_bytes(bytes: &[u8]) -> Vec<u8> {
+    let begin = HOSTS_BEGIN.as_bytes();
+    let end = HOSTS_END.as_bytes();
+    let Some(i) = find_bytes(bytes, begin) else {
+        return bytes.to_vec();
+    };
+    let start = bytes[..i]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let epos = find_bytes(&bytes[i..], end).map(|p| i + p);
+    let mut e = match epos {
+        Some(p) => p + end.len(),
+        None => bytes.len(),
+    };
+    while e < bytes.len() && bytes[e] != b'\n' {
+        e += 1;
+    }
+    if e < bytes.len() {
+        e += 1;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..start]);
+    out.extend_from_slice(&bytes[e..]);
+    out
+}
+
+fn write_hosts_bytes(hp: &std::path::Path, data: &[u8], tmp_name: &str) -> Result<(), String> {
+    let dir = hp.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp = dir.join(tmp_name);
+    if std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, hp).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(hp, data)
+        .map_err(|e| format!("нет доступа к hosts (нужны права администратора): {}", e))
+}
+
 /// Применить hosts-записи Flowseal (Telegram web/API и Discord CDN) в системный hosts.
-/// Требует прав администратора.
+/// Требует прав администратора. Файл редактируется побайтно: не-UTF-8 (CP1251)
+/// содержимое hosts не перекодируется и не теряется.
 pub fn apply_hosts(paths: &Paths) -> Result<usize, String> {
     let entries = hosts_entries(paths)?;
     let hp = hosts_path();
-    let old = read_hosts_lossy(&hp)?;
-    let new = merge_hosts_block(&old, &entries.join("\n"));
-    std::fs::write(&hp, new).map_err(|e| format!("нет доступа к hosts (нужны права администратора): {}", e))?;
+    let old = match std::fs::read(&hp) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("не удалось прочитать hosts: {}", e)),
+    };
+    let mut new = strip_hosts_block_bytes(&old);
+    if !new.is_empty() && !new.ends_with(b"\n") {
+        new.push(b'\n');
+    }
+    new.extend_from_slice(HOSTS_BEGIN.as_bytes());
+    new.push(b'\n');
+    new.extend_from_slice(entries.join("\n").as_bytes());
+    new.push(b'\n');
+    new.extend_from_slice(HOSTS_END.as_bytes());
+    new.push(b'\n');
+    write_hosts_bytes(&hp, &new, "hosts.prosvet.tmp")?;
     Ok(entries.len())
 }
 
 /// Убрать наш блок из системного hosts.
 pub fn remove_hosts() -> Result<(), String> {
     let hp = hosts_path();
-    let old = read_hosts_lossy(&hp)?;
-    let new = strip_hosts_block(&old);
-    std::fs::write(&hp, new).map_err(|e| format!("нет доступа к hosts (нужны права администратора): {}", e))?;
+    let old = match std::fs::read(&hp) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("не удалось прочитать hosts: {}", e)),
+    };
+    let new = strip_hosts_block_bytes(&old);
+    write_hosts_bytes(&hp, &new, "hosts.prosvet.tmp")?;
     Ok(())
 }
 
 pub fn hosts_applied() -> bool {
-    std::fs::read_to_string(hosts_path())
-        .map(|s| s.contains(HOSTS_BEGIN))
+    std::fs::read(hosts_path())
+        .map(|b| find_bytes(&b, HOSTS_BEGIN.as_bytes()).is_some())
         .unwrap_or(false)
 }
 

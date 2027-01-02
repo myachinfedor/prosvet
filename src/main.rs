@@ -24,6 +24,26 @@ fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
     }
 }
 
+/// Показать окно уже запущенного экземпляра (повторный запуск ярлыка).
+fn show_existing_window() {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    unsafe {
+        for title in ["Просвет", "Prosvet"] {
+            let w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            if let Ok(h) = FindWindowW(None, PCWSTR(w.as_ptr())) {
+                if !h.0.is_null() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                    let _ = SetForegroundWindow(h);
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     // Фоновый сторож системного DNS (запускается самим Prosvet при включении
@@ -56,7 +76,11 @@ fn main() -> eframe::Result<()> {
     }
     let _instance = match instance {
         Some(h) => h,
-        None => return Ok(()), // Просвет уже запущен
+        None => {
+            // Просвет уже запущен (возможно, свёрнут в трей) — показываем окно.
+            show_existing_window();
+            return Ok(());
+        }
     };
     let start = args.iter().any(|a| a == "--start");
     let minimized = args.iter().any(|a| a == "--minimized");

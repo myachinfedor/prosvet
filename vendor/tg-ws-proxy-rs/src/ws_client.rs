@@ -1259,7 +1259,7 @@ pub(crate) async fn connect_cf_worker(
         dc, media, dst, worker_domain
     );
 
-    let upgrade = connect_cf_with_path(
+    let mut upgrade = connect_cf_with_path(
         worker_domain,
         &path,
         false,
@@ -1269,6 +1269,31 @@ pub(crate) async fn connect_cf_worker(
         opts,
     )
     .await;
+    // --cf-http-fallback для Worker: при таймауте TLS пробуем ws://:80.
+    if !opts.disable_tls
+        && matches!(
+            &upgrade.outcome,
+            WsConnectResult::TimedOut | WsConnectResult::ConnectTimedOut(_)
+        )
+    {
+        info!(
+            "CF Worker {} timed out on port 443, retrying over plaintext WebSocket on port 80",
+            worker_domain
+        );
+        upgrade = connect_cf_with_path(
+            worker_domain,
+            &path,
+            false,
+            skip_tls_verify,
+            timeout,
+            outbound,
+            CfDialOpts {
+                disable_tls: true,
+                ..CfDialOpts::DEFAULT
+            },
+        )
+        .await;
+    }
     if let (Some(delay), Some(quotas)) = (upgrade.retry_after, quotas) {
         quotas.set(worker_domain.to_owned(), delay);
         warn!(
