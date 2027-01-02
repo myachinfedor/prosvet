@@ -1,8 +1,8 @@
 {
-    "version":  "1.2.9",
-    "url":  "https://github.com/Flow-Labs-Team/Prosvet/releases/download/v1.2.9/Prosvet.exe",
-    "sha256":  "8a4660ae6af45155cffa357b5db7f616420ea738c2a122b44a4ed9842b54a88e",
-    "url_cli":  "https://github.com/Flow-Labs-Team/Prosvet/releases/download/v1.2.9/Prosvet-cli.exe",
-    "sha256_cli":  "6d6503608aa7fff8cd5a8ddcbc0396cfbc0d69fd6312f5e52045a852c3600749",
-    "notes":  "Prosvet 1.2.9: project moved to Flow-Labs-Team/Prosvet; updater and links point to new repository"
+    "version":  "1.2.10",
+    "url":  "https://github.com/Flow-Labs-Team/Prosvet/releases/download/v1.2.10/Prosvet.exe",
+    "sha256":  "a9ab586b87f8f2219ce6bd314550836d890b1fdfda4759fe638d9c11567f7ac4",
+    "url_cli":  "https://github.com/Flow-Labs-Team/Prosvet/releases/download/v1.2.10/Prosvet-cli.exe",
+    "sha256_cli":  "b811cd0e5826c9f13fe91a1654530dd3d2e8c35c5a1d6adcbe29a634c8719150",
+    "notes":  "Prosvet 1.2.10: WARP data-plane check, faster fail-open with backoff, Discord excluded from WARP"
 }

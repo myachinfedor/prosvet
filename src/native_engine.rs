@@ -359,6 +359,14 @@ pub fn run_intercept(
     let mut preflight_scope: Option<TunnelRequest> = None;
     let mut preflight_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
     let mut next_try = Instant::now();
+    // Экспоненциальная пауза между неудачными попытками WARP: если WARP
+    // недоступен (handshake есть, данных нет), не долбим его каждые 15-20 с
+    // и не мешаем игре/созвонам. Сброс — при смене запроса или кнопке «Повторить».
+    let mut fail_streak: u32 = 0;
+    let retry_delay = |streak: u32| -> Duration {
+        const SECS: [u64; 5] = [15, 30, 60, 120, 300];
+        Duration::from_secs(SECS[(streak as usize).min(SECS.len() - 1)])
+    };
     let mut warp_apps: HashSet<String> = read_apps();
     let mut last_apps_load = Instant::now();
 
@@ -490,6 +498,7 @@ pub fn run_intercept(
             if retry_now != last_retry {
                 last_retry = retry_now;
                 next_try = Instant::now();
+                fail_streak = 0;
             }
             // Список приложений для режима "apps" перечитываем раз в ~500 мс:
             // изменения в настройках применяются без перезапуска движка.
@@ -502,8 +511,11 @@ pub fn run_intercept(
             }
             // Новый запуск (off -> target/apps/all) — пробуем preflight сразу,
             // не дожидаясь паузы после прошлой неудачи.
-            if want != prev_want && want != TunnelRequest::Off {
-                next_try = Instant::now();
+            if want != prev_want {
+                fail_streak = 0;
+                if want != TunnelRequest::Off {
+                    next_try = Instant::now();
+                }
             }
             // Если запрос снят/сменился, пока идёт фоновый preflight — отменяем его.
             if let (Some(c), Some(sc)) = (preflight_cancel.as_ref(), preflight_scope) {
@@ -534,6 +546,7 @@ pub fn run_intercept(
                                             reader_join = j2;
                                             warp = Some(w);
                                             active_scope = Some(sc);
+                                            fail_streak = 0;
                                             logged_targets.clear();
                                             status.set("on");
                                             log_tunnel(&format!(
@@ -545,7 +558,8 @@ pub fn run_intercept(
                                             let msg = format!("failed: широкий фильтр WinDivert: {}", e);
                                             status.set(&msg);
                                             log_tunnel(&msg);
-                                            next_try = Instant::now() + Duration::from_secs(15);
+                                            next_try = Instant::now() + retry_delay(fail_streak);
+                                            fail_streak = fail_streak.saturating_add(1);
                                         }
                                     }
                                 } else {
@@ -561,7 +575,8 @@ pub fn run_intercept(
                                     );
                                     status.set(&msg);
                                     log_tunnel(&format!("preflight failed: {}", e));
-                                    next_try = Instant::now() + Duration::from_secs(15);
+                                    next_try = Instant::now() + retry_delay(fail_streak);
+                                    fail_streak = fail_streak.saturating_add(1);
                                 } else {
                                     status.set("off");
                                 }
@@ -612,7 +627,8 @@ pub fn run_intercept(
                         let msg = "failed: WARP не отвечает (fail-open)";
                         status.set(msg);
                         log_tunnel("tunnel deactivated: fail-open");
-                        next_try = Instant::now() + Duration::from_secs(20);
+                        next_try = Instant::now() + retry_delay(fail_streak);
+                        fail_streak = fail_streak.saturating_add(1);
                     } else if scope_changed && want != TunnelRequest::Off {
                         status.set("off");
                         log_tunnel("tunnel deactivated: scope changed");
@@ -714,15 +730,23 @@ pub fn run_intercept(
         if let (Some(w), Some(sc)) = (warp.as_mut(), active_scope) {
             if !w.fail_open() {
                 if let Some(key) = flow_key_of(&buf[..n]) {
-                    let skip_lookup = sc == TunnelRequest::All && !key.dst.is_ipv6();
-                    let proc_info = if skip_lookup {
+                    let proc_info = if key.dst.is_ipv6() {
                         None
                     } else {
                         proc_for_flow(&key, &mut proc_cache, now_ms)
                     };
+                    // Discord не туннелируем через WARP (голос/медиа через WARP
+                    // работает плохо): ни процесс Discord, ни его IP-диапазоны.
+                    let is_discord = proc_info
+                        .as_ref()
+                        .is_some_and(crate::warp_tunnel::is_discord_process)
+                        || match key.dst {
+                            std::net::IpAddr::V4(v4) => crate::warp_tunnel::is_discord_dst(v4),
+                            std::net::IpAddr::V6(_) => false,
+                        };
                     let target = match sc {
-                        // Весь IPv4: IPv6 не трогаем (идёт обычным путём).
-                        TunnelRequest::All => !key.dst.is_ipv6(),
+                        // Весь IPv4: IPv6 и Discord не трогаем (идут обычным путём).
+                        TunnelRequest::All => !key.dst.is_ipv6() && !is_discord,
                         // Выбранные приложения из warp_apps.txt.
                         TunnelRequest::Apps => proc_info
                             .as_ref()

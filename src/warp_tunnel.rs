@@ -34,7 +34,13 @@ const WARP_CLIENT_VERSION: &str = "a-6.38.9-5641";
 const CONFIG_FILE: &str = "warp_config.json";
 const MSS_CLAMP: u16 = 1240;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
-const DEAD_TIMEOUT: Duration = Duration::from_secs(25);
+/// Сколько ждём хоть какой-то аутентифицированный ответ из туннеля, прежде
+/// чем признать WARP мёртвым и уйти в fail-open. Раньше было 25 с — за это
+/// время игра/созвон успевали отвалиться, поэтому теперь 8 с (данные через
+/// WARP дополнительно проверяются ещё на preflight).
+const DEAD_TIMEOUT: Duration = Duration::from_secs(8);
+/// Таймаут проверки данных через туннель на preflight (DNS-запрос к 1.1.1.1).
+const DATA_PROBE_TIMEOUT: Duration = Duration::from_millis(1800);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct WarpConfig {
@@ -347,6 +353,29 @@ pub fn is_apex_launch_process(info: &ProcInfo) -> bool {
 /// Приложение из пользовательского списка режима «Выбранные приложения».
 pub fn is_selected_app(info: &ProcInfo, apps: &std::collections::HashSet<String>) -> bool {
     apps.contains(&info.exe_lower())
+}
+
+/// Discord и его варианты (PTB/Canary/Beta/Development/Launcher, голосовой
+/// движок) не туннелируем через WARP: голос/медиа через WARP работает плохо
+/// (в режиме «весь IPv4» и «весь IPv4 для Apex»).
+pub fn is_discord_process(info: &ProcInfo) -> bool {
+    info.exe_lower().starts_with("discord")
+}
+
+/// Голосовые/RTC- и веб-диапазоны Discord (Cloudflare): в режиме «весь IPv4»
+/// тоже исключаем их из WARP, даже если процесс не определился (браузер,
+/// обновлятор, дочерний процесс).
+pub fn is_discord_dst(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // 66.22.0.0/16 — голосовые/RTC-серверы Discord.
+    if o[0] == 66 && o[1] == 22 {
+        return true;
+    }
+    // 162.159.128.0/20 — Discord web/API/CDN/voice на Cloudflare.
+    if o[0] == 162 && o[1] == 159 && (128..=143).contains(&o[2]) {
+        return true;
+    }
+    false
 }
 
 pub fn is_target_process(info: &ProcInfo) -> bool {
@@ -713,6 +742,170 @@ fn send_wg(
     mac1
 }
 
+/// Минимальный IPv4/UDP DNS-запрос к 1.1.1.1:53 — проверка того, что через
+/// WARP реально ходят данные (а не только handshake).
+fn build_udp_probe(warp_ip: Ipv4Addr) -> Vec<u8> {
+    let mut dns = Vec::with_capacity(33);
+    dns.extend_from_slice(&[
+        0x42, 0x42, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    for label in ["one", "one", "one", "one"] {
+        dns.push(label.len() as u8);
+        dns.extend_from_slice(label.as_bytes());
+    }
+    dns.push(0);
+    dns.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    let total = 20 + 8 + dns.len();
+    let mut pkt = vec![0u8; total];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    pkt[4..6].copy_from_slice(&[0x13, 0x37]);
+    pkt[8] = 64;
+    pkt[9] = 17;
+    pkt[12..16].copy_from_slice(&warp_ip.octets());
+    pkt[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    let l4 = 20;
+    pkt[l4..l4 + 2].copy_from_slice(&53535u16.to_be_bytes());
+    pkt[l4 + 2..l4 + 4].copy_from_slice(&53u16.to_be_bytes());
+    pkt[l4 + 4..l4 + 6].copy_from_slice(&((8 + dns.len()) as u16).to_be_bytes());
+    pkt[l4 + 8..].copy_from_slice(&dns);
+    if crate::desync::recompute_checksums(&mut pkt).is_none() {
+        return Vec::new();
+    }
+    pkt
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_data_probe(
+    tunn: &mut Tunn,
+    outer: &UdpSocket,
+    ep: SocketAddr,
+    probe: &[u8],
+    wg_buf: &mut Vec<u8>,
+    reserved: [u8; 3],
+    mode: WgReservedMode,
+    peer_public: &[u8; 32],
+    cookie: &Option<[u8; 16]>,
+    last_mac1: &mut Option<[u8; 16]>,
+) -> bool {
+    let res = tunn.encapsulate(probe, wg_buf.as_mut_slice());
+    match res {
+        TunnResult::WriteToNetwork(data) => {
+            let mac = send_wg(outer, ep, data, reserved, mode, peer_public, cookie.as_ref());
+            if mac.is_some() {
+                *last_mac1 = mac;
+            }
+            true
+        }
+        TunnResult::Done => true,
+        _ => false,
+    }
+}
+
+/// Проверка data-plane после handshake: шлём DNS-запрос через туннель и ждём
+/// любой расшифрованный входящий пакет. Если ответа нет — endpoint/режим
+/// считаем нерабочим, туннель не активируем (трафик не уходит в чёрную дыру).
+#[allow(clippy::too_many_arguments)]
+fn probe_data_plane(
+    tunn: &mut Tunn,
+    outer: &UdpSocket,
+    ep: SocketAddr,
+    reserved: [u8; 3],
+    mode: WgReservedMode,
+    peer_public: &[u8; 32],
+    own_public: &[u8; 32],
+    cookie: &mut Option<[u8; 16]>,
+    last_mac1: &mut Option<[u8; 16]>,
+    warp_ip: Ipv4Addr,
+    wg_buf: &mut Vec<u8>,
+    udp_buf: &mut Vec<u8>,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    let probe = build_udp_probe(warp_ip);
+    if probe.is_empty() {
+        return false;
+    }
+    if !send_data_probe(
+        tunn,
+        outer,
+        ep,
+        &probe,
+        wg_buf,
+        reserved,
+        mode,
+        peer_public,
+        cookie,
+        last_mac1,
+    ) {
+        return false;
+    }
+    let deadline = Instant::now() + DATA_PROBE_TIMEOUT;
+    let mut resend = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+        if cancelled() {
+            return false;
+        }
+        match outer.recv_from(udp_buf) {
+            Ok((n, src)) => {
+                if src.ip() != ep.ip() {
+                    continue;
+                }
+                wg_normalize_incoming(&mut udp_buf[..n], own_public);
+                if udp_buf[0] == 3 && n >= 64 {
+                    if let Some(m) = *last_mac1 {
+                        if let Some(c) = wg_decrypt_cookie_reply(&udp_buf[..n], peer_public, &m) {
+                            *cookie = Some(c);
+                            let _ = send_data_probe(
+                                tunn,
+                                outer,
+                                ep,
+                                &probe,
+                                wg_buf,
+                                reserved,
+                                mode,
+                                peer_public,
+                                cookie,
+                                last_mac1,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                match tunn.decapsulate(Some(ep.ip()), &udp_buf[..n], wg_buf.as_mut_slice()) {
+                    TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..) => return true,
+                    TunnResult::WriteToNetwork(data) => {
+                        let mac = send_wg(outer, ep, data, reserved, mode, peer_public, cookie.as_ref());
+                        if mac.is_some() {
+                            *last_mac1 = mac;
+                        }
+                    }
+                    TunnResult::Done => {}
+                    TunnResult::Err(_) => {}
+                }
+            }
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() >= resend {
+                    resend = Instant::now() + Duration::from_millis(600);
+                    let _ = send_data_probe(
+                        tunn,
+                        outer,
+                        ep,
+                        &probe,
+                        wg_buf,
+                        reserved,
+                        mode,
+                        peer_public,
+                        cookie,
+                        last_mac1,
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }
+    }
+    false
+}
+
 struct Probe {
     tunn: Tunn,
     ep: SocketAddr,
@@ -892,15 +1085,22 @@ impl WarpTunnel {
         // не должен «съедать» всё время preflight.
         let deadline = Instant::now() + PREFLIGHT_TOTAL_BUDGET;
         const PROBE_BATCH: usize = 24;
-        let mut winner: Option<(Tunn, SocketAddr, String, Option<[u8; 16]>, WgReservedMode)> = None;
         let mut tried = 0usize;
         let mut got_reply = false;
         let mut replies_total = 0usize;
         let mut cookie_replies = 0usize;
         let mut reply_errors = 0usize;
+        let mut data_failed = 0usize;
+        let mut dead: Vec<(SocketAddr, WgReservedMode)> = Vec::new();
         // Перебираем все 3 варианта reserved/MAC: сначала стандартный
         // WireGuard, затем reserved с пересчитанным MAC, затем reserved после MAC.
-        'probe: for mode in WG_RESERVED_MODES {
+        // После handshake обязательно проверяем, что через туннель реально
+        // идут данные (DNS-запрос к 1.1.1.1): иначе handshake может
+        // установиться, а трафик уходить в «чёрную дыру».
+        let winner = 'search: loop {
+            let mut found: Option<(Tunn, SocketAddr, String, Option<[u8; 16]>, WgReservedMode)> =
+                None;
+            'probe: for mode in WG_RESERVED_MODES {
             let mut idx = 0usize;
             while idx < targets.len() && Instant::now() < deadline {
                 if cancelled() {
@@ -912,6 +1112,9 @@ impl WarpTunnel {
                 // Выбросить устаревшие датаграммы от предыдущих пачек/вариантов.
                 while outer.recv_from(&mut udp_buf).is_ok() {}
                 for (cand, ep) in &targets[idx..end] {
+                    if dead.iter().any(|(d, m)| *d == *ep && *m == mode) {
+                        continue;
+                    }
                     let tunn = Tunn::new(
                         StaticSecret::from(priv_bytes),
                         PublicKey::from(peer_bytes),
@@ -1026,7 +1229,7 @@ impl WarpTunnel {
                                             pr.mode.label()
                                         ),
                                     );
-                                    winner = Some((pr.tunn, pr.ep, pr.cand, pr.cookie, pr.mode));
+                                    found = Some((pr.tunn, pr.ep, pr.cand, pr.cookie, pr.mode));
                                     break 'probe;
                                 }
                                 TunnResult::Done => {
@@ -1053,7 +1256,7 @@ impl WarpTunnel {
                                             pr.mode.label()
                                         ),
                                     );
-                                    winner = Some((pr.tunn, pr.ep, pr.cand, pr.cookie, pr.mode));
+                                    found = Some((pr.tunn, pr.ep, pr.cand, pr.cookie, pr.mode));
                                     break 'probe;
                                 }
                                 TunnResult::Err(e) => {
@@ -1078,9 +1281,50 @@ impl WarpTunnel {
                 }
                 idx = end;
             }
-        }
+            }
+            let Some((mut tunn, endpoint, winner_cand, mut winner_cookie, winner_mode)) = found
+            else {
+                break 'search None;
+            };
+            let mut last_mac1: Option<[u8; 16]> = None;
+            if probe_data_plane(
+                &mut tunn,
+                &outer,
+                endpoint,
+                reserved,
+                winner_mode,
+                &peer_bytes,
+                &own_public,
+                &mut winner_cookie,
+                &mut last_mac1,
+                warp_ip,
+                &mut wg_buf,
+                &mut udp_buf,
+                &cancelled,
+            ) {
+                break 'search Some((tunn, endpoint, winner_cand, winner_cookie, winner_mode));
+            }
+            data_failed += 1;
+            append_log(
+                data_dir,
+                &format!(
+                    "preflight data check failed: {} [{}] — no packets through WARP",
+                    winner_cand,
+                    winner_mode.label()
+                ),
+            );
+            dead.push((endpoint, winner_mode));
+            if Instant::now() >= deadline {
+                break 'search None;
+            }
+        };
         let Some((tunn, endpoint, winner_cand, winner_cookie, winner_mode)) = winner else {
-            let reason = if !got_reply {
+            let reason = if data_failed > 0 {
+                crate::i18n::fmt_t(
+                    "WireGuard-handshake проходит, но данные через WARP не идут (неудачных проверок: {}) — провайдер или фаервол блокирует трафик WARP",
+                    &[format!("{}", data_failed)],
+                )
+            } else if !got_reply {
                 crate::i18n::t(
                     "Нет ответов от Cloudflare WARP — UDP к WARP, вероятно, блокируется провайдером или фаерволом",
                 )
@@ -1097,7 +1341,7 @@ impl WarpTunnel {
                 )
             };
             let msg = format!(
-                "preflight failed: no WARP handshake (tried {} endpoints): {}",
+                "preflight failed: no working WARP tunnel (tried {} endpoints): {}",
                 tried, reason
             );
             append_log(data_dir, &msg);
@@ -1862,6 +2106,29 @@ mod tests {
         assert!(c.iter().any(|e| e == "162.159.192.7:1701"));
         assert!(c.iter().any(|e| e == "162.159.193.1:2408"));
         assert!(c.iter().any(|e| e == "162.159.192.1:4500"));
+    }
+
+    #[test]
+    fn discord_is_excluded_from_warp() {
+        assert!(is_discord_process(&proc("Discord.exe", None)));
+        assert!(is_discord_process(&proc("DiscordPTB.exe", None)));
+        assert!(is_discord_process(&proc("DiscordCanary.exe", None)));
+        assert!(!is_discord_process(&proc("chrome.exe", None)));
+        assert!(is_discord_dst(Ipv4Addr::new(66, 22, 192, 10)));
+        assert!(is_discord_dst(Ipv4Addr::new(162, 159, 135, 232)));
+        assert!(!is_discord_dst(Ipv4Addr::new(162, 159, 1, 1)));
+        assert!(!is_discord_dst(Ipv4Addr::new(1, 1, 1, 1)));
+    }
+
+    #[test]
+    fn udp_probe_packet_is_valid() {
+        let p = build_udp_probe(Ipv4Addr::new(172, 16, 0, 2));
+        assert!(!p.is_empty());
+        assert_eq!(p[9], 17);
+        assert_eq!(&p[12..16], &[172, 16, 0, 2]);
+        assert_eq!(&p[16..20], &[1, 1, 1, 1]);
+        assert_eq!(read_u16(&p, 22), 53);
+        assert!(crate::desync::checksums_valid(&p));
     }
 
     #[test]
