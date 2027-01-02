@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.7",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.7/Prosvet.exe",
-    "sha256":  "df18b26aee284fd51e22a712622671708e5acc7640a07471fcaef3ec966f2977",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.7/Prosvet-cli.exe",
-    "sha256_cli":  "38bc83ae4d16492b271d1e2bd239812c859433ceb333fee928c2c9d511ccf1e7",
-    "notes":  "Prosvet 1.1.7: parallel WARP preflight (checks all ~50 endpoints in ~8s) and clearer UDP-blocked diagnostics"
+    "version":  "1.1.8",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.8/Prosvet.exe",
+    "sha256":  "f1ee0717fa7bdad459da8f59e15ce9219e95558a51e8d5e3d835d8f2a6411094",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.8/Prosvet-cli.exe",
+    "sha256_cli":  "57ba63e7088217f2d99d8403cef77a0c1a57178d1c36017122439a92d2c5b624",
+    "notes":  "Prosvet 1.1.8: fix WARP handshake MAC1/MAC2 after reserved bytes, cookie reply handling, reply diagnostics"
 }

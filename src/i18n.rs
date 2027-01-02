@@ -725,6 +725,8 @@ pub fn fmt_t(template: &'static str, args: &[String]) -> String {
         "Приложения: {}" => "Applications: {}",
         "WARP доступен: {}" => "WARP is reachable: {}",
         "WARP недоступен: {}" => "WARP is unavailable: {}",
+        "Cloudflare WARP присылает только cookie-ответы ({} из {}), handshake не завершён — возможно, не совпадает MAC/cookie" => "Cloudflare WARP sends only cookie replies ({} of {}), handshake did not complete — MAC/cookie mismatch is likely",
+        "Получены ответы ({}), но WireGuard-handshake не завершён (ошибок: {})" => "Replies received ({}), but the WireGuard handshake did not complete (errors: {})",
         other => other,
         }
     };

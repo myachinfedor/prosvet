@@ -1,6 +1,6 @@
 [package]
 name = "prosvet"
-version = "1.1.7"
+version = "1.1.8"
 edition = "2021"
 description = "Prosvet — DPI bypass helper for Windows 10/11"
 license = "MIT"
@@ -42,6 +42,8 @@ tray-icon = { version = "0.27", default-features = false }
 raw-window-handle = "0.6"
 window-vibrancy = "0.8"
 boringtun = "0.7"
+blake2 = "0.10"
+chacha20poly1305 = "0.10"
 base64 = "0.22"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
