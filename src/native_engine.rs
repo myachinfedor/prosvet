@@ -235,8 +235,22 @@ pub fn run_intercept(
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum TunnelRequest {
         Off,
+        /// Только процессы Apex Legends / EA / лаунчеры.
         Target,
+        /// Приложения из списка `warp_apps.txt` (режим «Выбранные приложения»).
+        Apps,
+        /// Весь исходящий IPv4.
         All,
+    }
+    impl TunnelRequest {
+        fn label(self) -> &'static str {
+            match self {
+                TunnelRequest::Off => "off",
+                TunnelRequest::Target => "target",
+                TunnelRequest::Apps => "apps",
+                TunnelRequest::All => "all",
+            }
+        }
     }
 
     // Встроенный WARP для Apex Legends: движок работает без перезапуска.
@@ -250,6 +264,19 @@ pub fn run_intercept(
         });
     let request_path = data_dir.as_ref().map(|d| d.join("apex_tunnel.request"));
     let status_path = data_dir.as_ref().map(|d| d.join("apex_tunnel.status"));
+    let apps_path = data_dir.as_ref().map(|d| d.join("warp_apps.txt"));
+    let read_apps = || -> HashSet<String> {
+        let Some(p) = apps_path.as_ref() else {
+            return HashSet::new();
+        };
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .map(|l| if l.ends_with(".exe") { l } else { format!("{}.exe", l) })
+            .collect()
+    };
     let tunnel_env = std::env::var("PROSVET_APEX_TUNNEL").ok();
     let force_off = tunnel_env.as_deref() == Some("0");
     let force_request = tunnel_env.as_deref() == Some("1");
@@ -277,6 +304,7 @@ pub fn run_intercept(
             .as_str()
         {
             "target" | "1" => TunnelRequest::Target,
+            "apps" => TunnelRequest::Apps,
             "all" => TunnelRequest::All,
             _ => TunnelRequest::Off,
         }
@@ -307,6 +335,8 @@ pub fn run_intercept(
     let mut preflight_scope: Option<TunnelRequest> = None;
     let mut preflight_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
     let mut next_try = Instant::now();
+    let mut warp_apps: HashSet<String> = read_apps();
+    let mut last_apps_load = Instant::now();
 
     let mut table = FlowTable::new(16384, 120_000);
     let mut stats = InterceptStats::default();
@@ -412,7 +442,16 @@ pub fn run_intercept(
             last_ctrl = Some(Instant::now());
             let prev_want = want;
             want = read_request();
-            // Новый запуск Apex (off -> target/all) — пробуем preflight сразу,
+            // Список приложений для режима "apps" перечитываем раз в ~500 мс:
+            // изменения в настройках применяются без перезапуска движка.
+            if last_apps_load.elapsed() >= Duration::from_millis(500) {
+                last_apps_load = Instant::now();
+                let fresh = read_apps();
+                if fresh != warp_apps {
+                    warp_apps = fresh;
+                }
+            }
+            // Новый запуск (off -> target/apps/all) — пробуем preflight сразу,
             // не дожидаясь паузы после прошлой неудачи.
             if want != prev_want && want != TunnelRequest::Off {
                 next_try = Instant::now();
@@ -450,7 +489,7 @@ pub fn run_intercept(
                                             status.set("on");
                                             log_tunnel(&format!(
                                                 "tunnel active scope={}",
-                                                if sc == TunnelRequest::All { "all" } else { "target" }
+                                                sc.label()
                                             ));
                                         }
                                         Err(e) => {
@@ -550,10 +589,7 @@ pub fn run_intercept(
                     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     preflight_cancel = Some(cancel.clone());
                     status.set("starting");
-                    log_tunnel(&format!(
-                        "preflight request scope={}",
-                        if sc == TunnelRequest::All { "all" } else { "target" }
-                    ));
+                    log_tunnel(&format!("preflight request scope={}", sc.label()));
                     let log_dir = data_dir.clone();
                     std::thread::spawn(move || {
                         let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
@@ -622,13 +658,19 @@ pub fn run_intercept(
                     } else {
                         proc_for_flow(&key, &mut proc_cache, now_ms)
                     };
-                    let target = if skip_lookup {
-                        true
-                    } else {
-                        proc_info
+                    let target = match sc {
+                        // Весь IPv4: IPv6 не трогаем (идёт обычным путём).
+                        TunnelRequest::All => !key.dst.is_ipv6(),
+                        // Выбранные приложения из warp_apps.txt.
+                        TunnelRequest::Apps => proc_info
+                            .as_ref()
+                            .map(|pi| crate::warp_tunnel::is_selected_app(pi, &warp_apps))
+                            .unwrap_or(false),
+                        TunnelRequest::Target => proc_info
                             .as_ref()
                             .map(crate::warp_tunnel::is_target_process)
-                            .unwrap_or(false)
+                            .unwrap_or(false),
+                        TunnelRequest::Off => false,
                     };
                     if target {
                         if let Some(pi) = proc_info.as_ref() {

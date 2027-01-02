@@ -332,6 +332,11 @@ pub fn is_apex_launch_process(info: &ProcInfo) -> bool {
     false
 }
 
+/// Приложение из пользовательского списка режима «Выбранные приложения».
+pub fn is_selected_app(info: &ProcInfo, apps: &std::collections::HashSet<String>) -> bool {
+    apps.contains(&info.exe_lower())
+}
+
 pub fn is_target_process(info: &ProcInfo) -> bool {
     let exe = info.exe_lower();
     if is_apex_exe(&exe)
@@ -1312,6 +1317,17 @@ mod tests {
             Some(r"C:\Program Files\Google\Chrome\chrome.exe")
         )));
         assert!(!is_target_process(&proc("telegram.exe", None)));
+    }
+
+    #[test]
+    fn selected_apps_match_by_exe() {
+        let mut apps = std::collections::HashSet::new();
+        apps.insert("chrome.exe".to_string());
+        apps.insert("telegram.exe".to_string());
+        assert!(is_selected_app(&proc("chrome.exe", None), &apps));
+        assert!(is_selected_app(&proc("Telegram.exe", None), &apps));
+        assert!(!is_selected_app(&proc("firefox.exe", None), &apps));
+        assert!(!is_selected_app(&proc("r5apex.exe", None), &apps));
     }
 
     #[test]

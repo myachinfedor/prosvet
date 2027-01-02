@@ -176,7 +176,7 @@ fn setting_row(
 ) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
-        let max_text = (ui.available_width() - 132.0).max(160.0);
+        let max_text = (ui.available_width() - 176.0).max(160.0);
         ui.allocate_ui_with_layout(Vec2::new(max_text, 0.0), Layout::top_down(Align::Min), |ui| {
             ui.set_width(max_text);
             ui.vertical(|ui| {
@@ -341,6 +341,16 @@ fn short_when(when: &str) -> String {
         last.trim_matches(',').to_string()
     } else {
         t.to_string()
+    }
+}
+
+/// Короткая подпись режима WARP для превью в «Настройках».
+fn warp_mode_short(cfg: &crate::config::Config) -> String {
+    match cfg.warp_mode() {
+        "apex" => crate::i18n::t("Apex").to_string(),
+        "apps" => crate::i18n::t("приложения").to_string(),
+        "all" => crate::i18n::t("весь IPv4").to_string(),
+        _ => crate::i18n::t("выкл").to_string(),
     }
 }
 
@@ -861,7 +871,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     dot(ui, p.warn, 7.0);
-                    sb(ui, crate::i18n::t("Встроенный WARP недоступен — Apex идёт напрямую"), 13.5, p.warn);
+                    sb(ui, crate::i18n::t("Встроенный WARP недоступен — трафик идёт напрямую"), 13.5, p.warn);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if btn(ui, &p, crate::i18n::t("Пропустить"), false, true, true) {
                             self.backend.dismiss_warp();
@@ -2896,7 +2906,7 @@ impl App {
         );
         let games_preview = crate::i18n::fmt_t(
             "{} · {} · WARP {}",
-            &[cfg.engine_mode.clone(), cfg.strategy.clone(), on_off(cfg.apex_warp)],
+            &[cfg.engine_mode.clone(), cfg.strategy.clone(), warp_mode_short(&cfg)],
         );
         let update_preview = crate::i18n::fmt_t(
             "v{} · автообновление GitHub",
@@ -3291,32 +3301,111 @@ impl App {
                     );
                     self.toast(Some(if m == "native" { crate::i18n::t("Native-режим включён").into() } else { crate::i18n::t("Compat-режим включён").into() }));
                 }
-                let mut aw = cfg.apex_warp;
-                setting_row(
-                    ui,
-                    &p,
-                    crate::i18n::t("Встроенный WARP для Apex Legends"),
-                    crate::i18n::t("При запуске Apex Legends поднимать встроенный WireGuard-туннель Cloudflare WARP только для трафика Apex/EA; остальные приложения не затрагиваются. При недоступности WARP туннель сам отключается (fail-open)."),
-                    |ui| {
-                        if switch(ui, &p, &mut aw) {}
-                    },
+                // Встроенный WARP: единый выбор режима.
+                ui.add_space(4.0);
+                hline(ui, &p);
+                ui.add_space(6.0);
+                sb(ui, crate::i18n::t("Встроенный WARP (Cloudflare WireGuard)"), 13.5, p.text);
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(crate::i18n::t(
+                            "Туннель Cloudflare WARP для обхода IP-геоблокировок. Работает только в native-режиме при включённом обходе; при недоступности WARP трафик идёт напрямую (fail-open).",
+                        ))
+                        .size(12.0)
+                        .color(p.muted),
+                    )
+                    .wrap(),
                 );
-                if aw != cfg.apex_warp {
-                    self.set_cfg(|c| c.apex_warp = aw);
+                ui.add_space(6.0);
+                let modes = ["off", "apex", "apps", "all"];
+                let mlabels = [
+                    crate::i18n::t("Выключен"),
+                    crate::i18n::t("Только Apex Legends"),
+                    crate::i18n::t("Выбранные приложения"),
+                    crate::i18n::t("Весь IPv4"),
+                ];
+                let cur_mode = cfg.warp_mode();
+                let msel = modes.iter().position(|m| *m == cur_mode).unwrap_or(0);
+                let mut mnew: Option<&str> = None;
+                if let Some(i) = segmented(ui, &p, &mlabels, msel, 60.0) {
+                    mnew = Some(modes[i]);
                 }
-                let mut awa = cfg.apex_warp_all;
-                setting_row(
-                    ui,
-                    &p,
-                    crate::i18n::t("Весь трафик через WARP во время Apex"),
-                    crate::i18n::t("Туннелировать весь исходящий IPv4, пока запущен Apex Legends (как приложение 1.1.1.1). По умолчанию через WARP идёт только трафик Apex/EA. При недоступности WARP туннель отключается (fail-open)."),
-                    |ui| {
-                        if switch(ui, &p, &mut awa) {}
-                    },
-                );
-                if awa != cfg.apex_warp_all {
-                    self.set_cfg(|c| c.apex_warp_all = awa);
+                if let Some(m) = mnew {
+                    if m != cur_mode {
+                        self.set_cfg(|c| c.warp_mode = Some(m.to_string()));
+                    }
                 }
+                ui.add_space(5.0);
+                let mode_desc = match cur_mode {
+                    "apex" => crate::i18n::t(
+                        "Через WARP идёт только трафик Apex Legends и связанных процессов EA/лаунчеров, пока игра запущена.",
+                    ),
+                    "apps" => crate::i18n::t(
+                        "Через WARP идут только выбранные приложения, пока хотя бы одно из них запущено.",
+                    ),
+                    "all" => crate::i18n::t(
+                        "Через WARP идёт весь исходящий IPv4, пока обход включён (IPv6 не туннелируется).",
+                    ),
+                    _ => crate::i18n::t("Встроенный WARP выключен — туннелирование не используется."),
+                };
+                dim_label(ui, mode_desc, 12.0, p.muted);
+                if cur_mode == "apps" {
+                    ui.add_space(5.0);
+                    let mut remove_app: Option<String> = None;
+                    ui.horizontal(|ui| {
+                        dim_label(
+                            ui,
+                            &crate::i18n::fmt_t("Приложения: {}", &[format!("{}", cfg.warp_apps.len())]),
+                            12.0,
+                            p.muted,
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if btn(ui, &p, crate::i18n::t("+ Добавить приложение"), false, true, true) {
+                                self.open_warp_apps_modal();
+                            }
+                        });
+                    });
+                    if cfg.warp_apps.is_empty() {
+                        ui.add_space(3.0);
+                        dim_label(
+                            ui,
+                            crate::i18n::t("Приложения не выбраны — добавьте хотя бы одно, иначе WARP не включится."),
+                            12.0,
+                            p.warn,
+                        );
+                    } else {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for app in &cfg.warp_apps {
+                                egui::Frame::none()
+                                    .fill(p.w05)
+                                    .stroke(Stroke::new(1.0_f32, p.stroke))
+                                    .rounding(Rounding::same(9.0_f32))
+                                    .inner_margin(Margin::symmetric(8.0_f32, 3.0_f32))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            sb(ui, app.clone(), 12.5, p.text);
+                                            if icon_btn(ui, &p, IconKind::XMark, 22.0)
+                                                .on_hover_text(crate::i18n::t("Убрать из списка"))
+                                                .clicked()
+                                            {
+                                                remove_app = Some(app.clone());
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+                    }
+                    if let Some(app) = remove_app {
+                        self.set_cfg(|c| c.warp_apps.retain(|x| !x.eq_ignore_ascii_case(&app)));
+                    }
+                }
+                ui.add_space(6.0);
+                hline(ui, &p);
+                ui.add_space(4.0);
                 dim_label(ui, crate::i18n::fmt_t("Стратегия: {} · библиотека: {} шт.", &[format!("{}", cfg.strategy), format!("{}", self.snap.library.len())]), 12.0, p.dim);
             },
         );

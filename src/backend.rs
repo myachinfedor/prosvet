@@ -194,6 +194,36 @@ fn save_last_health(paths: &Paths, report: &HealthReport) {
     }
 }
 
+/// Режим WARP → запрос движку: (desired, нужен ли туннель по режиму).
+/// `desired` пишется в `apex_tunnel.request`: "off" | "target" | "apps" | "all".
+pub(crate) fn warp_desired(
+    cfg: &Config,
+    apex_running: bool,
+    selected_running: bool,
+    active: bool,
+    native: bool,
+) -> (&'static str, bool) {
+    let mode = cfg.warp_mode();
+    let need = match mode {
+        "apex" => apex_running,
+        "apps" => !cfg.warp_apps.is_empty() && selected_running,
+        "all" => true,
+        _ => false,
+    };
+    let want = need && active && native;
+    let desired = if want {
+        match mode {
+            "apex" => "target",
+            "apps" => "apps",
+            "all" => "all",
+            _ => "off",
+        }
+    } else {
+        "off"
+    };
+    (desired, need)
+}
+
 /// Запрос на повторный подбор WARP (кнопка «Повторить подбор» в уведомлении).
 static WARP_RETRY: AtomicBool = AtomicBool::new(false);
 /// Ошибка WARP, которую пользователь попросил больше не показывать.
@@ -3033,6 +3063,7 @@ impl Backend {
             let data_dir = paths.data_dir.clone();
             let req_path = data_dir.join("apex_tunnel.request");
             let status_path = data_dir.join("apex_tunnel.status");
+            let apps_path = data_dir.join("warp_apps.txt");
             let _ = std::fs::write(&req_path, "off");
             let _ = std::fs::remove_file(&status_path);
             std::thread::spawn(move || {
@@ -3042,6 +3073,8 @@ impl Backend {
                 let mut fail_reported = String::new();
                 let mut non_native_notified = false;
                 let mut was_active = false;
+                let mut last_apps_key = String::new();
+                let mut last_dbg = String::new();
                 loop {
                     let c = c2.lock().map(|g| g.clone()).unwrap_or_default();
                     let procs = procs::enumerate_processes();
@@ -3049,20 +3082,51 @@ impl Backend {
                     if tx2.send(Cmd::ShieldUpdate(hits)).is_err() {
                         break;
                     }
+                    let mode = c.warp_mode().to_string();
+                    let apps: Vec<String> = c
+                        .warp_apps
+                        .iter()
+                        .map(|a| {
+                            let mut s = a.trim().to_ascii_lowercase();
+                            if !s.is_empty() && !s.ends_with(".exe") {
+                                s.push_str(".exe");
+                            }
+                            s
+                        })
+                        .filter(|a| !a.is_empty())
+                        .collect();
+                    let apps_key = apps.join(",");
+                    if apps_key != last_apps_key {
+                        let tmp = apps_path.with_extension("txt.tmp");
+                        let cont = apps.join("\n");
+                        let ok = (std::fs::write(&tmp, &cont).is_ok()
+                            && std::fs::rename(&tmp, &apps_path).is_ok())
+                            || std::fs::write(&apps_path, &cont).is_ok();
+                        if ok {
+                            last_apps_key = apps_key;
+                        }
+                    }
                     let apex = procs
                         .iter()
                         .any(crate::warp_tunnel::is_apex_launch_process);
+                    let any_selected = procs
+                        .iter()
+                        .any(|p| apps.contains(&p.exe_lower()));
                     let active = s2
                         .lock()
                         .map(|s| s.status.is_active())
                         .unwrap_or(false);
                     let native_mode = c.engine_mode == "native";
-                    let want = apex && c.apex_warp && active && native_mode;
-                    let desired = if want {
-                        if c.apex_warp_all { "all" } else { "target" }
-                    } else {
-                        "off"
-                    };
+                    let (desired, need) = warp_desired(&c, apex, any_selected, active, native_mode);
+                    let want = need && active && native_mode;
+                    let dbg = format!(
+                        "monitor mode={} apex={} selected={} active={} native={} desired={}",
+                        mode, apex, any_selected, active, native_mode, desired
+                    );
+                    if dbg != last_dbg {
+                        last_dbg = dbg.clone();
+                        crate::warp_tunnel::append_log(&data_dir, &dbg);
+                    }
                     if desired != written {
                         let tmp = req_path.with_extension("request.tmp");
                         let ok = (std::fs::write(&tmp, desired).is_ok()
@@ -3090,10 +3154,16 @@ impl Backend {
                     if status != last_status {
                         last_status = status.clone();
                         if status == "on" {
+                            let detail = match mode.as_str() {
+                                "apex" => crate::i18n::t("Трафик Apex Legends идёт через Cloudflare WARP (WireGuard)"),
+                                "apps" => crate::i18n::t("Выбранные приложения идут через Cloudflare WARP (WireGuard)"),
+                                "all" => crate::i18n::t("Весь IPv4 идёт через Cloudflare WARP (WireGuard)"),
+                                _ => crate::i18n::t("Трафик идёт через Cloudflare WARP (WireGuard)"),
+                            };
                             let _ = tx2.send(Cmd::PushEvent(
                                 1,
-                                crate::i18n::t("Встроенный WARP для Apex активен").into(),
-                                crate::i18n::t("Трафик Apex Legends идёт через Cloudflare WARP (WireGuard)").into(),
+                                crate::i18n::t("Встроенный WARP активен").into(),
+                                detail.into(),
                             ));
                             was_active = true;
                             fail_reported.clear();
@@ -3120,7 +3190,7 @@ impl Backend {
                                     fail_reported = err.to_string();
                                     let _ = tx2.send(Cmd::PushEvent(
                                         3,
-                                        crate::i18n::t("Встроенный WARP недоступен — Apex идёт напрямую").into(),
+                                        crate::i18n::t("Встроенный WARP недоступен — трафик идёт напрямую").into(),
                                         err.to_string(),
                                     ));
                                 }
@@ -3143,17 +3213,17 @@ impl Backend {
                             was_active = false;
                             let _ = tx2.send(Cmd::PushEvent(
                                 1,
-                                crate::i18n::t("Встроенный WARP для Apex выключен").into(),
+                                crate::i18n::t("Встроенный WARP выключен").into(),
                                 crate::i18n::t("Туннель остановлен; трафик снова идёт через обычный обход").into(),
                             ));
                         }
                     }
-                    if apex && c.apex_warp && active && !native_mode {
+                    if need && active && !native_mode && mode != "off" {
                         if !non_native_notified {
                             let _ = tx2.send(Cmd::PushEvent(
                                 2,
                                 crate::i18n::t("Встроенный WARP доступен только в native-режиме").into(),
-                                crate::i18n::t("Переключите движок на native в настройках, чтобы Apex Legends работал через встроенный WARP").into(),
+                                crate::i18n::t("Переключите движок на native в настройках, чтобы включить встроенный WARP").into(),
                             ));
                             non_native_notified = true;
                         }
@@ -3304,6 +3374,30 @@ impl Drop for Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warp_modes_map_to_engine_requests() {
+        let mut c = Config::default();
+        c.warp_mode = Some("off".into());
+        assert_eq!(warp_desired(&c, true, true, true, true), ("off", false));
+        // Только Apex: target лишь при запущенном Apex и активном native-обходе.
+        c.warp_mode = Some("apex".into());
+        assert_eq!(warp_desired(&c, true, false, true, true), ("target", true));
+        assert_eq!(warp_desired(&c, false, false, true, true), ("off", false));
+        assert_eq!(warp_desired(&c, true, false, true, false), ("off", true));
+        // Выбранные приложения: нужен непустой список и запущенное приложение.
+        c.warp_mode = Some("apps".into());
+        c.warp_apps = vec!["chrome.exe".into()];
+        assert_eq!(warp_desired(&c, false, true, true, true), ("apps", true));
+        assert_eq!(warp_desired(&c, false, false, true, true), ("off", false));
+        c.warp_apps.clear();
+        assert_eq!(warp_desired(&c, false, true, true, true), ("off", false));
+        // Весь IPv4: всегда при активном обходе; при выключенном обходе/не native — off.
+        c.warp_mode = Some("all".into());
+        assert_eq!(warp_desired(&c, false, false, true, true), ("all", true));
+        assert_eq!(warp_desired(&c, false, false, false, true), ("off", true));
+        assert_eq!(warp_desired(&c, false, false, true, false), ("off", true));
+    }
 
     #[test]
     fn telegram_timeout_is_ok_via_proxy_only_when_proxy_runs() {

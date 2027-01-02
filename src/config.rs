@@ -61,12 +61,15 @@ pub struct Config {
     pub mica: bool,
     /// Закрытие окна (X) сворачивает приложение в трей, не выключая обход
     pub close_to_tray: bool,
-    /// Автоматически поднимать встроенный Cloudflare WARP (WireGuard) на время
-    /// Apex Legends и выключать после выхода.
+    /// Устаревшие поля (для миграции старых конфигов): WARP только для Apex /
+    /// весь IPv4 на время Apex. Заменены на `warp_mode`.
     pub apex_warp: bool,
-    /// Туннелировать через WARP весь исходящий IPv4, пока запущен Apex Legends
-    /// (как приложение 1.1.1.1); false — только процессы Apex/EA/лаунчеры.
     pub apex_warp_all: bool,
+    /// Режим встроенного WARP: "off" | "apex" | "apps" | "all".
+    /// None — старый конфиг без поля, мигрируется из apex_warp/apex_warp_all.
+    pub warp_mode: Option<String>,
+    /// Приложения (exe в нижнем регистре) для режима "apps".
+    pub warp_apps: Vec<String>,
     pub autostart: bool,
     pub start_minimized: bool,
     pub lists_auto_update: bool,
@@ -114,8 +117,10 @@ impl Default for Config {
             ui_scale: 100,
             mica: true,
             close_to_tray: true,
-            apex_warp: true,
+            apex_warp: false,
             apex_warp_all: false,
+            warp_mode: None,
+            warp_apps: Vec::new(),
             autostart: false,
             start_minimized: false,
             lists_auto_update: true,
@@ -139,14 +144,41 @@ impl Config {
     /// пользователь может снова выключить тумблер, и это сохранится.
     /// Возвращает true, если конфиг изменился и его надо сохранить.
     pub fn migrate(&mut self) -> bool {
-        if self.doh_proxy_migrated {
-            return false;
+        let mut changed = false;
+        if !self.doh_proxy_migrated {
+            self.doh_proxy_migrated = true;
+            if self.doh_enabled && !self.doh_proxy {
+                self.doh_proxy = true;
+            }
+            changed = true;
         }
-        self.doh_proxy_migrated = true;
-        if self.doh_enabled && !self.doh_proxy {
-            self.doh_proxy = true;
+        // Старый конфиг: переносим apex_warp/apex_warp_all в единый warp_mode.
+        if self.warp_mode.is_none() {
+            self.warp_mode = Some(
+                if self.apex_warp {
+                    if self.apex_warp_all { "all" } else { "apex" }
+                } else {
+                    "off"
+                }
+                .to_string(),
+            );
+            changed = true;
         }
-        true
+        changed
+    }
+
+    /// Нормализованный режим встроенного WARP: "off" | "apex" | "apps" | "all".
+    pub fn warp_mode(&self) -> &str {
+        match self.warp_mode.as_deref() {
+            Some(m @ ("off" | "apex" | "apps" | "all")) => m,
+            _ => {
+                if self.apex_warp {
+                    if self.apex_warp_all { "all" } else { "apex" }
+                } else {
+                    "off"
+                }
+            }
+        }
     }
 }
 
@@ -307,6 +339,40 @@ mod tests {
         assert!(c.tg_proxy_auto_transport);
         assert_eq!(c.ui_scale, 100);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_warp_settings_migrate_to_modes() {
+        // Старый apex_warp=true, без apex_warp_all -> режим "apex".
+        let mut c = Config::default();
+        c.doh_proxy_migrated = true;
+        c.apex_warp = true;
+        c.apex_warp_all = false;
+        c.warp_mode = None;
+        assert!(c.migrate());
+        assert_eq!(c.warp_mode(), "apex");
+        // Старый apex_warp=true + apex_warp_all -> "all".
+        let mut c = Config::default();
+        c.doh_proxy_migrated = true;
+        c.apex_warp = true;
+        c.apex_warp_all = true;
+        c.warp_mode = None;
+        assert!(c.migrate());
+        assert_eq!(c.warp_mode(), "all");
+        // Старый apex_warp=false -> "off".
+        let mut c = Config::default();
+        c.doh_proxy_migrated = true;
+        c.apex_warp = false;
+        c.warp_mode = None;
+        assert!(c.migrate());
+        assert_eq!(c.warp_mode(), "off");
+        // Явный режим "apps" не перетирается миграцией.
+        let mut c = Config::default();
+        c.doh_proxy_migrated = true;
+        c.apex_warp = true;
+        c.warp_mode = Some("apps".into());
+        assert!(!c.migrate());
+        assert_eq!(c.warp_mode(), "apps");
     }
 
     #[test]

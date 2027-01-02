@@ -64,7 +64,16 @@ impl Tab {
 
 pub enum Modal {
     ProtectApp,
+    WarpApps,
     AddDomain,
+}
+
+fn normalize_exe_name(s: &str) -> String {
+    let mut v = s.trim().to_ascii_lowercase();
+    if !v.is_empty() && !v.ends_with(".exe") {
+        v.push_str(".exe");
+    }
+    v
 }
 
 pub struct LaunchOpts {
@@ -480,6 +489,30 @@ impl App {
         self.proc_search.clear();
         self.protect_exe_input.clear();
         self.modal = Some(Modal::ProtectApp);
+    }
+
+    pub fn open_warp_apps_modal(&mut self) {
+        let all = procs::enumerate_processes();
+        self.modal_procs = procs::user_facing_processes(&all);
+        self.proc_search.clear();
+        self.protect_exe_input.clear();
+        self.modal = Some(Modal::WarpApps);
+    }
+
+    /// Добавить/убрать приложение в списке WARP (режим «Выбранные приложения»).
+    pub fn warp_app_toggle(&mut self, exe: &str) {
+        let e = normalize_exe_name(exe);
+        if e.is_empty() {
+            return;
+        }
+        self.protect_exe_input.clear();
+        self.set_cfg(|c| {
+            if let Some(pos) = c.warp_apps.iter().position(|x| x.eq_ignore_ascii_case(&e)) {
+                c.warp_apps.remove(pos);
+            } else {
+                c.warp_apps.push(e.clone());
+            }
+        });
     }
 
     pub fn protect_exe(&mut self, exe: &str, title: &str) {
@@ -904,6 +937,103 @@ impl App {
                     });
                 if close {
                     self.modal = None;
+                }
+            }
+            Modal::WarpApps => {
+                let mut close = false;
+                let mut toggle: Option<String> = None;
+                egui::Window::new(crate::i18n::t("Приложения через WARP"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .default_width(560.0)
+                    .show(ctx, |ui| {
+                        ui.set_width(560.0);
+                        dim_label(
+                            ui,
+                            crate::i18n::t("Отметьте приложения, чей трафик пойдёт через встроенный WARP, пока они запущены. Можно выбрать процесс из списка или ввести имя exe."),
+                            12.0,
+                            p.muted,
+                        );
+                        ui.add_space(4.0);
+                        text_edit(ui, &p, &mut self.proc_search, crate::i18n::t("Поиск процесса…"), 540.0);
+                        ui.add_space(4.0);
+                        dim_label(ui, crate::i18n::t("Или добавьте приложение по имени exe:"), 12.0, p.muted);
+                        ui.horizontal(|ui| {
+                            text_edit(
+                                ui,
+                                &p,
+                                &mut self.protect_exe_input,
+                                crate::i18n::t("например, chrome.exe"),
+                                360.0,
+                            );
+                            let val = normalize_exe_name(&self.protect_exe_input);
+                            if btn(ui, &p, crate::i18n::t("Добавить"), false, true, !val.is_empty()) {
+                                if !self.cfg.warp_apps.iter().any(|x| x.eq_ignore_ascii_case(&val)) {
+                                    toggle = Some(val);
+                                }
+                                self.protect_exe_input.clear();
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        let q = self.proc_search.trim().to_ascii_lowercase();
+                        let list: Vec<ProcInfo> = self
+                            .modal_procs
+                            .iter()
+                            .filter(|pr| q.is_empty() || pr.name.to_ascii_lowercase().contains(&q))
+                            .take(80)
+                            .cloned()
+                            .collect();
+                        ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                            for pr in &list {
+                                let selected = self
+                                    .cfg
+                                    .warp_apps
+                                    .iter()
+                                    .any(|x| x.eq_ignore_ascii_case(&pr.name));
+                                ui.horizontal(|ui| {
+                                    ui.set_min_height(28.0);
+                                    let display = pr.name.trim_end_matches(".exe");
+                                    sb(ui, display, 13.0, p.text);
+                                    dim_label(ui, &format!("pid {}", pr.pid), 12.0, p.dim);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if selected {
+                                            if btn(ui, &p, crate::i18n::t("Убрать"), false, true, true) {
+                                                toggle = Some(pr.name.clone());
+                                            }
+                                            pill(ui, &p, crate::i18n::t("выбрано"), p.tint_g, p.green_txt);
+                                        } else if btn(ui, &p, crate::i18n::t("Добавить"), false, true, true) {
+                                            toggle = Some(pr.name.clone());
+                                        }
+                                    });
+                                });
+                                ui.separator();
+                            }
+                            if list.is_empty() {
+                                dim_label(ui, crate::i18n::t("Ничего не найдено"), 12.5, p.muted);
+                            }
+                        });
+                        if let Some(exe) = toggle {
+                            self.warp_app_toggle(&exe);
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if btn(ui, &p, crate::i18n::t("Закрыть"), false, false, true) {
+                                close = true;
+                            }
+                            dim_label(
+                                ui,
+                                crate::i18n::t("Список хранится в настройках (config.json) и применяется без перезапуска движка."),
+                                12.0,
+                                p.dim,
+                            );
+                        });
+                    });
+                if close {
+                    self.modal = None;
+                    self.proc_search.clear();
+                    self.protect_exe_input.clear();
                 }
             }
             Modal::AddDomain => {
