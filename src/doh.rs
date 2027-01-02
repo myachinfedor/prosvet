@@ -337,10 +337,15 @@ pub fn filter_tls_reachable_parallel(host: &str, ips: &[Ipv4Addr], timeout_ms: u
         .collect()
 }
 
-/// Кэш DNS-ответа Meta (JSON-резолвер и локальный DNS-прокси): 10 минут.
-pub const META_TTL_SECS: u64 = 600;
+/// Кэш DNS-ответа Meta (JSON-резолвер и локальный DNS-прокси). Короче, чем
+/// раньше (было 10 минут): edge-IP Meta периодически перестают отвечать, и
+/// короткий TTL позволяет быстро заметить это и перевыбрать рабочий IP.
+pub const META_TTL_SECS: u64 = 60;
 /// Сколько времени проверенный edge-IP считается свежим (без перепроверки TLS).
-const EDGE_FRESH_SECS: u64 = 900;
+/// Было 15 минут — из-за этого мёртвый edge мог отдаваться до ~25 минут
+/// (свежесть edge + кэш DNS-прокси). Теперь при каждом истечении DNS-кэша
+/// (60 с) доступность edge перепроверяется TLS-рукопожатием.
+const EDGE_FRESH_SECS: u64 = 30;
 /// Максимальный возраст сохранённого на диске edge-IP, который ещё пробуем.
 const EDGE_MAX_AGE_SECS: u64 = 24 * 3600;
 
@@ -433,6 +438,25 @@ fn load_meta_persist(dir: &Path, g: &mut MetaCache) {
             continue;
         };
         g.edges.insert(k, MetaEdge { ip, at, unix: v.unix });
+    }
+}
+
+/// Журнал Meta-резолвера (`<data_dir>\logs\meta.log`): какие edge-IP выбраны,
+/// когда проверка перестала проходить и какой TLS-профиль сработал. Помогает
+/// разбирать жалобы «Meta то работает, то нет» без перезапуска с логами.
+fn meta_log(dir: &Path, msg: &str) {
+    use std::io::Write;
+    let log_dir = dir.join("logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let path = log_dir.join("meta.log");
+    if let Ok(md) = std::fs::metadata(&path) {
+        if md.len() > 512 * 1024 {
+            let _ = std::fs::remove_file(log_dir.join("meta.log.1"));
+            let _ = std::fs::rename(&path, log_dir.join("meta.log.1"));
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{} {}", chrono::Local::now().format("%H:%M:%S"), msg);
     }
 }
 
@@ -551,9 +575,26 @@ pub fn cached_meta_edge(host: &str) -> Option<Ipv4Addr> {
         }
         return Some(edge.ip);
     }
-    if let Ok(mut g) = meta_cache_state().lock() {
+    let dir = {
+        let mut g = match meta_cache_state().lock() {
+            Ok(g) => g,
+            Err(_) => return None,
+        };
         g.edges.remove(&canon);
         save_meta_locked(&g);
+        g.dir.clone()
+    };
+    if let Some(d) = dir {
+        meta_log(
+            &d,
+            &format!(
+                "edge {} for {} ({}) failed TLS check after {}s — re-resolving",
+                edge.ip,
+                host,
+                canon,
+                age.as_secs()
+            ),
+        );
     }
     None
 }
@@ -561,23 +602,33 @@ pub fn cached_meta_edge(host: &str) -> Option<Ipv4Addr> {
 /// Запомнить рабочий edge-IP для домена Meta (под canonical-целью хоста).
 pub fn remember_meta_edge(host: &str, ip: Ipv4Addr) {
     let key = norm_host(host);
-    let mut g = match meta_cache_state().lock() {
-        Ok(g) => g,
-        Err(_) => return,
+    let (canon, dir) = {
+        let mut g = match meta_cache_state().lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let canon = g.canon.get(&key).cloned().unwrap_or_else(|| key.clone());
+        if g.edges.len() > 512 {
+            g.edges.clear();
+        }
+        g.edges.insert(
+            canon.clone(),
+            MetaEdge {
+                ip,
+                at: Instant::now(),
+                unix: crate::util::now_unix(),
+            },
+        );
+        save_meta_locked(&g);
+        (canon, g.dir.clone())
     };
-    let canon = g.canon.get(&key).cloned().unwrap_or_else(|| key.clone());
-    if g.edges.len() > 512 {
-        g.edges.clear();
+    if let Some(d) = dir {
+        let prof = current_meta_profile(&d);
+        meta_log(
+            &d,
+            &format!("edge ok: {} for {} ({}) profile={}", ip, host, canon, prof),
+        );
     }
-    g.edges.insert(
-        canon,
-        MetaEdge {
-            ip,
-            at: Instant::now(),
-            unix: crate::util::now_unix(),
-        },
-    );
-    save_meta_locked(&g);
 }
 
 /// Прогрев при старте локального DNS-прокси: заранее подбираем рабочие edge-IP
@@ -701,9 +752,24 @@ pub fn resolve_a_uncached(host: &str) -> Result<(Vec<Ipv4Addr>, u64), String> {
                     return Ok((vec![ip], META_TTL_SECS));
                 }
             }
+            // Ни один профиль не сработал — возвращаем прежний профиль, чтобы
+            // не оставить native-движок с заведомо нерабочим номером.
+            if let Some(d) = &dir {
+                set_meta_profile(d, start);
+            }
         }
         // Достижимый IP найти не удалось (или doh.sb недоступен) — отдаём
         // обычный ответ fallback-резолверов с коротким кэшем (15–60 с).
+        if let Some(d) = meta_cache_state().lock().ok().and_then(|g| g.dir.clone()) {
+            meta_log(
+                &d,
+                &format!(
+                    "no reachable edge for {} (candidates={}), fallback resolver",
+                    host,
+                    candidates.len()
+                ),
+            );
+        }
         let mut errs = 0u32;
         for url in &urls[1..] {
             match fetch_ips(host, url) {

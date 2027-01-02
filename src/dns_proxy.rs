@@ -290,9 +290,10 @@ pub fn resolve_query(q: &[u8], cache: &Cache) -> Vec<u8> {
 /// Кэш ответа 10 минут; если достижимого нет — исходный ответ на 15 с.
 fn resolve_meta_a(q: &[u8], host: &str) -> Option<(Vec<u8>, Duration)> {
     let ttl = Duration::from_secs(crate::doh::META_TTL_SECS);
+    const META_A_TTL: u32 = crate::doh::META_TTL_SECS as u32;
     if crate::doh::canonical_known(host) {
         if let Some(ip) = crate::doh::cached_meta_edge(host) {
-            if let Some(resp) = build_a_response(q, ip, 300) {
+            if let Some(resp) = build_a_response(q, ip, META_A_TTL) {
                 return Some((resp, ttl));
             }
         }
@@ -300,10 +301,20 @@ fn resolve_meta_a(q: &[u8], host: &str) -> Option<(Vec<u8>, Duration)> {
     // Если edge ещё не найден (или устарел) — запускаем общий поиск с
     // перебором TLS-профилей Meta и синтетическим A-ответом на рабочий IP.
     if crate::doh::cached_meta_edge(host).is_none() {
-        let _ = crate::doh::resolve_a_uncached(host);
-        if let Some(ip) = crate::doh::cached_meta_edge(host) {
-            if let Some(resp) = build_a_response(q, ip, 300) {
-                return Some((resp, ttl));
+        if let Ok((ips, short_ttl)) = crate::doh::resolve_a_uncached(host) {
+            if let Some(ip) = crate::doh::cached_meta_edge(host) {
+                if let Some(resp) = build_a_response(q, ip, META_A_TTL) {
+                    return Some((resp, ttl));
+                }
+            }
+            // Рабочий edge не найден (DPI/обход сейчас не пускают): отдаём
+            // fallback-IP с коротким TTL, чтобы клиент повторил запрос после
+            // восстановления, а не ждал снова 10 минут.
+            if let Some(ip) = ips.first().copied() {
+                let a_ttl = (short_ttl as u32).clamp(5, 30);
+                if let Some(resp) = build_a_response(q, ip, a_ttl) {
+                    return Some((resp, Duration::from_secs(a_ttl as u64)));
+                }
             }
         }
     }
@@ -317,7 +328,7 @@ fn resolve_meta_a(q: &[u8], host: &str) -> Option<(Vec<u8>, Duration)> {
             // 2) уже знаем рабочий edge пула (кэш/прогрев/другой поддомен)
             if let Some(ip) = crate::doh::cached_meta_edge(host) {
                 let mut r = resp;
-                rewrite_a_records(&mut r, ip, 300);
+                rewrite_a_records(&mut r, ip, META_A_TTL);
                 return Some((r, ttl));
             }
             // 3) быстрый путь: IP из ответа проходит TLS-рукопожатие
@@ -325,7 +336,7 @@ fn resolve_meta_a(q: &[u8], host: &str) -> Option<(Vec<u8>, Duration)> {
             let ok = crate::doh::filter_tls_reachable_parallel(host, &ips, 1200);
             if let Some(ip) = ok.first().copied() {
                 let mut r = resp;
-                rewrite_a_records(&mut r, ip, 300);
+                rewrite_a_records(&mut r, ip, META_A_TTL);
                 crate::doh::remember_meta_edge(host, ip);
                 return Some((r, ttl));
             }
@@ -363,7 +374,7 @@ fn resolve_meta_a(q: &[u8], host: &str) -> Option<(Vec<u8>, Duration)> {
                 .find(|r| find_a_records(r).iter().any(|x| x.2 == ip))
                 .cloned()
                 .unwrap_or_else(|| responses[0].clone());
-            rewrite_a_records(&mut resp, ip, 300);
+            rewrite_a_records(&mut resp, ip, META_A_TTL);
             return Some((resp, ttl));
         }
         let mut ips: Vec<Ipv4Addr> = Vec::new();
@@ -382,7 +393,7 @@ fn resolve_meta_a(q: &[u8], host: &str) -> Option<(Vec<u8>, Duration)> {
                 .find(|r| find_a_records(r).iter().any(|x| x.2 == ip))
                 .cloned()
                 .unwrap_or_else(|| responses[0].clone());
-            rewrite_a_records(&mut resp, ip, 300);
+            rewrite_a_records(&mut resp, ip, META_A_TTL);
             crate::doh::remember_meta_edge(host, ip);
             return Some((resp, ttl));
         }
