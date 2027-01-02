@@ -554,6 +554,10 @@ pub fn t(s: &'static str) -> &'static str {
         "Весь трафик через WARP при запуске Apex" => "All traffic via WARP while Apex runs",
         "Если игра не подключается при туннелировании только Apex/EA: при запуске Apex Legends через WARP пойдёт весь IPv4, а после выхода туннель автоматически выключится." => "If the game fails to connect when only Apex/EA traffic is tunneled: while Apex Legends runs, all IPv4 goes through WARP, and the tunnel turns off automatically after exit.",
         "включено" => "enabled",
+        "Проверить WARP" => "Check WARP",
+        "Проверка WARP…" => "Checking WARP…",
+        "Проверка WARP" => "WARP check",
+        "Проверяет реальный WireGuard-handshake с Cloudflare WARP, не меняя маршрутизацию." => "Performs a real WireGuard handshake with Cloudflare WARP without changing routing.",
         _ => s,
     }
 }
@@ -717,6 +721,8 @@ pub fn fmt_t(template: &'static str, args: &[String]) -> String {
         "{} · {} · WARP {}" => "{} · {} · WARP {}",
         "v{} · автообновление GitHub" => "v{} · GitHub auto-update",
         "Приложения: {}" => "Applications: {}",
+        "WARP доступен: {}" => "WARP is reachable: {}",
+        "WARP недоступен: {}" => "WARP is unavailable: {}",
         other => other,
         }
     };

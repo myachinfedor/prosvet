@@ -38,6 +38,25 @@ fn main() {
         }
         return;
     }
+    if cmd == "warp-check" {
+        let dir = args.get(1).map(PathBuf::from).unwrap_or_else(|| {
+            std::env::var_os("PROSVET_DATA")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("APPDATA")
+                        .map(|a| PathBuf::from(a).join("Prosvet"))
+                })
+                .unwrap_or_else(|| std::env::temp_dir().join("prosvet-warp"))
+        });
+        match prosvet::warp_tunnel::check_connection(&dir) {
+            Ok(msg) => println!("WARPCHECK_OK {}", msg),
+            Err(e) => {
+                println!("WARPCHECK_FAIL {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     match cmd {
         "parse" | "args" | "try" | "stats" | "update" | "add" | "shields" | "sniff" | "intercept" => {
             let rt = args.get(1).cloned().unwrap_or_else(|| {
@@ -589,7 +608,7 @@ fn main() {
             }
         }
         _ => {
-            println!("prosvet-cli commands: parse|args|try|stats|update|appupdate check|download|add|shields|procs|probe|doh|hosts|tg-check|diag|warp-reg|sniff|intercept|autostart [on|off] (runtime_dir for parse/args/try/sniff/intercept)");
+            println!("prosvet-cli commands: parse|args|try|stats|update|appupdate check|download|add|shields|procs|probe|doh|hosts|tg-check|diag|warp-reg|warp-check|sniff|intercept|autostart [on|off] (runtime_dir for parse/args/try/sniff/intercept)");
         }
     }
 }

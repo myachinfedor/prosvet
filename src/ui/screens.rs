@@ -3456,6 +3456,83 @@ impl App {
                     }
                 }
                 ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    if btn(
+                        ui,
+                        &p,
+                        if self.warp_check_busy {
+                            crate::i18n::t("Проверка WARP…")
+                        } else {
+                            crate::i18n::t("Проверить WARP")
+                        },
+                        false,
+                        true,
+                        !self.warp_check_busy,
+                    ) {
+                        self.warp_check_busy = true;
+                        self.warp_check_result = None;
+                        let data_dir = self.backend.paths.data_dir.clone();
+                        let ctx = ui.ctx().clone();
+                        self.spawn_bg(&ctx, move || {
+                            let res = crate::warp_tunnel::check_connection(&data_dir);
+                            Box::new(move |app: &mut crate::ui::App| {
+                                app.warp_check_busy = false;
+                                match &res {
+                                    Ok(msg) => {
+                                        let d = crate::i18n::fmt_t("WARP доступен: {}", &[msg.clone()]);
+                                        app.backend.push_event(1, crate::i18n::t("Проверка WARP"), &d);
+                                        app.toast(Some(d));
+                                    }
+                                    Err(e) => {
+                                        let d = crate::i18n::fmt_t(
+                                            "WARP недоступен: {}",
+                                            &[util::truncate_chars(e, 160)],
+                                        );
+                                        app.backend.push_event(3, crate::i18n::t("Проверка WARP"), &d);
+                                        app.toast(Some(util::truncate_chars(&d, 140)));
+                                    }
+                                }
+                                app.warp_check_result = Some(res);
+                            })
+                        });
+                    }
+                    dim_label(
+                        ui,
+                        crate::i18n::t("Проверяет реальный WireGuard-handshake с Cloudflare WARP, не меняя маршрутизацию."),
+                        12.0,
+                        p.dim,
+                    );
+                });
+                if let Some(res) = &self.warp_check_result {
+                    ui.add_space(3.0);
+                    match res {
+                        Ok(msg) => {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(crate::i18n::fmt_t("WARP доступен: {}", &[msg.clone()]))
+                                        .size(12.5)
+                                        .color(p.green_txt),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        Err(e) => {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(crate::i18n::fmt_t(
+                                        "WARP недоступен: {}",
+                                        &[util::truncate_chars(e, 200)],
+                                    ))
+                                    .size(12.5)
+                                    .color(p.bad),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                }
+                ui.add_space(6.0);
                 hline(ui, &p);
                 ui.add_space(4.0);
                 dim_label(ui, crate::i18n::fmt_t("Стратегия: {} · библиотека: {} шт.", &[format!("{}", cfg.strategy), format!("{}", self.snap.library.len())]), 12.0, p.dim);

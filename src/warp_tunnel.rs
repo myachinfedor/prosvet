@@ -831,6 +831,16 @@ impl WarpTunnel {
         self.fail_open
     }
 
+    /// Адрес WARP-endpoint, с которым установлен handshake.
+    pub fn endpoint(&self) -> SocketAddr {
+        self.endpoint
+    }
+
+    /// Внутренний IPv4, выданный Cloudflare WARP этому устройству.
+    pub fn warp_ip(&self) -> Ipv4Addr {
+        self.warp_ip
+    }
+
     fn log(&self, msg: &str) {
         if let Ok(mut f) = OpenOptions::new()
             .create(true)
@@ -1268,6 +1278,20 @@ fn inject_inbound(
         return handle.send_inbound(pkt, if_idx, sub_if_idx).is_ok();
     }
     false
+}
+
+/// Проверка WARP-соединения: загрузить (или зарегистрировать) конфиг и
+/// выполнить реальный preflight-handshake с перебором endpoint'ов, не меняя
+/// маршрутизацию и не открывая WinDivert. Возвращает описание подключения.
+pub fn check_connection(data_dir: &Path) -> Result<String, String> {
+    load_or_register(data_dir)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tunnel, _filter) = WarpTunnel::start_cancellable(data_dir, cancel)?;
+    Ok(format!(
+        "endpoint {} · WARP IP {}",
+        tunnel.endpoint(),
+        tunnel.warp_ip()
+    ))
 }
 
 #[cfg(test)]

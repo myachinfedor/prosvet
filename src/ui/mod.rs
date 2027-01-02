@@ -180,6 +180,9 @@ pub struct App {
     ui_scale_used: u32,
     tray_tg_error: bool,
     doh_retry_busy: bool,
+    /// Проверка WARP-соединения (preflight-handshake) из настроек.
+    pub warp_check_busy: bool,
+    pub warp_check_result: Option<Result<String, String>>,
 }
 
 pub fn resolve_light(pref: &str) -> bool {
@@ -324,6 +327,8 @@ impl App {
             ui_scale_used,
             tray_tg_error: false,
             doh_retry_busy: false,
+            warp_check_busy: false,
+            warp_check_result: None,
         };
         let hwnd = main_window_hwnd(cc);
         tray::init_service(

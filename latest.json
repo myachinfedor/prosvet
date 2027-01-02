@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.5",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.5/Prosvet.exe",
-    "sha256":  "1409669740d64ad321988f7c46b54aa1f43898f315504cdbb7978bdd22879228",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.5/Prosvet-cli.exe",
-    "sha256_cli":  "f6303027c3d002be49c0f1118fcf3199fabe665659b09dcf6e0f46bc7a05ff0b",
-    "notes":  "Prosvet 1.1.5: option to route all IPv4 through WARP while Apex Legends runs (Apex-only mode plaque)"
+    "version":  "1.1.6",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.6/Prosvet.exe",
+    "sha256":  "c76d6320c5a5db511e9c9dfd19353c9b5ce61a7047c45eb103929983ae0d3efc",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.6/Prosvet-cli.exe",
+    "sha256_cli":  "b6480c2d0e38b7662d55ebeecb2c46f790a9db1b6314d1c8c1fe5cb49cdbba13",
+    "notes":  "Prosvet 1.1.6: WARP connection check (UI button + CLI warp-check)"
 }
