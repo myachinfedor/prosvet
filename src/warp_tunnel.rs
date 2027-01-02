@@ -39,6 +39,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 /// время игра/созвон успевали отвалиться, поэтому теперь 8 с (данные через
 /// WARP дополнительно проверяются ещё на preflight).
 const DEAD_TIMEOUT: Duration = Duration::from_secs(8);
+/// Для MASQUE поток живёт на TCP/TLS и сам сообщает о закрытии, поэтому
+/// таймер «нет ответов» мягче (не ловим ложный fail-open на односторонних
+/// пакетах вроде TCP ACK).
+const MASQUE_DEAD_TIMEOUT: Duration = Duration::from_secs(25);
 /// Таймаут проверки данных через туннель на preflight (DNS-запрос к 1.1.1.1).
 const DATA_PROBE_TIMEOUT: Duration = Duration::from_millis(1800);
 
@@ -474,6 +478,21 @@ fn udp_ports(pkt: &[u8], l4: usize) -> Option<(u16, u16)> {
         return None;
     }
     Some((read_u16(pkt, l4), read_u16(pkt, l4 + 2)))
+}
+
+/// Ждёт ли исходящий пакет ответа (чтобы не взводить fail-open по чистым
+/// TCP ACK, которые не порождают обратного трафика).
+fn expects_reply(proto: u8, pkt: &[u8], ihl: usize) -> bool {
+    if proto == 17 {
+        return true;
+    }
+    if proto == 6 && pkt.len() >= ihl + 20 {
+        let doff = ((pkt[ihl + 12] >> 4) as usize) * 4;
+        let flags = pkt[ihl + 13];
+        let payload = pkt.len().saturating_sub(ihl + doff);
+        return (flags & 0x03) != 0 || payload > 0; // SYN/FIN или данные
+    }
+    false
 }
 
 fn is_direct_dst(ip: Ipv4Addr) -> bool {
@@ -1730,7 +1749,10 @@ impl WarpTunnel {
             self.first_tx = Some(now);
         }
         self.last_tx = Some(now);
-        if self.ready && self.no_reply_since.is_none() {
+        // Таймер «нет ответа» взводим только пакетами, которые реально ждут
+        // ответа: чистые TCP ACK не вызывают ответного трафика и раньше давали
+        // ложный fail-open на живом туннеле.
+        if self.ready && self.no_reply_since.is_none() && expects_reply(proto, pkt, ihl) {
             self.no_reply_since = Some(now);
         }
         if let Some(m) = &self.masque {
@@ -2013,14 +2035,19 @@ impl WarpTunnel {
                 .first_tx
                 .map(|t| !self.ready && t.elapsed() >= HANDSHAKE_TIMEOUT)
                 .unwrap_or(false);
-            // Только при установленной сессии и непрерывной отправке без
-            // аутентифицированных ответов 25 с. no_reply_since сбрасывается
-            // на каждом входящем authenticated-пакете, поэтому первый пакет
-            // после долгого простоя не вызывает ложный fail-open.
+            // Только при установленной сессии и непрерывной отправке пакетов,
+            // ожидающих ответа, без аутентифицированных ответов (8 с для
+            // WireGuard, 25 с для MASQUE). no_reply_since сбрасывается на
+            // каждом входящем пакете, а чистые ACK его не взводят.
+            let dead_timeout = if self.masque.is_some() {
+                MASQUE_DEAD_TIMEOUT
+            } else {
+                DEAD_TIMEOUT
+            };
             let link_dead = self.ready
                 && self
                     .no_reply_since
-                    .is_some_and(|t| t.elapsed() >= DEAD_TIMEOUT);
+                    .is_some_and(|t| t.elapsed() >= dead_timeout);
             if handshake_dead || link_dead {
                 self.fail_open = true;
                 if !self.fail_logged {
@@ -2345,6 +2372,30 @@ mod tests {
         assert!(c.iter().any(|e| e == "162.159.192.7:1701"));
         assert!(c.iter().any(|e| e == "162.159.193.1:2408"));
         assert!(c.iter().any(|e| e == "162.159.192.1:4500"));
+    }
+
+    #[test]
+    fn expects_reply_only_for_packets_that_get_answers() {
+        let mut ack = vec![0u8; 40];
+        ack[0] = 0x45;
+        ack[9] = 6;
+        ack[20 + 12] = 0x50;
+        ack[20 + 13] = 0x10; // ACK без данных
+        assert!(!expects_reply(6, &ack, 20));
+        ack[20 + 13] = 0x18; // PSH+ACK без данных
+        assert!(!expects_reply(6, &ack, 20));
+        ack[20 + 13] = 0x02; // SYN
+        assert!(expects_reply(6, &ack, 20));
+        ack[20 + 13] = 0x11; // FIN+ACK
+        assert!(expects_reply(6, &ack, 20));
+        let mut data = vec![0u8; 41];
+        data[0] = 0x45;
+        data[9] = 6;
+        data[20 + 12] = 0x50;
+        data[20 + 13] = 0x18;
+        assert!(expects_reply(6, &data, 20));
+        assert!(expects_reply(17, &[0u8; 28], 20));
+        assert!(!expects_reply(1, &[0u8; 28], 20));
     }
 
     #[test]
