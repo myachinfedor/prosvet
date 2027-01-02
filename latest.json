@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.10",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.10/Prosvet.exe",
-    "sha256":  "cf25781cf9cc0ce46a29009217cdb5c328436ea00d0edba5ed4c1b81ae9e36e6",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.10/Prosvet-cli.exe",
-    "sha256_cli":  "f73bd6bb3b1ca0000437da0624342b7dbf1499d1b815b50d975e4b22312dc2a1",
-    "notes":  "Prosvet 1.1.10: Meta stability — shorter edge/DNS cache, TLS recheck, profile restore, meta.log diagnostics"
+    "version":  "1.1.12",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.12/Prosvet.exe",
+    "sha256":  "6134b95d6d2a10502091ba2b8fbcee476b059bb8f244d80a6f1cf30407a9be1c",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.12/Prosvet-cli.exe",
+    "sha256_cli":  "8db1a99f7c470ace6b405022f34bf32f71d9f8abb5afeb0da7c1b7e2c61dcb89",
+    "notes":  "Prosvet 1.1.12: rollback the 1.1.11 UI redesign, previous look restored"
 }
