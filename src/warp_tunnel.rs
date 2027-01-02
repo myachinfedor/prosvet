@@ -594,47 +594,112 @@ fn wg_decrypt_cookie_reply(
     Some(buf)
 }
 
-/// Применить reserved-байты WARP и (для handshake-init) заново посчитать
-/// MAC1/MAC2, потому что MAC покрывает reserved-поле заголовка.
-/// Возвращает MAC1 отправленного handshake-init (нужен для расшифровки cookie reply).
-fn wg_apply_reserved_and_macs(
+/// Как WARP ждёт reserved-байты и MAC в handshake-init. Разные клиенты/сети
+/// Cloudflare трактуют это по-разному, поэтому проверяем все 3 варианта:
+/// - Standard: reserved = 0, MAC по стандартному WireGuard;
+/// - ReservedMac: reserved подставлены ДО расчёта MAC1/MAC2;
+/// - ReservedPost: reserved подставлены ПОСЛЕ расчёта MAC (MAC по нулевым reserved).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WgReservedMode {
+    Standard,
+    ReservedMac,
+    ReservedPost,
+}
+
+impl WgReservedMode {
+    fn label(self) -> &'static str {
+        match self {
+            WgReservedMode::Standard => "standard",
+            WgReservedMode::ReservedMac => "reserved-mac",
+            WgReservedMode::ReservedPost => "reserved-post",
+        }
+    }
+}
+
+const WG_RESERVED_MODES: [WgReservedMode; 3] = [
+    WgReservedMode::Standard,
+    WgReservedMode::ReservedMac,
+    WgReservedMode::ReservedPost,
+];
+
+/// Подготовить исходящий WireGuard-пакет под выбранный вариант reserved/MAC.
+/// Возвращает MAC1 отправленного handshake-init (для расшифровки cookie reply).
+fn wg_finalize_packet(
     data: &mut [u8],
     reserved: [u8; 3],
+    mode: WgReservedMode,
     peer_public: &[u8; 32],
     cookie: Option<&[u8; 16]>,
 ) -> Option<[u8; 16]> {
     if data.len() < 4 || !matches!(data[0], 1 | 2 | 4) {
         return None;
     }
-    // reserved-байты занимают позиции 1..4 WireGuard-заголовка.
-    data[1] = reserved[0];
-    data[2] = reserved[1];
-    data[3] = reserved[2];
-    // Handshake initiation: 148 байт, MAC1 (16) + MAC2 (16) в конце.
-    if data.len() == 148 && data[0] == 1 {
-        let mac1_off = data.len() - 32;
-        let mac1 = wg_mac_blake2s16(&wg_mac1_key(peer_public), &data[..mac1_off]);
-        data[mac1_off..mac1_off + 16].copy_from_slice(&mac1);
-        let mac2_off = data.len() - 16;
-        let mac2 = match cookie {
-            Some(c) => wg_mac_blake2s16(c, &data[..mac2_off]),
-            None => [0u8; 16],
-        };
-        data[mac2_off..].copy_from_slice(&mac2);
-        return Some(mac1);
+    let wire_reserved = match mode {
+        WgReservedMode::Standard => [0, 0, 0],
+        _ => reserved,
+    };
+    // Data/keepalive: MAC не покрывает заголовок, достаточно reserved.
+    if !(data.len() == 148 && data[0] == 1) {
+        data[1] = wire_reserved[0];
+        data[2] = wire_reserved[1];
+        data[3] = wire_reserved[2];
+        return None;
     }
-    None
+    // Handshake initiation: 148 байт, MAC1 (16) + MAC2 (16) в конце.
+    let mac_reserved = match mode {
+        WgReservedMode::ReservedMac => reserved,
+        _ => [0, 0, 0],
+    };
+    data[1] = mac_reserved[0];
+    data[2] = mac_reserved[1];
+    data[3] = mac_reserved[2];
+    let mac1_off = data.len() - 32;
+    let mac1 = wg_mac_blake2s16(&wg_mac1_key(peer_public), &data[..mac1_off]);
+    data[mac1_off..mac1_off + 16].copy_from_slice(&mac1);
+    let mac2_off = data.len() - 16;
+    let mac2 = match cookie {
+        Some(c) => wg_mac_blake2s16(c, &data[..mac2_off]),
+        None => [0u8; 16],
+    };
+    data[mac2_off..].copy_from_slice(&mac2);
+    // reserved в отправляемом пакете могут отличаться от тех, что были при MAC.
+    data[1] = wire_reserved[0];
+    data[2] = wire_reserved[1];
+    data[3] = wire_reserved[2];
+    Some(mac1)
 }
 
+/// Нормализовать входящий пакет WARP для boringtun: если сервер заполняет
+/// reserved-байты (ненулевые), обнуляем их; для handshake response (type 2,
+/// 92 байта) пересчитываем MAC1 нашим публичным ключом. Полезная нагрузка и
+/// receiver_index/counter не затрагиваются.
+fn wg_normalize_incoming(pkt: &mut [u8], own_public: &[u8; 32]) {
+    if pkt.len() < 4 {
+        return;
+    }
+    if pkt[1] != 0 || pkt[2] != 0 || pkt[3] != 0 {
+        pkt[1] = 0;
+        pkt[2] = 0;
+        pkt[3] = 0;
+        if pkt.len() == 92 && pkt[0] == 2 {
+            let mac1_off = pkt.len() - 32;
+            let mac1 = wg_mac_blake2s16(&wg_mac1_key(own_public), &pkt[..mac1_off]);
+            pkt[mac1_off..mac1_off + 16].copy_from_slice(&mac1);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn send_wg(
     sock: &UdpSocket,
     ep: SocketAddr,
     data: &mut [u8],
     reserved: [u8; 3],
+    mode: WgReservedMode,
     peer_public: &[u8; 32],
     cookie: Option<&[u8; 16]>,
 ) -> Option<[u8; 16]> {
-    let mac1 = wg_apply_reserved_and_macs(data, reserved, peer_public, cookie);
+    let mac1 = wg_finalize_packet(data, reserved, mode, peer_public, cookie);
     let _ = sock.send_to(data, ep);
     mac1
 }
@@ -643,6 +708,7 @@ struct Probe {
     tunn: Tunn,
     ep: SocketAddr,
     cand: String,
+    mode: WgReservedMode,
     cookie: Option<[u8; 16]>,
     last_mac1: Option<[u8; 16]>,
 }
@@ -665,8 +731,12 @@ pub struct WarpTunnel {
     endpoint: SocketAddr,
     endpoint_ip: IpAddr,
     reserved: [u8; 3],
-    /// Публичный ключ WARP-пира (для пересчёта MAC1/MAC2 после reserved).
+    /// Какой вариант reserved/MAC сработал при handshake.
+    reserved_mode: WgReservedMode,
+    /// Публичный ключ WARP-пира (для пересчёта MAC1/MAC2).
     peer_public: [u8; 32],
+    /// Наш публичный ключ (для нормализации входящих handshake response).
+    own_public: [u8; 32],
     /// Cookie от сервера (cookie reply) для MAC2 при повторных handshake.
     cookie: Option<[u8; 16]>,
     /// MAC1 последнего отправленного handshake-init.
@@ -699,7 +769,7 @@ pub struct WarpTunnel {
 }
 
 const PREFLIGHT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1500);
-const PREFLIGHT_TOTAL_BUDGET: Duration = Duration::from_secs(15);
+const PREFLIGHT_TOTAL_BUDGET: Duration = Duration::from_secs(20);
 /// Максимальный размер внутреннего IPv4-пакета: boringtun добавляет 32 байта
 /// оверхеда и паникует, если выходной буфер меньше src.len() + 32.
 const MAX_INNER_LEN: usize = 65535 - 32;
@@ -745,6 +815,7 @@ impl WarpTunnel {
         let mut cfg = load_config(data_dir).ok_or_else(|| "нет warp_config.json".to_string())?;
         let priv_bytes = decode_key32(&cfg.private_key, "private_key")?;
         let peer_bytes = decode_key32(&cfg.peer_public_key, "peer_public_key")?;
+        let own_public = *PublicKey::from(&StaticSecret::from(priv_bytes)).as_bytes();
         let warp_ip: Ipv4Addr = cfg
             .address_v4
             .trim()
@@ -802,157 +873,195 @@ impl WarpTunnel {
                 }
             }
         }
-        const PROBE_BATCH: usize = 12;
-        let mut winner: Option<(Tunn, SocketAddr, String, Option<[u8; 16]>)> = None;
+        const PROBE_BATCH: usize = 24;
+        let mut winner: Option<(Tunn, SocketAddr, String, Option<[u8; 16]>, WgReservedMode)> = None;
         let mut tried = 0usize;
         let mut got_reply = false;
         let mut replies_total = 0usize;
         let mut cookie_replies = 0usize;
         let mut reply_errors = 0usize;
-        let mut idx = 0usize;
-        'probe: while idx < targets.len() && Instant::now() < deadline {
-            if cancelled() {
-                append_log(data_dir, "preflight cancelled");
-                return Err("preflight cancelled".into());
-            }
-            let end = (idx + PROBE_BATCH).min(targets.len());
-            let mut pending: Vec<Probe> = Vec::new();
-            // Выбросить устаревшие датаграммы от предыдущих пачек/попыток.
-            while outer.recv_from(&mut udp_buf).is_ok() {}
-            for (cand, ep) in &targets[idx..end] {
-                let tunn = Tunn::new(
-                    StaticSecret::from(priv_bytes),
-                    PublicKey::from(peer_bytes),
-                    None,
-                    Some(25),
-                    random_tunnel_index(),
-                    None,
-                );
-                tried += 1;
-                let mut pr = Probe {
-                    tunn,
-                    ep: *ep,
-                    cand: cand.clone(),
-                    cookie: None,
-                    last_mac1: None,
-                };
-                let mut mac1 = None;
-                if let TunnResult::WriteToNetwork(data) =
-                    pr.tunn.format_handshake_initiation(&mut wg_buf, false)
-                {
-                    mac1 = send_wg(&outer, pr.ep, data, reserved, &peer_bytes, pr.cookie.as_ref());
-                }
-                pr.last_mac1 = mac1;
-                pending.push(pr);
-            }
-            let batch_deadline = (Instant::now() + PREFLIGHT_ATTEMPT_TIMEOUT).min(deadline);
-            let mut last_init = Instant::now();
-            while Instant::now() < batch_deadline && !pending.is_empty() {
+        // Перебираем все 3 варианта reserved/MAC: сначала стандартный
+        // WireGuard, затем reserved с пересчитанным MAC, затем reserved после MAC.
+        'probe: for mode in WG_RESERVED_MODES {
+            let mut idx = 0usize;
+            while idx < targets.len() && Instant::now() < deadline {
                 if cancelled() {
                     append_log(data_dir, "preflight cancelled");
                     return Err("preflight cancelled".into());
                 }
-                // Повтор handshake-init каждые 400 мс (UDP может теряться).
-                if last_init.elapsed() >= Duration::from_millis(400) {
-                    last_init = Instant::now();
-                    for pr in pending.iter_mut() {
-                        if let TunnResult::WriteToNetwork(data) =
-                            pr.tunn.format_handshake_initiation(&mut wg_buf, true)
-                        {
-                            pr.last_mac1 = send_wg(
-                                &outer,
-                                pr.ep,
-                                data,
-                                reserved,
-                                &peer_bytes,
-                                pr.cookie.as_ref(),
-                            );
-                        }
+                let end = (idx + PROBE_BATCH).min(targets.len());
+                let mut pending: Vec<Probe> = Vec::new();
+                // Выбросить устаревшие датаграммы от предыдущих пачек/вариантов.
+                while outer.recv_from(&mut udp_buf).is_ok() {}
+                for (cand, ep) in &targets[idx..end] {
+                    let tunn = Tunn::new(
+                        StaticSecret::from(priv_bytes),
+                        PublicKey::from(peer_bytes),
+                        None,
+                        Some(25),
+                        random_tunnel_index(),
+                        None,
+                    );
+                    tried += 1;
+                    let mut pr = Probe {
+                        tunn,
+                        ep: *ep,
+                        cand: cand.clone(),
+                        mode,
+                        cookie: None,
+                        last_mac1: None,
+                    };
+                    let mut mac1 = None;
+                    if let TunnResult::WriteToNetwork(data) =
+                        pr.tunn.format_handshake_initiation(&mut wg_buf, false)
+                    {
+                        mac1 = send_wg(
+                            &outer,
+                            pr.ep,
+                            data,
+                            reserved,
+                            pr.mode,
+                            &peer_bytes,
+                            pr.cookie.as_ref(),
+                        );
                     }
+                    pr.last_mac1 = mac1;
+                    pending.push(pr);
                 }
-                match outer.recv_from(&mut udp_buf) {
-                    Ok((n, src)) => {
-                        let Some(pos) = pending.iter().position(|p| p.ep == src) else {
-                            continue;
-                        };
-                        got_reply = true;
-                        replies_total += 1;
-                        // Cookie reply (type 3, 64 байта): расшифровываем,
-                        // запоминаем cookie и продолжаем ждать handshake response.
-                        if n >= 64 && udp_buf[0] == 3 {
-                            let last_mac = pending[pos].last_mac1;
-                            if let Some(m) = last_mac {
-                                if let Some(c) =
-                                    wg_decrypt_cookie_reply(&udp_buf[..n], &peer_bytes, &m)
-                                {
-                                    pending[pos].cookie = Some(c);
-                                    cookie_replies += 1;
-                                    if cookie_replies <= 3 {
-                                        append_log(
-                                            data_dir,
-                                            &format!("preflight cookie reply from {}", src),
-                                        );
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                        let mut pr = pending.swap_remove(pos);
-                        match pr.tunn.decapsulate(Some(src.ip()), &udp_buf[..n], &mut wg_buf) {
-                            TunnResult::WriteToNetwork(data) => {
-                                send_wg(
+                let batch_deadline = (Instant::now() + PREFLIGHT_ATTEMPT_TIMEOUT).min(deadline);
+                let mut last_init = Instant::now();
+                while Instant::now() < batch_deadline && !pending.is_empty() {
+                    if cancelled() {
+                        append_log(data_dir, "preflight cancelled");
+                        return Err("preflight cancelled".into());
+                    }
+                    // Повтор handshake-init каждые 400 мс (UDP может теряться).
+                    if last_init.elapsed() >= Duration::from_millis(400) {
+                        last_init = Instant::now();
+                        for pr in pending.iter_mut() {
+                            if let TunnResult::WriteToNetwork(data) =
+                                pr.tunn.format_handshake_initiation(&mut wg_buf, true)
+                            {
+                                pr.last_mac1 = send_wg(
                                     &outer,
                                     pr.ep,
                                     data,
                                     reserved,
+                                    pr.mode,
                                     &peer_bytes,
                                     pr.cookie.as_ref(),
-                                );
-                                append_log(
-                                    data_dir,
-                                    &format!("preflight handshake ok: {}", pr.cand),
-                                );
-                                winner = Some((pr.tunn, pr.ep, pr.cand, pr.cookie));
-                                break 'probe;
-                            }
-                            TunnResult::Done => {
-                                // Служебный cookie-ответ (не распознанный выше):
-                                // handshake ещё не завершён, ждём дальше.
-                                cookie_replies += 1;
-                                if cookie_replies <= 3 {
-                                    append_log(
-                                        data_dir,
-                                        &format!("preflight Done reply from {}", src),
-                                    );
-                                }
-                                pending.push(pr);
-                            }
-                            TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..) => {
-                                append_log(
-                                    data_dir,
-                                    &format!("preflight handshake ok: {}", pr.cand),
-                                );
-                                winner = Some((pr.tunn, pr.ep, pr.cand, pr.cookie));
-                                break 'probe;
-                            }
-                            TunnResult::Err(e) => {
-                                reply_errors += 1;
-                                append_log(
-                                    data_dir,
-                                    &format!("preflight {} reply error: {:?}", src, e),
                                 );
                             }
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(8));
+                    match outer.recv_from(&mut udp_buf) {
+                        Ok((n, src)) => {
+                            let Some(pos) = pending.iter().position(|p| p.ep == src) else {
+                                continue;
+                            };
+                            got_reply = true;
+                            replies_total += 1;
+                            // Cookie reply (type 3, 64 байта): расшифровываем,
+                            // запоминаем cookie и продолжаем ждать handshake response.
+                            if n >= 64 && udp_buf[0] == 3 {
+                                let last_mac = pending[pos].last_mac1;
+                                if let Some(m) = last_mac {
+                                    if let Some(c) =
+                                        wg_decrypt_cookie_reply(&udp_buf[..n], &peer_bytes, &m)
+                                    {
+                                        pending[pos].cookie = Some(c);
+                                        cookie_replies += 1;
+                                        if cookie_replies <= 6 {
+                                            append_log(
+                                                data_dir,
+                                                &format!(
+                                                    "preflight cookie reply from {} [{}]",
+                                                    src,
+                                                    pending[pos].mode.label()
+                                                ),
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            let mut pr = pending.swap_remove(pos);
+                            // Входящий ответ может содержать reserved-байты — нормализуем.
+                            let mut norm = udp_buf[..n].to_vec();
+                            wg_normalize_incoming(&mut norm, &own_public);
+                            match pr.tunn.decapsulate(Some(src.ip()), &norm, &mut wg_buf) {
+                                TunnResult::WriteToNetwork(data) => {
+                                    send_wg(
+                                        &outer,
+                                        pr.ep,
+                                        data,
+                                        reserved,
+                                        pr.mode,
+                                        &peer_bytes,
+                                        pr.cookie.as_ref(),
+                                    );
+                                    append_log(
+                                        data_dir,
+                                        &format!(
+                                            "preflight handshake ok: {} [{}]",
+                                            pr.cand,
+                                            pr.mode.label()
+                                        ),
+                                    );
+                                    winner = Some((pr.tunn, pr.ep, pr.cand, pr.cookie, pr.mode));
+                                    break 'probe;
+                                }
+                                TunnResult::Done => {
+                                    // Служебный cookie-ответ (не распознанный выше).
+                                    cookie_replies += 1;
+                                    if cookie_replies <= 6 {
+                                        append_log(
+                                            data_dir,
+                                            &format!(
+                                                "preflight Done reply from {} [{}]",
+                                                src,
+                                                pr.mode.label()
+                                            ),
+                                        );
+                                    }
+                                    pending.push(pr);
+                                }
+                                TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..) => {
+                                    append_log(
+                                        data_dir,
+                                        &format!(
+                                            "preflight handshake ok: {} [{}]",
+                                            pr.cand,
+                                            pr.mode.label()
+                                        ),
+                                    );
+                                    winner = Some((pr.tunn, pr.ep, pr.cand, pr.cookie, pr.mode));
+                                    break 'probe;
+                                }
+                                TunnResult::Err(e) => {
+                                    reply_errors += 1;
+                                    append_log(
+                                        data_dir,
+                                        &format!(
+                                            "preflight {} reply error [{}]: {:?}",
+                                            src,
+                                            pr.mode.label(),
+                                            e
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(8));
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(8)),
                     }
-                    Err(_) => std::thread::sleep(Duration::from_millis(8)),
                 }
+                idx = end;
             }
-            idx = end;
         }
-        let Some((tunn, endpoint, winner_cand, winner_cookie)) = winner else {
+        let Some((tunn, endpoint, winner_cand, winner_cookie, winner_mode)) = winner else {
             let reason = if !got_reply {
                 crate::i18n::t(
                     "Нет ответов от Cloudflare WARP — UDP к WARP, вероятно, блокируется провайдером или фаерволом",
@@ -986,13 +1095,16 @@ impl WarpTunnel {
         append_log(
             data_dir,
             &format!(
-                "preflight ok, WireGuard handshake established endpoint={} (tried {} endpoints)",
-                cfg.endpoint, tried
+                "preflight ok, WireGuard handshake established endpoint={} [{}] (tried {} endpoints)",
+                cfg.endpoint,
+                winner_mode.label(),
+                tried
             ),
         );
         println!(
-            "warp-tunnel: preflight ok, WireGuard handshake established endpoint={}",
-            cfg.endpoint
+            "warp-tunnel: preflight ok, WireGuard handshake established endpoint={} [{}]",
+            cfg.endpoint,
+            winner_mode.label()
         );
         let now = Instant::now();
         let wt = WarpTunnel {
@@ -1001,7 +1113,9 @@ impl WarpTunnel {
             endpoint,
             endpoint_ip: endpoint.ip(),
             reserved,
+            reserved_mode: winner_mode,
             peer_public: peer_bytes,
+            own_public,
             cookie: winner_cookie,
             last_mac1: None,
             warp_ip,
@@ -1169,7 +1283,7 @@ impl WarpTunnel {
         let res = self.tunn.encapsulate(pkt, &mut self.wg_buf);
         match res {
             TunnResult::WriteToNetwork(data) => {
-                let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, &self.peer_public, self.cookie.as_ref());
+                let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, self.reserved_mode, &self.peer_public, self.cookie.as_ref());
                 if let Some(m) = mac1 {
                     self.last_mac1 = Some(m);
                 }
@@ -1224,6 +1338,9 @@ impl WarpTunnel {
                 Err(_) => break,
             };
             let now = Instant::now();
+            // Если сервер WARP тоже заполняет reserved-байты, приводим пакет
+            // к стандартному виду, понятному boringtun (пересчёт MAC1 для response).
+            wg_normalize_incoming(&mut self.udp_buf[..n], &self.own_public);
             // Cookie reply от WARP: расшифровываем сами, чтобы потом
             // подставлять MAC2 в пересчитанные handshake-init пакеты.
             if self.udp_buf[0] == 3 && n >= 64 {
@@ -1243,7 +1360,7 @@ impl WarpTunnel {
                     self.ready = true;
                     self.first_tx = None;
                     authenticated = true;
-                    let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, &self.peer_public, self.cookie.as_ref());
+                    let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, self.reserved_mode, &self.peer_public, self.cookie.as_ref());
                 if let Some(m) = mac1 {
                     self.last_mac1 = Some(m);
                 }
@@ -1297,7 +1414,7 @@ impl WarpTunnel {
                 loop {
                     match self.tunn.decapsulate(None, &[], &mut self.wg_buf) {
                         TunnResult::WriteToNetwork(data) => {
-                            let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, &self.peer_public, self.cookie.as_ref());
+                            let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, self.reserved_mode, &self.peer_public, self.cookie.as_ref());
                 if let Some(m) = mac1 {
                     self.last_mac1 = Some(m);
                 }
@@ -1330,7 +1447,7 @@ impl WarpTunnel {
             self.last_timer = now;
             match self.tunn.update_timers(&mut self.wg_buf) {
                 TunnResult::WriteToNetwork(data) => {
-                    let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, &self.peer_public, self.cookie.as_ref());
+                    let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, self.reserved_mode, &self.peer_public, self.cookie.as_ref());
                 if let Some(m) = mac1 {
                     self.last_mac1 = Some(m);
                 }
@@ -1582,15 +1699,28 @@ mod tests {
             panic!("no handshake init");
         };
         let orig = data.to_vec();
+        // Standard: reserved нулевые, MAC1/MAC2 совпадают с boringtun байт-в-байт.
         let mut copy = orig.clone();
-        let mac1 = wg_apply_reserved_and_macs(&mut copy, [0, 0, 0], &s_bytes, None);
+        let mac1 = wg_finalize_packet(&mut copy, [96, 45, 17], WgReservedMode::Standard, &s_bytes, None);
         assert!(mac1.is_some());
-        assert_eq!(copy, orig, "MAC1/MAC2 must match boringtun for zero reserved");
-        // С ненулевыми reserved MAC1 должен измениться (он покрывает reserved).
+        assert_eq!(copy, orig, "standard reserved mode must match boringtun");
+        // ReservedMac: reserved ненулевые и MAC1 пересчитан (отличается).
         let mut copy2 = orig.clone();
-        let mac1b = wg_apply_reserved_and_macs(&mut copy2, [96, 45, 17], &s_bytes, None).unwrap();
+        let mac1b = wg_finalize_packet(&mut copy2, [96, 45, 17], WgReservedMode::ReservedMac, &s_bytes, None).unwrap();
         assert_ne!(mac1b, mac1.unwrap());
         assert_eq!(&copy2[1..4], &[96, 45, 17]);
+        // ReservedPost: reserved ненулевые, но MAC1 остался как у standard.
+        let mut copy3 = orig.clone();
+        let mac1c = wg_finalize_packet(&mut copy3, [96, 45, 17], WgReservedMode::ReservedPost, &s_bytes, None).unwrap();
+        assert_eq!(mac1c, mac1.unwrap());
+        assert_eq!(&copy3[1..4], &[96, 45, 17]);
+        assert_eq!(&copy3[116..132], &orig[116..132]);
+        // Входящий response с reserved-байтами нормализуется для boringtun.
+        let mut fake = vec![0u8; 92];
+        fake[0] = 2;
+        fake[1..4].copy_from_slice(&[96, 45, 17]);
+        wg_normalize_incoming(&mut fake, &s_bytes);
+        assert_eq!(&fake[1..4], &[0, 0, 0]);
     }
 
     #[test]
