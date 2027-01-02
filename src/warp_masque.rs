@@ -47,6 +47,9 @@ pub struct MasqueConfig {
     /// (для ротации WARP-идентичностей).
     #[serde(default)]
     pub fail_count: u32,
+    /// Unix-время последней ротации идентичности (антишторм регистраций).
+    #[serde(default)]
+    pub last_rotate: u64,
 }
 
 fn b64_encode(b: &[u8]) -> String {
@@ -88,10 +91,20 @@ pub fn save_config(data_dir: &Path, cfg: &MasqueConfig) -> Result<(), String> {
 /// зарегистрировать новое устройство (новый ключ/сертификат/токен).
 pub fn rotate_identity(data_dir: &Path) -> Result<MasqueConfig, String> {
     let _g = MASQUE_CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crate::util::now_unix();
     if let Some(cur) = load_config(data_dir) {
+        if cur.last_rotate != 0 && now.saturating_sub(cur.last_rotate) < 900 {
+            return Err(format!(
+                "ротация отложена (антишторм: прошло {} с из 900)",
+                now.saturating_sub(cur.last_rotate)
+            ));
+        }
         let _ = save_named(data_dir, "warp_masque.backup.json", &cur);
     }
-    register(data_dir)
+    let mut cfg = register(data_dir)?;
+    cfg.last_rotate = now;
+    save_config_atomic(data_dir, &cfg)?;
+    Ok(cfg)
 }
 
 fn save_named(data_dir: &Path, name: &str, cfg: &MasqueConfig) -> Result<(), String> {
@@ -254,6 +267,7 @@ pub fn register(data_dir: &Path) -> Result<MasqueConfig, String> {
         access_token: token,
         created: crate::util::now_unix(),
         fail_count: 0,
+        last_rotate: 0,
     };
     save_config_atomic(data_dir, &cfg)?;
     Ok(cfg)
@@ -1094,6 +1108,7 @@ mod tests {
             access_token: "test".into(),
             created: 0,
             fail_count: 0,
+            last_rotate: 0,
         }
     }
 

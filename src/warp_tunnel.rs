@@ -65,6 +65,9 @@ pub struct WarpConfig {
     /// и сдвига порядка endpoint'ов).
     #[serde(default)]
     pub fail_count: u32,
+    /// Unix-время последней ротации идентичности (антишторм регистраций).
+    #[serde(default)]
+    pub last_rotate: u64,
 }
 
 pub fn config_path(data_dir: &Path) -> PathBuf {
@@ -294,6 +297,7 @@ pub fn register(data_dir: &Path) -> Result<WarpConfig, String> {
         created: util::now_unix(),
         alt_endpoints,
         fail_count: 0,
+        last_rotate: 0,
     };
     save_config_atomic(data_dir, &cfg)?;
     Ok(cfg)
@@ -303,7 +307,14 @@ pub fn register(data_dir: &Path) -> Result<WarpConfig, String> {
 /// регистрация нового устройства (новый ключ/reserved).
 pub fn rotate_identity(data_dir: &Path) -> Result<WarpConfig, String> {
     let _g = WARP_CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let now = util::now_unix();
     if let Some(cur) = load_config(data_dir) {
+        if cur.last_rotate != 0 && now.saturating_sub(cur.last_rotate) < 900 {
+            return Err(format!(
+                "ротация отложена (антишторм: прошло {} с из 900)",
+                now.saturating_sub(cur.last_rotate)
+            ));
+        }
         if let Ok(json) = serde_json::to_string_pretty(&cur) {
             let path = data_dir.join("warp_config.backup.json");
             let tmp = data_dir.join(format!("warp_config.backup.json.tmp.{}", std::process::id()));
@@ -312,7 +323,10 @@ pub fn rotate_identity(data_dir: &Path) -> Result<WarpConfig, String> {
             }
         }
     }
-    register(data_dir)
+    let mut cfg = register(data_dir)?;
+    cfg.last_rotate = now;
+    save_config_atomic(data_dir, &cfg)?;
+    Ok(cfg)
 }
 
 fn save_config_atomic(data_dir: &Path, cfg: &WarpConfig) -> Result<(), String> {
@@ -2477,6 +2491,7 @@ mod tests {
             created: 0,
             alt_endpoints: vec!["162.159.192.7:500".into()],
             fail_count: 0,
+            last_rotate: 0,
         };
         let c = endpoint_candidates(&cfg);
         assert_eq!(c[0], "162.159.192.7:2408");

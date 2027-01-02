@@ -1,8 +1,8 @@
 {
-    "version":  "1.4.0",
-    "url":  "https://github.com/Flow-Labs-Team/Prosvet/releases/download/v1.4.0/Prosvet.exe",
-    "sha256":  "4e09f8a08c86a1b6623825efee9544f7b461352cb7d70c73795bcbddbf3f5392",
-    "url_cli":  "https://github.com/Flow-Labs-Team/Prosvet/releases/download/v1.4.0/Prosvet-cli.exe",
-    "sha256_cli":  "25a4cac40e6b0b2310560e96c0b71718d25d0cbfbea6d155082604eaaa5a2b84",
-    "notes":  "Prosvet 1.4.0: MASQUE HTTP/3 (QUIC UDP 443), WARP identity rotation and WG endpoint rotation"
+    "version":  "1.4.1",
+    "url":  "https://github.com/Flow-Labs-Team/Prosvet/releases/download/v1.4.1/Prosvet.exe",
+    "sha256":  "a925d9c38011c2dda46af04b97e6f5f2299080967e68a2626795de98c4521e15",
+    "url_cli":  "https://github.com/Flow-Labs-Team/Prosvet/releases/download/v1.4.1/Prosvet-cli.exe",
+    "sha256_cli":  "bc9a18662624d0acc09c97103b6f6a9deabc3b21bf261d44b0cb83801417e363",
+    "notes":  "Prosvet 1.4.1: anti-storm cooldown for WARP identity rotation (15 min)"
 }
