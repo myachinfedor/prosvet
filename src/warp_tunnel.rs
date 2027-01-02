@@ -186,9 +186,11 @@ fn endpoint_candidates(cfg: &WarpConfig) -> Vec<String> {
     let (host, port) = split_host_port(&cfg.endpoint);
     let port = port.unwrap_or(2408);
     push_unique(&mut out, &cfg.endpoint);
-    // Сначала разнообразие: другие IP Cloudflare на стандартном порту 2408
-    // (и на текущем, если он другой), затем альтернативные UDP-порты того же
-    // хоста и только потом остальные alt-варианты.
+    // Сначала alt-варианты из ответа API (другие IP/порты Cloudflare),
+    // затем статические IP на 2408, альтернативные порты хоста и остальные.
+    for ep in cfg.alt_endpoints.iter().take(8) {
+        push_unique(&mut out, ep);
+    }
     for ip in STATIC_WARP_IPS {
         push_unique(&mut out, &format!("{}:2408", ip));
     }
@@ -204,18 +206,15 @@ fn endpoint_candidates(cfg: &WarpConfig) -> Vec<String> {
             }
         }
     }
-    for ep in cfg.alt_endpoints.iter().take(4) {
-        push_unique(&mut out, ep);
-    }
     for p in WARP_ALT_PORTS {
         if *p == 2408 {
             continue;
         }
-        for ip in &STATIC_WARP_IPS[..4] {
+        for ip in STATIC_WARP_IPS {
             push_unique(&mut out, &format!("{}:{}", ip, p));
         }
     }
-    out.truncate(28);
+    out.truncate(56);
     out
 }
 
@@ -489,25 +488,30 @@ fn clamp_tcp_mss(pkt: &mut [u8], l4: usize, max_mss: u16) {
     }
 }
 
-fn resolve_endpoint(s: &str) -> Result<SocketAddr, String> {
+/// Все IPv4-адреса endpoint'а (для hostname — до 4 адресов из DNS, иначе
+/// фолбэк на статические IP Cloudflare с тем же портом).
+fn resolve_endpoints(s: &str) -> Vec<SocketAddr> {
     if let Ok(a) = s.parse::<SocketAddr>() {
-        return Ok(a);
+        return vec![a];
     }
     if let Ok(iter) = s.to_socket_addrs() {
-        if let Some(v4) = iter.filter(|a| a.is_ipv4()).next() {
-            return Ok(v4);
+        let mut v: Vec<SocketAddr> = iter.filter(|a| a.is_ipv4()).collect();
+        v.sort();
+        v.dedup();
+        v.truncate(4);
+        if !v.is_empty() {
+            return v;
         }
     }
     let port = s
         .rsplit_once(':')
         .and_then(|(_, p)| p.parse::<u16>().ok())
         .unwrap_or(2408);
-    for ip in ["162.159.192.1", "162.159.193.1", "162.159.195.1"] {
-        if let Ok(ip4) = ip.parse::<Ipv4Addr>() {
-            return Ok(SocketAddr::new(IpAddr::V4(ip4), port));
-        }
-    }
-    Err(format!("не удалось разрешить WARP endpoint {}", s))
+    ["162.159.192.1", "162.159.193.1", "162.159.195.1"]
+        .iter()
+        .filter_map(|ip| ip.parse::<Ipv4Addr>().ok())
+        .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+        .collect()
 }
 
 fn decode_key32(s: &str, what: &str) -> Result<[u8; 32], String> {
@@ -576,7 +580,7 @@ pub struct WarpTunnel {
     tcp_reset: u64,
 }
 
-const PREFLIGHT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1200);
+const PREFLIGHT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1500);
 const PREFLIGHT_TOTAL_BUDGET: Duration = Duration::from_secs(15);
 /// Максимальный размер внутреннего IPv4-пакета: boringtun добавляет 32 байта
 /// оверхеда и паникует, если выходной буфер меньше src.len() + 32.
@@ -666,82 +670,98 @@ impl WarpTunnel {
             "warp-tunnel: embedded start endpoint={} warp_ip={} mss={} udp_port={} candidates={}",
             cfg.endpoint, warp_ip, MSS_CLAMP, local_port, candidates.len()
         );
-        // Preflight: перебираем endpoint'ы (основной, alt из API, другие
-        // UDP-порты и IP Cloudflare), пока какой-нибудь не ответит на handshake.
+        // Preflight: проверяем endpoint'ы (основной, alt из API, статические IP
+        // и альтернативные UDP-порты) ПАРАЛЛЕЛЬНО пакетами по 12: через один
+        // UDP-сокет отправляем handshake-init всем кандидатам пачки и слушаем
+        // ответы. Это позволяет за ~1.5 с проверить больше endpoint'ов, чем
+        // последовательный перебор (раньше за 15 с успевало провериться ~13).
         let deadline = Instant::now() + PREFLIGHT_TOTAL_BUDGET;
+        let mut targets: Vec<(String, SocketAddr)> = Vec::new();
+        for cand in &candidates {
+            for ep in resolve_endpoints(cand) {
+                if !targets.iter().any(|(_, a)| *a == ep) {
+                    targets.push((cand.clone(), ep));
+                }
+            }
+        }
+        const PROBE_BATCH: usize = 12;
         let mut winner: Option<(Tunn, SocketAddr, String)> = None;
         let mut tried = 0usize;
-        let mut last_err = String::new();
-        'cand: for cand in &candidates {
+        let mut got_reply = false;
+        let mut idx = 0usize;
+        'probe: while idx < targets.len() && Instant::now() < deadline {
             if cancelled() {
                 append_log(data_dir, "preflight cancelled");
                 return Err("preflight cancelled".into());
             }
-            if Instant::now() >= deadline {
-                break;
-            }
-            let ep = match resolve_endpoint(cand) {
-                Ok(ep) => ep,
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
-            let mut tunn = Tunn::new(
-                StaticSecret::from(priv_bytes),
-                PublicKey::from(peer_bytes),
-                None,
-                Some(25),
-                random_tunnel_index(),
-                None,
-            );
-            tried += 1;
-            let attempt_deadline = (Instant::now() + PREFLIGHT_ATTEMPT_TIMEOUT).min(deadline);
-            // Выбросить устаревшие датаграммы от предыдущих попыток.
+            let end = (idx + PROBE_BATCH).min(targets.len());
+            let mut pending: Vec<(Tunn, SocketAddr, String)> = Vec::new();
+            // Выбросить устаревшие датаграммы от предыдущих пачек/попыток.
             while outer.recv_from(&mut udp_buf).is_ok() {}
-            let mut sent = false;
-            if let TunnResult::WriteToNetwork(data) = tunn.format_handshake_initiation(&mut wg_buf, false) {
-                send_wg(&outer, ep, data, reserved);
-                sent = true;
+            for (cand, ep) in &targets[idx..end] {
+                let mut tunn = Tunn::new(
+                    StaticSecret::from(priv_bytes),
+                    PublicKey::from(peer_bytes),
+                    None,
+                    Some(25),
+                    random_tunnel_index(),
+                    None,
+                );
+                tried += 1;
+                if let TunnResult::WriteToNetwork(data) =
+                    tunn.format_handshake_initiation(&mut wg_buf, false)
+                {
+                    send_wg(&outer, *ep, data, reserved);
+                }
+                pending.push((tunn, *ep, cand.clone()));
             }
-            let mut ok = false;
+            let batch_deadline = (Instant::now() + PREFLIGHT_ATTEMPT_TIMEOUT).min(deadline);
             let mut last_init = Instant::now();
-            while sent && Instant::now() < attempt_deadline {
+            while Instant::now() < batch_deadline && !pending.is_empty() {
                 if cancelled() {
                     append_log(data_dir, "preflight cancelled");
                     return Err("preflight cancelled".into());
                 }
-                // Повтор handshake-init каждые 350 мс (UDP может потеряться).
-                if last_init.elapsed() >= Duration::from_millis(350) {
+                // Повтор handshake-init каждые 400 мс (UDP может теряться).
+                if last_init.elapsed() >= Duration::from_millis(400) {
                     last_init = Instant::now();
-                    if let TunnResult::WriteToNetwork(data) =
-                        tunn.format_handshake_initiation(&mut wg_buf, true)
-                    {
-                        send_wg(&outer, ep, data, reserved);
+                    for (tunn, ep, _) in pending.iter_mut() {
+                        if let TunnResult::WriteToNetwork(data) =
+                            tunn.format_handshake_initiation(&mut wg_buf, true)
+                        {
+                            send_wg(&outer, *ep, data, reserved);
+                        }
                     }
                 }
                 match outer.recv_from(&mut udp_buf) {
                     Ok((n, src)) => {
-                        if src.ip() != ep.ip() {
+                        let Some(pos) = pending.iter().position(|(_, ep, _)| *ep == src) else {
                             continue;
-                        }
-                        match tunn.decapsulate(Some(ep.ip()), &udp_buf[..n], &mut wg_buf) {
+                        };
+                        got_reply = true;
+                        let (mut tunn, ep, cand) = pending.swap_remove(pos);
+                        match tunn.decapsulate(Some(src.ip()), &udp_buf[..n], &mut wg_buf) {
                             TunnResult::WriteToNetwork(data) => {
                                 send_wg(&outer, ep, data, reserved);
-                                ok = true;
-                                break;
+                                append_log(
+                                    data_dir,
+                                    &format!("preflight handshake ok: {}", cand),
+                                );
+                                winner = Some((tunn, ep, cand));
+                                break 'probe;
                             }
                             TunnResult::Done => {
                                 // Cookie reply / служебный пакет: handshake ещё
-                                // не завершён, продолжаем ждать ответ.
+                                // не завершён, возвращаем кандидата в ожидание.
+                                pending.push((tunn, ep, cand));
                             }
-                            TunnResult::WriteToTunnelV4(..) => {
-                                ok = true;
-                                break;
-                            }
-                            TunnResult::WriteToTunnelV6(..) => {
-                                ok = true;
-                                break;
+                            TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..) => {
+                                append_log(
+                                    data_dir,
+                                    &format!("preflight handshake ok: {}", cand),
+                                );
+                                winner = Some((tunn, ep, cand));
+                                break 'probe;
                             }
                             TunnResult::Err(e) => {
                                 if !matches!(e, WireGuardError::IncorrectPacketLength) {
@@ -756,20 +776,19 @@ impl WarpTunnel {
                     Err(_) => std::thread::sleep(Duration::from_millis(8)),
                 }
             }
-            if ok {
-                append_log(
-                    data_dir,
-                    &format!("preflight handshake ok: {}", cand),
-                );
-                winner = Some((tunn, ep, cand.clone()));
-                break 'cand;
-            }
-            last_err = format!("no handshake from {}", cand);
+            idx = end;
         }
         let Some((tunn, endpoint, winner_cand)) = winner else {
+            let reason = if got_reply {
+                crate::i18n::t("Endpoint'ы ответили, но WireGuard-handshake не завершён")
+            } else {
+                crate::i18n::t(
+                    "Нет ответов от Cloudflare WARP — UDP к WARP, вероятно, блокируется провайдером или фаерволом",
+                )
+            };
             let msg = format!(
                 "preflight failed: no WARP handshake (tried {} endpoints): {}",
-                tried, last_err
+                tried, reason
             );
             append_log(data_dir, &msg);
             println!("warp-tunnel: {}", msg);

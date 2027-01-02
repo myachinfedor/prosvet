@@ -558,6 +558,8 @@ pub fn t(s: &'static str) -> &'static str {
         "Проверка WARP…" => "Checking WARP…",
         "Проверка WARP" => "WARP check",
         "Проверяет реальный WireGuard-handshake с Cloudflare WARP, не меняя маршрутизацию." => "Performs a real WireGuard handshake with Cloudflare WARP without changing routing.",
+        "Endpoint'ы ответили, но WireGuard-handshake не завершён" => "Endpoints replied, but the WireGuard handshake did not complete",
+        "Нет ответов от Cloudflare WARP — UDP к WARP, вероятно, блокируется провайдером или фаерволом" => "No replies from Cloudflare WARP — UDP to WARP is likely blocked by the ISP or firewall",
         _ => s,
     }
 }
