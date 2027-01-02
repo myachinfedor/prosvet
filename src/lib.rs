@@ -24,4 +24,4 @@ pub mod warp_tunnel;
 pub mod windivert;
 
 pub const APP_NAME: &str = "Просвет";
-pub const VERSION: &str = "1.1.4";
+pub const VERSION: &str = "1.1.5";

@@ -68,6 +68,10 @@ pub struct Config {
     /// Режим встроенного WARP: "off" | "apex" | "apps" | "all".
     /// None — старый конфиг без поля, мигрируется из apex_warp/apex_warp_all.
     pub warp_mode: Option<String>,
+    /// Для режима "apex": туннелировать весь IPv4, пока запущен Apex Legends
+    /// (автоматически включается при старте игры и выключается после выхода).
+    /// Нужно, если туннелирование только процессов Apex/EA не помогает.
+    pub warp_apex_all: bool,
     /// Приложения (exe в нижнем регистре) для режима "apps".
     pub warp_apps: Vec<String>,
     pub autostart: bool,
@@ -120,6 +124,7 @@ impl Default for Config {
             apex_warp: false,
             apex_warp_all: false,
             warp_mode: None,
+            warp_apex_all: false,
             warp_apps: Vec::new(),
             autostart: false,
             start_minimized: false,
@@ -152,16 +157,13 @@ impl Config {
             }
             changed = true;
         }
-        // Старый конфиг: переносим apex_warp/apex_warp_all в единый warp_mode.
+        // Старый конфиг: apex_warp -> режим "apex", а apex_warp_all ->
+        // «весь IPv4 при запуске Apex» (прежняя семантика: только пока игра идёт).
         if self.warp_mode.is_none() {
-            self.warp_mode = Some(
-                if self.apex_warp {
-                    if self.apex_warp_all { "all" } else { "apex" }
-                } else {
-                    "off"
-                }
-                .to_string(),
-            );
+            self.warp_mode = Some(if self.apex_warp { "apex" } else { "off" }.to_string());
+            if self.apex_warp {
+                self.warp_apex_all = self.apex_warp_all;
+            }
             changed = true;
         }
         changed
@@ -351,14 +353,15 @@ mod tests {
         c.warp_mode = None;
         assert!(c.migrate());
         assert_eq!(c.warp_mode(), "apex");
-        // Старый apex_warp=true + apex_warp_all -> "all".
+        // Старый apex_warp=true + apex_warp_all -> режим "apex" + весь IPv4 при запуске Apex.
         let mut c = Config::default();
         c.doh_proxy_migrated = true;
         c.apex_warp = true;
         c.apex_warp_all = true;
         c.warp_mode = None;
         assert!(c.migrate());
-        assert_eq!(c.warp_mode(), "all");
+        assert_eq!(c.warp_mode(), "apex");
+        assert!(c.warp_apex_all);
         // Старый apex_warp=false -> "off".
         let mut c = Config::default();
         c.doh_proxy_migrated = true;

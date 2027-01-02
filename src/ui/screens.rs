@@ -347,6 +347,7 @@ fn short_when(when: &str) -> String {
 /// Короткая подпись режима WARP для превью в «Настройках».
 fn warp_mode_short(cfg: &crate::config::Config) -> String {
     match cfg.warp_mode() {
+        "apex" if cfg.warp_apex_all => crate::i18n::t("Apex (весь IPv4)").to_string(),
         "apex" => crate::i18n::t("Apex").to_string(),
         "apps" => crate::i18n::t("приложения").to_string(),
         "all" => crate::i18n::t("весь IPv4").to_string(),
@@ -3350,6 +3351,57 @@ impl App {
                     _ => crate::i18n::t("Встроенный WARP выключен — туннелирование не используется."),
                 };
                 dim_label(ui, mode_desc, 12.0, p.muted);
+                if cur_mode == "apex" {
+                    // Плашка-опция для тех, у кого туннелирование только процессов Apex не работает:
+                    // весь IPv4 через WARP автоматически, пока запущен Apex Legends.
+                    ui.add_space(5.0);
+                    let mut apex_all = cfg.warp_apex_all;
+                    let plaque_fill = if apex_all { p.tint_a } else { p.w04 };
+                    let plaque_stroke = if apex_all { lerp(p.stroke, p.accent, 0.5) } else { p.stroke };
+                    egui::Frame::none()
+                        .fill(plaque_fill)
+                        .stroke(Stroke::new(1.0_f32, plaque_stroke))
+                        .rounding(Rounding::same(12.0_f32))
+                        .inner_margin(Margin::same(10.0_f32))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                let text_w = (ui.available_width() - 56.0).max(160.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(text_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(text_w);
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            sb(ui, crate::i18n::t("Весь трафик через WARP при запуске Apex"), 13.0, p.text);
+                                            if apex_all {
+                                                pill(ui, &p, crate::i18n::t("включено"), p.tint_g, p.green_txt);
+                                            }
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(crate::i18n::t(
+                                                    "Если игра не подключается при туннелировании только Apex/EA: при запуске Apex Legends через WARP пойдёт весь IPv4, а после выхода туннель автоматически выключится.",
+                                                ))
+                                                .size(12.0)
+                                                .color(p.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if switch(ui, &p, &mut apex_all) {}
+                                });
+                            });
+                        });
+                    if apex_all != cfg.warp_apex_all {
+                        self.set_cfg(|c| c.warp_apex_all = apex_all);
+                    }
+                }
                 if cur_mode == "apps" {
                     ui.add_space(5.0);
                     let mut remove_app: Option<String> = None;

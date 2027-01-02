@@ -213,7 +213,13 @@ pub(crate) fn warp_desired(
     let want = need && active && native;
     let desired = if want {
         match mode {
-            "apex" => "target",
+            "apex" => {
+                if cfg.warp_apex_all {
+                    "all"
+                } else {
+                    "target"
+                }
+            }
             "apps" => "apps",
             "all" => "all",
             _ => "off",
@@ -3155,6 +3161,9 @@ impl Backend {
                         last_status = status.clone();
                         if status == "on" {
                             let detail = match mode.as_str() {
+                                "apex" if written == "all" => {
+                                    crate::i18n::t("Весь IPv4 идёт через Cloudflare WARP (WireGuard)")
+                                }
                                 "apex" => crate::i18n::t("Трафик Apex Legends идёт через Cloudflare WARP (WireGuard)"),
                                 "apps" => crate::i18n::t("Выбранные приложения идут через Cloudflare WARP (WireGuard)"),
                                 "all" => crate::i18n::t("Весь IPv4 идёт через Cloudflare WARP (WireGuard)"),
@@ -3385,6 +3394,11 @@ mod tests {
         assert_eq!(warp_desired(&c, true, false, true, true), ("target", true));
         assert_eq!(warp_desired(&c, false, false, true, true), ("off", false));
         assert_eq!(warp_desired(&c, true, false, true, false), ("off", true));
+        // Apex + «весь IPv4 при запуске Apex»: all только пока Apex запущен.
+        c.warp_apex_all = true;
+        assert_eq!(warp_desired(&c, true, false, true, true), ("all", true));
+        assert_eq!(warp_desired(&c, false, false, true, true), ("off", false));
+        c.warp_apex_all = false;
         // Выбранные приложения: нужен непустой список и запущенное приложение.
         c.warp_mode = Some("apps".into());
         c.warp_apps = vec!["chrome.exe".into()];

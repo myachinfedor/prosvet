@@ -550,6 +550,10 @@ pub fn t(s: &'static str) -> &'static str {
         "Встроенный WARP недоступен — трафик идёт напрямую" => "Built-in WARP is unavailable — traffic goes direct",
         "Встроенный WARP выключен" => "Built-in WARP is off",
         "Переключите движок на native в настройках, чтобы включить встроенный WARP" => "Switch the engine to native in Settings to enable built-in WARP",
+        "Apex (весь IPv4)" => "Apex (all IPv4)",
+        "Весь трафик через WARP при запуске Apex" => "All traffic via WARP while Apex runs",
+        "Если игра не подключается при туннелировании только Apex/EA: при запуске Apex Legends через WARP пойдёт весь IPv4, а после выхода туннель автоматически выключится." => "If the game fails to connect when only Apex/EA traffic is tunneled: while Apex Legends runs, all IPv4 goes through WARP, and the tunnel turns off automatically after exit.",
+        "включено" => "enabled",
         _ => s,
     }
 }
