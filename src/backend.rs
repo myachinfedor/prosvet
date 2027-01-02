@@ -1562,7 +1562,10 @@ fn run_autopilot(
         s.test_progress = Some((0, library.len(), String::new()));
     });
 
-    AUTOPILOT_CANCEL.store(false, Ordering::Relaxed);
+    if autopilot_cancelled() {
+        upd_snap(snap, |s| s.busy = None);
+        return;
+    }
     let total = library.len();
     let mut rows: Vec<TestRow> = Vec::new();
     for (i, strat) in library.iter().enumerate() {
@@ -1873,7 +1876,10 @@ fn run_native_autopilot(
         s.native_stats = None;
     });
 
-    AUTOPILOT_CANCEL.store(false, Ordering::Relaxed);
+    if autopilot_cancelled() {
+        upd_snap(snap, |s| s.busy = None);
+        return;
+    }
     let mut rows: Vec<TestRow> = Vec::new();
     for (i, strat) in library.iter().enumerate() {
         if autopilot_cancelled() {
@@ -2624,6 +2630,7 @@ fn controller_loop(
                         let busy = snap.lock().map(|s| s.busy.is_some()).unwrap_or(false);
                         let can_autopilot = ctl.native || !library.is_empty();
                         if !busy && can_autopilot {
+                            AUTOPILOT_CANCEL.store(false, Ordering::Relaxed);
                             last_auto_switch = Some(Instant::now());
                             push_event(
                                 &snap,
@@ -2857,6 +2864,9 @@ fn controller_loop(
                 Cmd::RunAutopilot => {
                     let busy = snap.lock().map(|s| s.busy.is_some()).unwrap_or(false);
                     if !busy {
+                        // Сброс отмены — здесь, до блокирующих операций воркера,
+                        // чтобы Stop/Pause/Quit во время подготовки не терялись.
+                        AUTOPILOT_CANCEL.store(false, Ordering::Relaxed);
                         run_autopilot(&mut ctl, &paths, &cfg, &snap, &library);
                     }
                 }
@@ -3022,6 +3032,7 @@ impl Backend {
         if let Some(u) = stats.updated {
             if cfg.last_update.map(|x| u > x).unwrap_or(true) {
                 cfg.last_update = Some(u);
+                let _ = config::save(&paths.data_dir, &cfg);
             }
         }
         let elevated = procs::is_elevated();
@@ -3336,14 +3347,27 @@ impl Backend {
     pub fn set_config(&self, f: impl FnOnce(&mut Config)) -> Result<(), String> {
         let res = {
             let mut c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
-            f(&mut c);
-            config::save(&self.paths.data_dir, &c)
+            // Мутируем копию: при ошибке сохранения in-memory конфиг не должен
+            // расходиться с файлом.
+            let mut next = c.clone();
+            f(&mut next);
+            match config::save(&self.paths.data_dir, &next) {
+                Ok(()) => {
+                    *c = next;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
         };
         if let Err(e) = &res {
             let mut s = self.snap.lock().unwrap_or_else(|e| e.into_inner());
             s.last_config_error = Some(e.clone());
+        } else if let Ok(mut s) = self.snap.lock() {
+            s.last_config_error = None;
         }
-        let _ = self.tx.send(Cmd::ConfigChanged);
+        if res.is_ok() {
+            let _ = self.tx.send(Cmd::ConfigChanged);
+        }
         res
     }
 

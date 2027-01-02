@@ -1482,7 +1482,7 @@ impl App {
             };
             let stats: [(&str, String); 4] = [
                 (crate::i18n::t("Приложений под защитой"), shield::protected_total(&cfg).to_string()),
-                (crate::i18n::t("Запущено лаунчеров / вручную"), format!("{} / {}", pause_hits.len(), snap.shield_running.len().saturating_sub(pause_hits.len()))),
+                (crate::i18n::t("Запущено лаунчеров / вручную"), format!("{} / {}", snap.shield_running.len().saturating_sub(pause_hits.len()), pause_hits.len())),
                 (crate::i18n::t("Пауз из-за приложений"), snap.pauses.to_string()),
                 (crate::i18n::t("Обход сейчас"), engine_txt.to_string()),
             ];

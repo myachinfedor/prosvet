@@ -351,14 +351,14 @@ pub fn elevated_relaunch_args() -> Vec<String> {
         let d = d.trim();
         if !d.is_empty() {
             v.push("--data".to_string());
-            v.push(format!("\"{}\"", d));
+            v.push(crate::util::win_quote_arg(d));
         }
     }
     if let Ok(r) = std::env::var("PROSVET_RUNTIME") {
         let r = r.trim();
         if !r.is_empty() {
             v.push("--runtime".to_string());
-            v.push(format!("\"{}\"", r));
+            v.push(crate::util::win_quote_arg(r));
         }
     }
     v
@@ -369,21 +369,14 @@ pub fn relaunch_elevated(extra_args: &[String]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe_s = exe.display().to_string().replace('\'', "''");
     let args_s = extra_args.join(" ").replace('\'', "''");
+    // try/catch + exit 1: отмена UAC должна вернуть ошибку, а не «успех».
     let ps = format!(
-        "Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs",
+        "try {{ Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -ErrorAction Stop; exit 0 }} catch {{ exit 1 }}",
         exe_s, args_s
     );
     // Абсолютный путь к powershell, а не поиск по PATH/текущему каталогу
     // (иначе подложенный powershell.exe выполнится с повышением прав).
-    let ps_exe = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let ps_exe = if ps_exe.exists() {
-        ps_exe
-    } else {
-        crate::util::powershell_exe()
-    };
+    let ps_exe = crate::util::powershell_exe();
     let status = Command::new(ps_exe)
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
         .creation_flags(CREATE_NO_WINDOW)

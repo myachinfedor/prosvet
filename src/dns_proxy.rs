@@ -275,7 +275,10 @@ pub fn resolve_query(q: &[u8], cache: &Cache) -> Vec<u8> {
         }
     } else {
         match forward_wire(q) {
-            Ok(resp) if resp.len() >= 12 => (resp, Duration::from_secs(60)),
+            Ok(resp) if resp.len() >= 12 => {
+                let secs = min_answer_ttl(&resp).unwrap_or(60).clamp(5, 60);
+                (resp, Duration::from_secs(secs as u64))
+            }
             _ => return servfail(q),
         }
     };
@@ -692,6 +695,39 @@ fn skip_dns_name(msg: &[u8], mut pos: usize) -> Option<usize> {
     None
 }
 
+/// Минимальный TTL в секции Answer (для кэша не дольше записи).
+fn min_answer_ttl(resp: &[u8]) -> Option<u32> {
+    if resp.len() < 12 {
+        return None;
+    }
+    let qd = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let an = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qd {
+        pos = skip_dns_name(resp, pos)?;
+        pos = pos.checked_add(4)?;
+        if pos > resp.len() {
+            return None;
+        }
+    }
+    let mut min: Option<u32> = None;
+    for _ in 0..an {
+        pos = skip_dns_name(resp, pos)?;
+        if pos + 10 > resp.len() {
+            break;
+        }
+        let ttl = u32::from_be_bytes([resp[pos + 4], resp[pos + 5], resp[pos + 6], resp[pos + 7]]);
+        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        let rdata = pos + 10;
+        if rdata + rdlen > resp.len() {
+            break;
+        }
+        min = Some(min.map_or(ttl, |m| m.min(ttl)));
+        pos = rdata + rdlen;
+    }
+    min
+}
+
 /// Найти A-записи (type=1, class=1, rdlength=4) в секции Answer:
 /// (смещение TTL, смещение RDATA, IPv4).
 fn find_a_records(resp: &[u8]) -> Vec<(usize, usize, Ipv4Addr)> {
@@ -776,7 +812,8 @@ fn servfail(q: &[u8]) -> Vec<u8> {
 }
 
 fn handle_tcp(mut s: TcpStream, cache: &Cache, stop: &AtomicBool) -> std::io::Result<()> {
-    s.set_read_timeout(Some(Duration::from_secs(3)))?;
+    // RFC 7766: клиент может держать TCP-соединение с паузами между запросами.
+    s.set_read_timeout(Some(Duration::from_secs(15)))?;
     s.set_write_timeout(Some(Duration::from_secs(3)))?;
     // Несколько последовательных запросов в одном TCP-соединении (RFC 7766).
     loop {

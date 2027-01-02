@@ -564,6 +564,8 @@ pub fn tcp_multidisorder(
     seqovl: usize,
     pattern: &[u8],
 ) -> Vec<Vec<u8>> {
+    // Защита от OOM/зависания на огромном seqovl из пользовательской стратегии.
+    let seqovl = seqovl.min(1500);
     let Some(info) = ip_info(pkt) else { return Vec::new(); };
     if info.proto != 6 || info.total < info.l4 + 20 {
         return Vec::new();
@@ -725,6 +727,7 @@ pub fn ipv4_tcp_multisplit(
     seqovl: usize,
     pattern: &[u8],
 ) -> Vec<Vec<u8>> {
+    let seqovl = seqovl.min(1500);
     let Some(info) = ip_info(pkt) else { return Vec::new(); };
     if info.total < info.l4 + 40 || info.proto != 6 {
         return Vec::new();

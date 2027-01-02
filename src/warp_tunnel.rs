@@ -339,7 +339,9 @@ pub fn is_apex_launch_process(info: &ProcInfo) -> bool {
             return true;
         }
     }
-    false
+    // Путь может быть недоступен (защищённый процесс EAC): имя
+    // start_protected_game.exe достаточно однозначно указывает на запуск игры.
+    exe == "start_protected_game.exe"
 }
 
 /// Приложение из пользовательского списка режима «Выбранные приложения».
@@ -385,21 +387,17 @@ pub fn is_target_process(info: &ProcInfo) -> bool {
     }
     if let Some(p) = info.path.as_deref() {
         let l = p.to_ascii_lowercase();
+        // Только конкретные каталоги игр/лаунчеров EA/Apex/EAC: широкие
+        // подстроки вроде "\origin\" или "\epic games\" заворачивали в WARP
+        // посторонние приложения.
         if l.contains("\\apex legends\\")
             || l.contains("\\electronic arts\\")
-            || l.contains("electronicarts")
             || l.contains("\\origin games\\")
             || l.contains("\\ea games\\")
             || l.contains("\\easyanticheat")
             || l.contains("\\eaanticheat")
             || l.contains("\\ea anticheat")
             || l.contains("\\common files\\ea")
-            || l.contains("\\eadesktop\\")
-            || l.contains("\\origin\\")
-            || l.contains("\\epic games\\")
-            || l.contains("\\epicgames")
-            || l.contains("\\epiconline")
-            || l.contains("\\eosoverlay")
         {
             return true;
         }
@@ -1181,6 +1179,11 @@ impl WarpTunnel {
     }
 
     fn log(&self, msg: &str) {
+        if let Ok(md) = std::fs::metadata(&self.log_path) {
+            if md.len() > 1_000_000 {
+                let _ = std::fs::rename(&self.log_path, self.log_path.with_extension("log.old"));
+            }
+        }
         if let Ok(mut f) = OpenOptions::new()
             .create(true)
             .append(true)

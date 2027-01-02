@@ -24,6 +24,10 @@ fn main() {
         let dir = args.get(1).map(PathBuf::from).unwrap_or_else(|| {
             std::env::var_os("PROSVET_DATA")
                 .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("APPDATA")
+                        .map(|a| PathBuf::from(a).join("Prosvet"))
+                })
                 .unwrap_or_else(|| std::env::temp_dir().join("prosvet-warp"))
         });
         match prosvet::warp_tunnel::load_or_register(&dir) {

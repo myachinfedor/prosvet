@@ -45,9 +45,13 @@ pub struct Staged {
 
 /// Числовые компоненты версии: "v0.8.1" → [0, 8, 1].
 pub fn parse_version(v: &str) -> Vec<u64> {
-    v.trim()
+    let core = v
+        .trim()
         .trim_start_matches(['v', 'V'])
-        .split(|c: char| !c.is_ascii_digit())
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    core.split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
         .map(|s| s.parse::<u64>().unwrap_or(u64::MAX))
         .collect()
@@ -246,7 +250,9 @@ fn ps_escape(s: &str) -> String {
 /// обход был включён до выхода.
 fn same_path(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| -> String {
-        p.to_string_lossy()
+        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        resolved
+            .to_string_lossy()
             .replace('/', "\\")
             .trim_start_matches(r"\\?\")
             .trim_end_matches('\\')

@@ -182,15 +182,25 @@ fn record_profile(stats: &mut InterceptStats, p: crate::flow::Profile) {
 /// движок (control=true), при выходе/ошибке RAII-страж сбрасывает его в "off".
 struct TunnelStatus {
     path: Option<std::path::PathBuf>,
+    /// Терминальный статус (failed: ...) не затираем на "off" в Drop.
+    keep: std::cell::Cell<bool>,
 }
 
 impl TunnelStatus {
     fn new(path: Option<std::path::PathBuf>) -> Self {
-        let g = TunnelStatus { path };
+        let g = TunnelStatus {
+            path,
+            keep: std::cell::Cell::new(false),
+        };
         g.set("off");
         g
     }
     fn set(&self, status: &str) {
+        if status.starts_with("failed") {
+            self.keep.set(true);
+        } else if status != "off" {
+            self.keep.set(false);
+        }
         let Some(p) = self.path.as_ref() else {
             return;
         };
@@ -207,7 +217,9 @@ impl TunnelStatus {
 
 impl Drop for TunnelStatus {
     fn drop(&mut self) {
-        self.set("off");
+        if !self.keep.get() {
+            self.set("off");
+        }
     }
 }
 

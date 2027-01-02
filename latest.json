@@ -1,8 +1,8 @@
 {
-    "version":  "1.2.0",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.0/Prosvet.exe",
-    "sha256":  "b75bc1968df804b13b78ff1821b37c1f3823ad376b767acf4b556b2e29620244",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.0/Prosvet-cli.exe",
-    "sha256_cli":  "d9930cd9292abfd9814ea17dbc3f2b6512db6dedd057ad5199c75e3459c4253f",
-    "notes":  "Prosvet 1.2.0: deep audit fixes — security/elevation, update hardening, WARP fail-open/fragments/cookie, autottl, engine/flow/procs, DoH validation, Meta AAAA/HTTPS, TG security, UI fixes"
+    "version":  "1.2.1",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.1/Prosvet.exe",
+    "sha256":  "d391bae21ad51b2c750ae18e4c8e23d3c07d59791ce769bdb0295528bdea4fc0",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.1/Prosvet-cli.exe",
+    "sha256_cli":  "1ea121cad8aff8ec766b00bcb53da78e91d19f3a3355a69f04bdd4d7a7ca38b5",
+    "notes":  "Prosvet 1.2.1: continued audit fixes — autopilot cancel race, config save atomicity, UAC relaunch, WARP target paths/log rotation, seqovl cap, DNS TTL, UI counters"
 }
