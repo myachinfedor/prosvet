@@ -185,6 +185,18 @@ pub struct App {
     pub warp_check_result: Option<Result<String, String>>,
 }
 
+/// Допустимые масштабы интерфейса; всё остальное из config.json сводится к
+/// ближайшему допустимому, чтобы не получить нерабочий zoom (0%, 300%).
+pub fn normalize_scale(s: u32) -> u32 {
+    if s < 112 {
+        100
+    } else if s < 137 {
+        125
+    } else {
+        150
+    }
+}
+
 pub fn resolve_light(pref: &str) -> bool {
     match pref {
         "light" => true,
@@ -270,7 +282,7 @@ impl App {
         let light = resolve_light(&cfg.theme);
         let p = Palette::for_mode(light);
         p.apply(&cc.egui_ctx);
-        cc.egui_ctx.set_zoom_factor(cfg.ui_scale as f32 / 100.0);
+        cc.egui_ctx.set_zoom_factor(normalize_scale(cfg.ui_scale) as f32 / 100.0);
         let ui_scale_used = cfg.ui_scale;
         let compact = cfg.compact;
         let theme_pref_used = cfg.theme.clone();
@@ -1318,7 +1330,7 @@ impl eframe::App for App {
         }
         if self.cfg.ui_scale != self.ui_scale_used {
             self.ui_scale_used = self.cfg.ui_scale;
-            ctx.set_zoom_factor(self.cfg.ui_scale as f32 / 100.0);
+            ctx.set_zoom_factor(normalize_scale(self.cfg.ui_scale) as f32 / 100.0);
         }
         self.compact = self.cfg.compact;
 

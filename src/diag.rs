@@ -282,10 +282,10 @@ pub fn collect(paths: &Paths, input: &DiagInput) -> Result<String, String> {
     ));
     rep.push_str(&input.summary);
     rep.push_str("\n\n=== Версия ОС ===\n");
-    rep.push_str(&run_capture("cmd", &["/C", "ver"]));
+    rep.push_str(&run_capture(&crate::util::sys32("cmd.exe").display().to_string(), &["/C", "ver"]));
     rep.push_str("\n\n=== DNS-серверы (PowerShell) ===\n");
     rep.push_str(&run_capture(
-        "powershell",
+        &crate::util::powershell_exe().display().to_string(),
         &[
             "-NoProfile",
             "-NonInteractive",
@@ -295,7 +295,7 @@ pub fn collect(paths: &Paths, input: &DiagInput) -> Result<String, String> {
     ));
     rep.push_str("\n\n=== Сеть: IP и шлюзы (PowerShell) ===\n");
     rep.push_str(&run_capture(
-        "powershell",
+        &crate::util::powershell_exe().display().to_string(),
         &[
             "-NoProfile",
             "-NonInteractive",
@@ -304,7 +304,7 @@ pub fn collect(paths: &Paths, input: &DiagInput) -> Result<String, String> {
         ],
     ));
     rep.push_str("\n\n=== netsh winhttp show proxy ===\n");
-    rep.push_str(&run_capture("netsh", &["winhttp", "show", "proxy"]));
+    rep.push_str(&run_capture(&crate::util::sys32("netsh.exe").display().to_string(), &["winhttp", "show", "proxy"]));
     rep.push_str("\n\n=== Переменные proxy ===\n");
     for k in [
         "HTTP_PROXY",
@@ -384,7 +384,7 @@ pub fn collect(paths: &Paths, input: &DiagInput) -> Result<String, String> {
         zip.display().to_string().replace('\'', "''")
     );
     let _ = run_capture(
-        "powershell",
+        &crate::util::powershell_exe().display().to_string(),
         &[
             "-NoProfile",
             "-NonInteractive",

@@ -101,11 +101,7 @@ fn parse_ports(peer: &serde_json::Value) -> Vec<u16> {
 
 fn parse_endpoint(peer: &serde_json::Value) -> String {
     let ep = &peer["endpoint"];
-    let ports = ep["ports"].as_array();
-    let port = ports
-        .and_then(|p| p.first())
-        .and_then(|v| v.as_u64())
-        .unwrap_or(2408) as u16;
+    let port = parse_ports(peer).first().copied().unwrap_or(2408);
     let host = ep["host"].as_str().unwrap_or("");
     if !host.is_empty() {
         if let Some((h, p)) = host.rsplit_once(':') {
@@ -284,13 +280,28 @@ pub fn register(data_dir: &Path) -> Result<WarpConfig, String> {
         created: util::now_unix(),
         alt_endpoints,
     };
-    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(config_path(data_dir), json).map_err(|e| e.to_string())?;
+    save_config_atomic(data_dir, &cfg)?;
     Ok(cfg)
 }
 
+fn save_config_atomic(data_dir: &Path, cfg: &WarpConfig) -> Result<(), String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    let tmp = data_dir.join(format!("warp_config.json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, config_path(data_dir)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+/// Сериализация регистрации/загрузки устройства WARP внутри процесса:
+/// параллельные preflight/check_connection не должны регистрировать два
+/// устройства и перезаписывать конфиг друг друга.
+static WARP_CFG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn load_or_register(data_dir: &Path) -> Result<WarpConfig, String> {
+    let _g = WARP_CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = load_config(data_dir) {
         if !c.private_key.is_empty()
             && !c.peer_public_key.is_empty()
@@ -755,6 +766,9 @@ pub struct WarpTunnel {
     first_tx: Option<Instant>,
     last_tx: Option<Instant>,
     last_rx: Option<Instant>,
+    /// С какого момента мы шлём пакеты без аутентифицированного ответа.
+    no_reply_since: Option<Instant>,
+    cookie_at: Option<Instant>,
     last_timer: Instant,
     last_prune: Instant,
     log_path: PathBuf,
@@ -864,15 +878,21 @@ impl WarpTunnel {
         // UDP-сокет отправляем handshake-init всем кандидатам пачки и слушаем
         // ответы. Это позволяет за ~1.5 с проверить больше endpoint'ов, чем
         // последовательный перебор (раньше за 15 с успевало провериться ~13).
-        let deadline = Instant::now() + PREFLIGHT_TOTAL_BUDGET;
         let mut targets: Vec<(String, SocketAddr)> = Vec::new();
         for cand in &candidates {
+            if cancelled() {
+                append_log(data_dir, "preflight cancelled");
+                return Err("preflight cancelled".into());
+            }
             for ep in resolve_endpoints(cand) {
                 if !targets.iter().any(|(_, a)| *a == ep) {
                     targets.push((cand.clone(), ep));
                 }
             }
         }
+        // Дедлайн стартует после DNS-резолва: медленный/заблокированный DNS
+        // не должен «съедать» всё время preflight.
+        let deadline = Instant::now() + PREFLIGHT_TOTAL_BUDGET;
         const PROBE_BATCH: usize = 24;
         let mut winner: Option<(Tunn, SocketAddr, String, Option<[u8; 16]>, WgReservedMode)> = None;
         let mut tried = 0usize;
@@ -1089,9 +1109,7 @@ impl WarpTunnel {
         // Запомнить рабочий endpoint первым, чтобы в следующий раз не перебирать.
         cfg.endpoint = winner_cand;
         cfg.alt_endpoints.retain(|e| e != &cfg.endpoint);
-        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-            let _ = std::fs::write(config_path(data_dir), json);
-        }
+        let _ = save_config_atomic(data_dir, &cfg);
         append_log(
             data_dir,
             &format!(
@@ -1131,6 +1149,8 @@ impl WarpTunnel {
             first_tx: None,
             last_tx: None,
             last_rx: Some(now),
+            no_reply_since: None,
+            cookie_at: if winner_cookie.is_some() { Some(now) } else { None },
             last_timer: now,
             last_prune: now,
             log_path,
@@ -1182,15 +1202,7 @@ impl WarpTunnel {
         if total < 20 || total > pkt.len() {
             return false;
         }
-        if total > MAX_INNER_LEN {
-            // Не влезет в wg_buf (boringtun паникует при dst.len() < src.len()+32) —
-            // поглощаем пакет, чтобы не отправить его в обход туннеля.
-            return true;
-        }
         let pkt = &mut pkt[..total];
-        if read_u16(pkt, 6) & 0x3fff != 0 {
-            return false;
-        }
         let proto = pkt[9];
         if proto != 6 && proto != 17 {
             return false;
@@ -1203,6 +1215,16 @@ impl WarpTunnel {
         let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
         if dst_ip == self.warp_ip || is_direct_dst(dst_ip) {
             return false;
+        }
+        if total > MAX_INNER_LEN {
+            // Не влезет в wg_buf (boringtun паникует при dst.len() < src.len()+32) —
+            // поглощаем пакет, чтобы не отправить его в обход туннеля.
+            return true;
+        }
+        if read_u16(pkt, 6) & 0x3fff != 0 {
+            // Фрагментированный IPv4 для туннелируемого адреса: не отдаём в
+            // обход (утечка реального IP), поглощаем.
+            return true;
         }
         let ports = if proto == 6 {
             tcp_ports(pkt, ihl)
@@ -1236,7 +1258,11 @@ impl WarpTunnel {
                     }
                 }
                 self.tcp_seen.insert(key, now);
-            } else if !self.tcp_seen.contains_key(&key) {
+            } else if let Some(t) = self.tcp_seen.get_mut(&key) {
+                // Живое соединение: продлеваем idle-таймер, иначе долгие
+                // TCP-сессии получали бы локальный RST через 10 минут.
+                *t = now;
+            } else {
                 // TCP-соединение было установлено до включения туннеля (SYN
                 // ушёл мимо). Через WARP сервер его не примет — отправляем
                 // локальный RST, чтобы приложение сразу переподключилось
@@ -1280,10 +1306,17 @@ impl WarpTunnel {
             self.first_tx = Some(now);
         }
         self.last_tx = Some(now);
+        if self.ready && self.no_reply_since.is_none() {
+            self.no_reply_since = Some(now);
+        }
+        let cookie = self
+            .cookie
+            .as_ref()
+            .filter(|_| self.cookie_at.is_some_and(|t| t.elapsed() < Duration::from_secs(120)));
         let res = self.tunn.encapsulate(pkt, &mut self.wg_buf);
         match res {
             TunnResult::WriteToNetwork(data) => {
-                let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, self.reserved_mode, &self.peer_public, self.cookie.as_ref());
+                let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, self.reserved_mode, &self.peer_public, cookie);
                 if let Some(m) = mac1 {
                     self.last_mac1 = Some(m);
                 }
@@ -1347,6 +1380,7 @@ impl WarpTunnel {
                 if let Some(m) = self.last_mac1 {
                     if let Some(c) = wg_decrypt_cookie_reply(&self.udp_buf[..n], &self.peer_public, &m) {
                         self.cookie = Some(c);
+                        self.cookie_at = Some(now);
                     }
                 }
             }
@@ -1357,13 +1391,22 @@ impl WarpTunnel {
                 .decapsulate(Some(self.endpoint_ip), &self.udp_buf[..n], &mut self.wg_buf)
             {
                 TunnResult::WriteToNetwork(data) => {
+                    if data.len() == 64 && data[0] == 3 {
+                        // Cookie reply от собственного rate limiter'а boringtun —
+                        // не признак завершённого handshake и не пакет для WARP.
+                        continue;
+                    }
                     self.ready = true;
                     self.first_tx = None;
                     authenticated = true;
-                    let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, self.reserved_mode, &self.peer_public, self.cookie.as_ref());
-                if let Some(m) = mac1 {
-                    self.last_mac1 = Some(m);
-                }
+                    let ck = self
+                        .cookie
+                        .as_ref()
+                        .filter(|_| self.cookie_at.is_some_and(|t| t.elapsed() < Duration::from_secs(120)));
+                    let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, self.reserved_mode, &self.peer_public, ck);
+                    if let Some(m) = mac1 {
+                        self.last_mac1 = Some(m);
+                    }
                     flush = true;
                 }
                 TunnResult::WriteToTunnelV4(inner, _) => {
@@ -1402,6 +1445,7 @@ impl WarpTunnel {
             // любому мусору с IP endpoint'а.
             if authenticated {
                 self.last_rx = Some(now);
+                self.no_reply_since = None;
             }
             if self.ready && !self.ready_logged {
                 self.ready_logged = true;
@@ -1414,10 +1458,17 @@ impl WarpTunnel {
                 loop {
                     match self.tunn.decapsulate(None, &[], &mut self.wg_buf) {
                         TunnResult::WriteToNetwork(data) => {
-                            let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, self.reserved_mode, &self.peer_public, self.cookie.as_ref());
-                if let Some(m) = mac1 {
-                    self.last_mac1 = Some(m);
-                }
+                            if data.len() == 64 && data[0] == 3 {
+                                continue;
+                            }
+                            let ck = self
+                                .cookie
+                                .as_ref()
+                                .filter(|_| self.cookie_at.is_some_and(|t| t.elapsed() < Duration::from_secs(120)));
+                            let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, self.reserved_mode, &self.peer_public, ck);
+                            if let Some(m) = mac1 {
+                                self.last_mac1 = Some(m);
+                            }
                         }
                         TunnResult::WriteToTunnelV4(inner, _) => {
                             self.inbound_packets += 1;
@@ -1447,10 +1498,14 @@ impl WarpTunnel {
             self.last_timer = now;
             match self.tunn.update_timers(&mut self.wg_buf) {
                 TunnResult::WriteToNetwork(data) => {
-                    let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, self.reserved_mode, &self.peer_public, self.cookie.as_ref());
-                if let Some(m) = mac1 {
-                    self.last_mac1 = Some(m);
-                }
+                    let ck = self
+                        .cookie
+                        .as_ref()
+                        .filter(|_| self.cookie_at.is_some_and(|t| t.elapsed() < Duration::from_secs(120)));
+                    let mac1 = send_wg(&self.outer, self.endpoint, data, self.reserved, self.reserved_mode, &self.peer_public, ck);
+                    if let Some(m) = mac1 {
+                        self.last_mac1 = Some(m);
+                    }
                 }
                 TunnResult::Err(WireGuardError::ConnectionExpired) => {
                     // Сессия истекла (сон/долгий простой): переводим в режим
@@ -1463,6 +1518,7 @@ impl WarpTunnel {
                         self.first_tx = None;
                         self.last_tx = None;
                         self.last_rx = None;
+                        self.no_reply_since = None;
                         self.log("session expired, re-handshaking");
                     }
                 }
@@ -1475,17 +1531,14 @@ impl WarpTunnel {
                 .first_tx
                 .map(|t| !self.ready && t.elapsed() >= HANDSHAKE_TIMEOUT)
                 .unwrap_or(false);
-            // Только при установленной сессии и активной отправке (не в
-            // простое меню): шлём пакеты, а подтверждённых ответов нет 25 с.
+            // Только при установленной сессии и непрерывной отправке без
+            // аутентифицированных ответов 25 с. no_reply_since сбрасывается
+            // на каждом входящем authenticated-пакете, поэтому первый пакет
+            // после долгого простоя не вызывает ложный fail-open.
             let link_dead = self.ready
-                && match (self.last_tx, self.last_rx) {
-                    (Some(tx), Some(rx)) => {
-                        tx > rx
-                            && rx.elapsed() >= DEAD_TIMEOUT
-                            && tx.elapsed() <= Duration::from_secs(5)
-                    }
-                    _ => false,
-                };
+                && self
+                    .no_reply_since
+                    .is_some_and(|t| t.elapsed() >= DEAD_TIMEOUT);
             if handshake_dead || link_dead {
                 self.fail_open = true;
                 if !self.fail_logged {

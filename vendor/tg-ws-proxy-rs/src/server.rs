@@ -384,7 +384,7 @@ pub async fn run_with_listen(
     );
     info!("  Listening on   {}", bound_addr);
     if !config.transparent {
-        info!("  Secret:        {}", config.primary_secret());
+        info!("  Secret:        [скрыт]");
     }
     if config.interception_port().is_some() {
         info!(

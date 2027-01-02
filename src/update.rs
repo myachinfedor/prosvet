@@ -290,8 +290,13 @@ pub fn spawn_apply(data_dir: &Path, pid: u32, start_bypass: bool) -> Result<(), 
     if !in_upd(&exe_new, "Prosvet.exe.new") || !exe_new.exists() {
         return Err("файл обновления не найден".into());
     }
+    // cli_new проверяем ВСЕГДА, даже если cli_present=false: иначе произвольный
+    // путь из staged.json попадал бы в elevated PowerShell.
     if st.cli_present && (!in_upd(&cli_new, "Prosvet-cli.exe.new") || !cli_new.exists()) {
         return Err("файл обновления Prosvet-cli.exe не найден".into());
+    }
+    if !st.cli_present && !in_upd(&cli_new, "Prosvet-cli.exe.new") {
+        return Err("staged.json: недопустимый путь cli_new".into());
     }
     // Перепроверяем SHA-256 скачанных файлов прямо перед применением.
     let valid_sha = |s: &str| s.trim().len() == 64 && s.trim().bytes().all(|b| b.is_ascii_hexdigit());
@@ -322,13 +327,15 @@ pub fn spawn_apply(data_dir: &Path, pid: u32, start_bypass: bool) -> Result<(), 
         extra.push("--start".into());
     }
     if let Ok(d) = std::env::var("PROSVET_DATA") {
-        if !d.trim().is_empty() {
-            extra.push(format!("--data \"{}\"", d.trim()));
+        let d = d.trim();
+        if !d.is_empty() {
+            extra.push(format!("--data {}", crate::util::win_quote_arg(d)));
         }
     }
     if let Ok(r) = std::env::var("PROSVET_RUNTIME") {
-        if !r.trim().is_empty() {
-            extra.push(format!("--runtime \"{}\"", r.trim()));
+        let r = r.trim();
+        if !r.is_empty() {
+            extra.push(format!("--runtime {}", crate::util::win_quote_arg(r)));
         }
     }
     let args_ps = if extra.is_empty() {
@@ -349,66 +356,45 @@ pub fn spawn_apply(data_dir: &Path, pid: u32, start_bypass: bool) -> Result<(), 
     ));
     ps.push_str("Start-Sleep -Milliseconds 500\n");
     ps.push_str(&format!(
-        "$target = '{}'\n$workdir = '{}'\n$exeNew = '{}'\n$cliNew = '{}'\n$expectedVersion = '{}'\n$manifestUrl = '{}'\n",
+        "$target = '{}'\n$workdir = '{}'\n$exeNew = '{}'\n$exeHash = '{}'\n$needCli = {}\n",
         ps_escape(&exe_target.display().to_string()),
         ps_escape(&workdir),
         ps_escape(&exe_new.display().to_string()),
-        ps_escape(&cli_new.display().to_string()),
-        ps_escape(st.version.trim()),
-        ps_escape(DEFAULT_UPDATE_URL),
+        ps_escape(&st.exe_sha256.trim().to_ascii_lowercase()),
+        if st.cli_present { "$true" } else { "$false" },
     ));
-    // Защита от подмены локальных файлов в %APPDATA%: перед применением
-    // заново получаем манифест по HTTPS, проверяем версию/URL/хэши и, если
-    // локальный .new не совпал по SHA-256, перекачиваем файл с GitHub.
-    ps.push_str("[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n");
-    ps.push_str("$verified = $false\n");
-    ps.push_str("try {\n");
-    ps.push_str("  $m = Invoke-RestMethod -Uri $manifestUrl -UseBasicParsing -TimeoutSec 25 -ErrorAction Stop\n");
-    ps.push_str("  $urlRe = '^https://github\\.com/myachinfedor/prosvet/releases/download/'\n");
-    ps.push_str("  $good = ($m.version -eq $expectedVersion) -and ($m.url -is [string]) -and ($m.url -match $urlRe) -and ($m.sha256 -is [string]) -and ($m.sha256 -match '^[0-9a-fA-F]{64}$')\n");
-    ps.push_str("  $needCli = [bool]$m.url_cli\n");
-    ps.push_str("  if ($needCli) { $good = $good -and ($m.url_cli -match $urlRe) -and ($m.sha256_cli -is [string]) -and ($m.sha256_cli -match '^[0-9a-fA-F]{64}$') }\n");
-    ps.push_str("  if ($good) {\n");
-    ps.push_str("    function Get-Verified([string]$local, [string]$url, [string]$sha) {\n");
-    ps.push_str("      if ((Test-Path -LiteralPath $local) -and ((Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash.ToLower() -eq $sha.ToLower())) { return $true }\n");
-    ps.push_str("      $tmp = $local + '.dl'\n");
-    ps.push_str("      try {\n");
-    ps.push_str("        Log ('redownloading ' + $url)\n");
-    ps.push_str("        Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -TimeoutSec 180 -ErrorAction Stop\n");
-    ps.push_str("        if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLower() -ne $sha.ToLower()) { Log 'hash mismatch after download'; Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; return $false }\n");
-    ps.push_str("        Move-Item -LiteralPath $tmp -Destination $local -Force\n");
-    ps.push_str("        return $true\n");
-    ps.push_str("      } catch { Log ('download failed: ' + $_.Exception.Message); Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; return $false }\n");
-    ps.push_str("    }\n");
-    ps.push_str("    $eok2 = Get-Verified $exeNew $m.url $m.sha256\n");
-    ps.push_str("    $cok2 = $true\n");
-    ps.push_str("    if ($needCli) { $cok2 = Get-Verified $cliNew $m.url_cli $m.sha256_cli }\n");
-    ps.push_str("    $verified = $eok2 -and $cok2\n");
-    ps.push_str("    Log ('manifest verified=' + $verified + ' version=' + $m.version)\n");
-    ps.push_str("  } else { Log 'manifest rejected (version/url/hash mismatch)' }\n");
-    ps.push_str("} catch { Log ('manifest fetch failed: ' + $_.Exception.Message) }\n");
     if st.cli_present {
         ps.push_str(&format!(
-            "$cliTarget = '{}'\n$cliBak = $cliTarget + '.bak'\n",
+            "$cliTarget = '{}'\n$cliNew = '{}'\n$cliHash = '{}'\n$cliBak = $cliTarget + '.bak'\n",
             ps_escape(&cli_target.display().to_string()),
+            ps_escape(&cli_new.display().to_string()),
+            ps_escape(&st.cli_sha256.trim().to_ascii_lowercase()),
         ));
     }
-    ps.push_str("$clok = $false\n$ok = $false\n");
-    ps.push_str("if ($verified) {\n");
+    // Проверка хэшей локальная (staged.json уже проверен Rust-кодом при
+    // скачивании): не зависим от сети при выходе. После копирования хэш цели
+    // перепроверяется ещё раз; при несовпадении файл не запускается.
+    ps.push_str("function Sha([string]$p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLower() }\n");
+    ps.push_str("$eok2 = (Test-Path -LiteralPath $exeNew) -and ((Sha $exeNew) -eq $exeHash)\n");
+    ps.push_str("$cok2 = $true\n");
     if st.cli_present {
+        ps.push_str("$cok2 = (Test-Path -LiteralPath $cliNew) -and ((Sha $cliNew) -eq $cliHash)\n");
+    }
+    ps.push_str("$clok = $true\n$ok = $false\n");
+    ps.push_str("if ($eok2 -and $cok2) {\n");
+    if st.cli_present {
+        ps.push_str("  $clok = $false\n");
         ps.push_str("  if (Test-Path -LiteralPath $cliTarget) { Copy-Item -LiteralPath $cliTarget -Destination $cliBak -Force -ErrorAction SilentlyContinue }\n");
-        ps.push_str("  for ($i = 0; $i -lt 30 -and -not $clok; $i++) { try { Copy-Item -LiteralPath $cliNew -Destination $cliTarget -Force -ErrorAction Stop; $clok = $true } catch { Start-Sleep -Milliseconds 300 } }\n");
+        ps.push_str("  for ($i = 0; $i -lt 60 -and -not $clok; $i++) { try { Copy-Item -LiteralPath $cliNew -Destination $cliTarget -Force -ErrorAction Stop; if ((Sha $cliTarget) -eq $cliHash) { $clok = $true } } catch { }; if (-not $clok) { Start-Sleep -Milliseconds 500 } }\n");
         ps.push_str("  Log ('cli copied=' + $clok)\n");
-    } else {
-        ps.push_str("  $clok = $true\n");
     }
     ps.push_str("  if ($clok) {\n");
-    ps.push_str("    for ($i = 0; $i -lt 30 -and -not $ok; $i++) { try { Copy-Item -LiteralPath $exeNew -Destination $target -Force -ErrorAction Stop; $ok = $true } catch { Start-Sleep -Milliseconds 300 } }\n");
+    ps.push_str("    for ($i = 0; $i -lt 60 -and -not $ok; $i++) { try { Copy-Item -LiteralPath $exeNew -Destination $target -Force -ErrorAction Stop; if ((Sha $target) -eq $exeHash) { $ok = $true } } catch { }; if (-not $ok) { Start-Sleep -Milliseconds 500 } }\n");
     ps.push_str("  }\n");
     if st.cli_present {
-        ps.push_str("  if (-not $ok -and $clok -and (Test-Path -LiteralPath $cliBak)) { Copy-Item -LiteralPath $cliBak -Destination $cliTarget -Force -ErrorAction SilentlyContinue; Log 'cli restored' }\n");
+        ps.push_str("  if (-not $ok -and (Test-Path -LiteralPath $cliBak)) { Copy-Item -LiteralPath $cliBak -Destination $cliTarget -Force -ErrorAction SilentlyContinue; Log 'cli restored' }\n");
     }
-    ps.push_str("}\n");
+    ps.push_str("} else { Log 'staged files hash mismatch at apply' }\n");
     ps.push_str("Log ('exe copied=' + $ok)\n");
     // Перезапускаем приложение в любом случае: при успехе — новую версию,
     // при ошибке — существующую (чтобы Просвет не «исчез»).
@@ -419,18 +405,17 @@ pub fn spawn_apply(data_dir: &Path, pid: u32, start_bypass: bool) -> Result<(), 
     ps.push_str("if ($ok) {\n");
     ps.push_str("  Log 'restarted new version'\n");
     ps.push_str("  Start-Sleep -Milliseconds 700\n");
+    if st.cli_present {
+        ps.push_str("  Remove-Item -LiteralPath $cliBak -Force -ErrorAction SilentlyContinue\n");
+    }
     ps.push_str(&format!(
         "  Remove-Item -LiteralPath '{}' -Recurse -Force -ErrorAction SilentlyContinue\n",
         ps_escape(&upd_dir.display().to_string())
     ));
     ps.push_str("} else {\n");
-    ps.push_str(&format!(
-        "  Move-Item -LiteralPath '{}' -Destination '{}' -Force -ErrorAction SilentlyContinue\n",
-        ps_escape(&staged_path.display().to_string()),
-        ps_escape(&staged_path.with_extension("failed.json").display().to_string())
-    ));
-    ps.push_str("  Log 'update failed; restarted existing version'\n");
+    ps.push_str("  Log 'update failed; staged kept for retry'\n");
     ps.push_str("}\n");
+    let _ = &staged_path;
 
     // Передаём скрипт через -EncodedCommand (UTF-16LE base64): не создаём
     // исполняемый .ps1 в пользовательском %APPDATA% (TOCTOU/подмена файла).
@@ -440,31 +425,50 @@ pub fn spawn_apply(data_dir: &Path, pid: u32, start_bypass: bool) -> Result<(), 
         utf16.extend_from_slice(&u.to_le_bytes());
     }
     let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16);
-    let ps_exe = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let ps_exe = if ps_exe.exists() {
-        ps_exe
-    } else {
-        PathBuf::from("powershell")
-    };
+    let ps_exe = crate::util::powershell_exe();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new(ps_exe)
-            .args([
-                "-NoProfile",
-                "-WindowStyle",
-                "Hidden",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-EncodedCommand",
-                &encoded,
-            ])
-            .creation_flags(crate::util::CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        if crate::procs::is_elevated() {
+            std::process::Command::new(&ps_exe)
+                .args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-EncodedCommand",
+                    &encoded,
+                ])
+                .creation_flags(crate::util::CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else {
+            // Обычный запуск без прав администратора: обновление в Program
+            // Files требует повышения. Запускаем тот же скрипт через UAC
+            // (Start-Process -Verb RunAs) — без промежуточного .ps1-файла.
+            let ps_e = ps_exe.display().to_string().replace('\'', "''");
+            let cmd = format!(
+                "Start-Process -FilePath '{}' -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-EncodedCommand','{}') -Verb RunAs -Wait",
+                ps_e, encoded
+            );
+            let status = std::process::Command::new(&ps_exe)
+                .args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &cmd,
+                ])
+                .creation_flags(crate::util::CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err("не удалось запустить применение обновления с правами администратора".into());
+            }
+        }
     }
     #[cfg(not(windows))]
     let _ = &ps_exe;

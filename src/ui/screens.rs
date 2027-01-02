@@ -38,6 +38,10 @@ const SVCS: &[Svc] = &[
     // Twitch, Spotify и Steam открываются напрямую — в проверках и сервисах не нужны.
 ];
 
+/// Сериализация фоновых операций DoH/DNS-прокси из UI: одновременные
+/// переключения (вкл/выкл) не должны оставлять DNS на остановленном прокси.
+static DOH_UI_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn result_for<'a>(report: &'a Option<CheckReport>, host: &str) -> Option<&'a probe::ProbeResult> {
     report.as_ref().and_then(|r| r.results.iter().find(|x| x.host == host))
 }
@@ -2750,7 +2754,7 @@ impl App {
                         self.backend.update_lists();
                     }
                     if btn(ui, &p, crate::i18n::t("Показать файлы"), false, true, true) {
-                        let _ = std::process::Command::new("explorer").arg(self.backend.paths.lists()).spawn();
+                        let _ = std::process::Command::new(crate::util::sys32("explorer.exe")).arg(self.backend.paths.lists()).spawn();
                     }
                 });
             });
@@ -3156,46 +3160,58 @@ impl App {
                     },
                 );
                 if proxy_changed {
-                    self.set_cfg(|c| c.doh_proxy = proxy_on);
-                    if doh_on && elevated {
-                        let data_dir = self.backend.paths.data_dir.clone();
-                        let ctx = ui.ctx().clone();
-                        if proxy_on {
-                            self.spawn_bg(&ctx, move || {
-                                let res = match crate::dns_proxy::start() {
-                                    Ok(()) => crate::doh::apply_system_local(&data_dir),
-                                    Err(e) => Err(crate::i18n::fmt_t(
-                                        "Локальный DNS-прокси не запущен: {} (порт 53 занят другим приложением?)",
-                                        &[e],
-                                    )),
-                                };
-                                Box::new(move |app: &mut crate::ui::App| match res {
-                                    Ok(msg) => {
-                                        app.backend.set_doh_start_error(None);
-                                        app.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
-                                        app.toast(Some(msg));
-                                    }
-                                    Err(e) => {
-                                        app.backend.set_doh_start_error(Some(e.clone()));
-                                        app.toast(Some(util::truncate_chars(&e, 140)));
-                                    }
-                                })
-                            });
+                    if DOH_UI_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        self.toast(Some(crate::i18n::t("Дождитесь завершения операции DoH").into()));
+                    } else {
+                        self.set_cfg(|c| c.doh_proxy = proxy_on);
+                        if doh_on && elevated {
+                            let data_dir = self.backend.paths.data_dir.clone();
+                            let ctx = ui.ctx().clone();
+                            if proxy_on {
+                                self.spawn_bg(&ctx, move || {
+                                    let res = match crate::dns_proxy::start() {
+                                        Ok(()) => crate::doh::apply_system_local(&data_dir),
+                                        Err(e) => Err(crate::i18n::fmt_t(
+                                            "Локальный DNS-прокси не запущен: {} (порт 53 занят другим приложением?)",
+                                            &[e],
+                                        )),
+                                    };
+                                    Box::new(move |app: &mut crate::ui::App| {
+                                        DOH_UI_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        match res {
+                                            Ok(msg) => {
+                                                app.backend.set_doh_start_error(None);
+                                                app.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
+                                                app.toast(Some(msg));
+                                            }
+                                            Err(e) => {
+                                                app.backend.set_doh_start_error(Some(e.clone()));
+                                                app.toast(Some(util::truncate_chars(&e, 140)));
+                                            }
+                                        }
+                                    })
+                                });
+                            } else {
+                                self.spawn_bg(&ctx, move || {
+                                    let ok = crate::doh::apply_system(&data_dir).is_ok();
+                                    Box::new(move |_app: &mut crate::ui::App| {
+                                        if ok {
+                                            crate::dns_proxy::stop();
+                                        }
+                                        DOH_UI_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    })
+                                });
+                            }
                         } else {
-                            self.spawn_bg(&ctx, move || {
-                                let ok = crate::doh::apply_system(&data_dir).is_ok();
-                                Box::new(move |_app: &mut crate::ui::App| {
-                                    if ok {
-                                        crate::dns_proxy::stop();
-                                    }
-                                })
-                            });
+                            DOH_UI_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
                         }
                     }
                 }
                 if let Some(apply) = doh_action {
                     if !elevated {
                         self.toast(Some(crate::i18n::t("Для настройки DoH запустите приложение от имени администратора").into()));
+                    } else if DOH_UI_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        self.toast(Some(crate::i18n::t("Дождитесь завершения операции DoH").into()));
                     } else {
                         let data_dir = self.backend.paths.data_dir.clone();
                         let proxy = cfg.doh_proxy;
@@ -3216,26 +3232,29 @@ impl App {
                             } else {
                                 crate::doh::revert_system(&data_dir)
                             };
-                            Box::new(move |app: &mut crate::ui::App| match res {
-                                Ok(msg) => {
-                                    if apply {
-                                        app.set_cfg(|c| c.doh_enabled = true);
-                                        app.backend.set_doh_start_error(None);
-                                        app.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
-                                    } else {
-                                        app.set_cfg(|c| c.doh_enabled = false);
-                                        app.backend.set_doh_start_error(None);
-                                        crate::dns_proxy::stop();
-                                        app.backend.push_event(2, crate::i18n::t("DoH выключен"), &msg);
+                            Box::new(move |app: &mut crate::ui::App| {
+                                DOH_UI_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+                                match res {
+                                    Ok(msg) => {
+                                        if apply {
+                                            app.set_cfg(|c| c.doh_enabled = true);
+                                            app.backend.set_doh_start_error(None);
+                                            app.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
+                                        } else {
+                                            app.set_cfg(|c| c.doh_enabled = false);
+                                            app.backend.set_doh_start_error(None);
+                                            crate::dns_proxy::stop();
+                                            app.backend.push_event(2, crate::i18n::t("DoH выключен"), &msg);
+                                        }
+                                        app.toast(Some(msg));
                                     }
-                                    app.toast(Some(msg));
-                                }
-                                Err(e) => {
-                                    if apply {
-                                        let m = crate::i18n::fmt_t("DoH не применён при старте: {}", &[format!("{}", e)]);
-                                        app.backend.set_doh_start_error(Some(m));
+                                    Err(e) => {
+                                        if apply {
+                                            let m = crate::i18n::fmt_t("DoH не применён при старте: {}", &[format!("{}", e)]);
+                                            app.backend.set_doh_start_error(Some(m));
+                                        }
+                                        app.toast(Some(util::truncate_chars(&format!("{}", e), 140)));
                                     }
-                                    app.toast(Some(util::truncate_chars(&format!("{}", e), 140)));
                                 }
                             })
                         });
@@ -3558,10 +3577,10 @@ impl App {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if btn(ui, &p, crate::i18n::t("Папка данных"), false, true, true) {
-                            let _ = std::process::Command::new("explorer").arg(&self.backend.paths.data_dir).spawn();
+                            let _ = std::process::Command::new(crate::util::sys32("explorer.exe")).arg(&self.backend.paths.data_dir).spawn();
                         }
                         if btn(ui, &p, crate::i18n::t("Папка runtime"), false, true, true) {
-                            let _ = std::process::Command::new("explorer").arg(&self.backend.paths.runtime).spawn();
+                            let _ = std::process::Command::new(crate::util::sys32("explorer.exe")).arg(&self.backend.paths.runtime).spawn();
                         }
                     });
                 });
@@ -3635,7 +3654,7 @@ impl App {
                             );
                             if btn(ui, &p, crate::i18n::t("Открыть папку"), false, true, true) {
                                 use std::os::windows::process::CommandExt as _;
-                                let _ = std::process::Command::new("explorer")
+                                let _ = std::process::Command::new(crate::util::sys32("explorer.exe"))
                                     .raw_arg(format!("/select,\"{}\"", path))
                                     .spawn();
                             }

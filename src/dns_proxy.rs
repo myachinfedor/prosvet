@@ -254,9 +254,19 @@ pub fn resolve_query(q: &[u8], cache: &Cache) -> Vec<u8> {
         }
     }
     let question = parse_question(q);
-    let meta_a = question.as_ref().is_some_and(|(host, qtype, qclass)| {
-        *qtype == 1 && *qclass == 1 && crate::doh::is_meta_host(host)
+    let is_meta = question.as_ref().is_some_and(|(host, _qt, qclass)| {
+        *qclass == 1 && crate::doh::is_meta_host(host)
     });
+    let meta_a = is_meta && question.as_ref().is_some_and(|(_, qt, _)| *qt == 1);
+    if is_meta && !meta_a {
+        // AAAA / HTTPS / SVCB / ANY для Meta: не отдаём непроверенные IPv6 и
+        // ipv4hint/ipv6hint в обход выбранного рабочего edge — пустой NOERROR,
+        // чтобы клиент использовал A-запись (IPv4).
+        if let Some(resp) = build_empty_noerror(q) {
+            return resp;
+        }
+        return servfail(q);
+    }
     let (resp, ttl) = if meta_a {
         let host = question.as_ref().map(|x| x.0.as_str()).unwrap_or("");
         match resolve_meta_a(q, host) {
@@ -447,6 +457,7 @@ fn wire_agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
             .resolver(crate::doh::DohResolver)
+            .redirects(0)
             .timeout(Duration::from_secs(5))
             .user_agent(concat!("Prosvet/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -468,6 +479,22 @@ fn forward_wire_one(query: &[u8], url: &str, timeout: Duration) -> Result<Vec<u8
         .map_err(|e| e.to_string())?;
     if data.len() < 12 {
         return Err("короткий DNS-ответ".into());
+    }
+    // Валидация заголовка/вопроса: SERVFAIL/REFUSED/FORMERR и чужие ответы
+    // считаем ошибкой, чтобы forward_wire перешёл к следующему резолверу.
+    if data[2] & 0x80 == 0 {
+        return Err("DNS-ответ без QR=1".into());
+    }
+    if query.len() >= 2 && data[0..2] != query[0..2] {
+        return Err("DNS-ответ с чужим ID".into());
+    }
+    let rcode = data[3] & 0x0f;
+    if rcode != 0 && rcode != 3 {
+        return Err(format!("DNS RCODE {}", rcode));
+    }
+    let qe = question_end(query).ok_or_else(|| "битый вопрос DNS".to_string())?;
+    if qe > data.len() || data[12..qe] != query[12..qe] {
+        return Err("DNS-ответ не совпадает с вопросом".into());
     }
     Ok(data)
 }
@@ -525,6 +552,22 @@ fn question_end(q: &[u8]) -> Option<usize> {
         }
     }
     pos.checked_add(4).filter(|p| *p <= q.len())
+}
+
+/// Пустой NOERROR-ответ (NODATA) на вопрос из запроса — без секций ответа.
+fn build_empty_noerror(q: &[u8]) -> Option<Vec<u8>> {
+    let qend = question_end(q)?;
+    let mut r = Vec::with_capacity(qend);
+    r.push(q[0]);
+    r.push(q[1]);
+    r.push(0x80 | (q[2] & 0x01));
+    r.push(0x80); // RA=1, RCODE=0
+    r.extend_from_slice(&1u16.to_be_bytes());
+    r.extend_from_slice(&0u16.to_be_bytes());
+    r.extend_from_slice(&0u16.to_be_bytes());
+    r.extend_from_slice(&0u16.to_be_bytes());
+    r.extend_from_slice(&q[12..qend]);
+    Some(r)
 }
 
 /// Синтетический DNS-ответ: заголовок + вопрос из запроса + одна A-запись.

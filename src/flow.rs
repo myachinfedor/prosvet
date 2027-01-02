@@ -128,6 +128,11 @@ impl FlowTable {
         }
     }
 
+    /// Сбросить состояние потока (новый SYN на том же 5-tuple — новое соединение).
+    pub fn reset_flow(&mut self, key: &FlowKey) {
+        self.map.remove(key);
+    }
+
     /// Отметить, что desync для потока уже выполнен (повторно не трогаем).
     pub fn mark_desync_done(&mut self, key: &FlowKey) {
         if let Some(e) = self.map.get_mut(key) {

@@ -45,6 +45,10 @@ pub fn ip_info(pkt: &[u8]) -> Option<IpInfo> {
             if ihl < 20 || total < ihl || total > pkt.len() {
                 return None;
             }
+            // Фрагменты не рассматриваем как L4-сегменты (MF/offset != 0).
+            if u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3fff != 0 {
+                return None;
+            }
             Some(IpInfo {
                 v6: false,
                 l4: ihl,

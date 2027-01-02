@@ -3,6 +3,57 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Абсолютный путь к системной утилите: `%SystemRoot%\System32\<name>`.
+/// Elevated-процесс не должен искать `powershell.exe`, `schtasks.exe`,
+/// `taskkill.exe` и т.п. в каталоге приложения/текущем каталоге/PATH —
+/// иначе подложенный exe выполнится с правами администратора.
+pub fn sys32(name: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("windir"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+/// Абсолютный путь к Windows PowerShell.
+pub fn powershell_exe() -> std::path::PathBuf {
+    sys32(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// Экранирование аргумента для командной строки Windows (кавычки и
+/// хвостовые обратные слэши, чтобы `"C:\dir\"` не «съедал» закрывающую кавычку).
+pub fn win_quote_arg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    out.push('"');
+    let mut bs = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '\\' => {
+                bs += 1;
+            }
+            '"' => {
+                for _ in 0..=bs {
+                    out.push('\\');
+                }
+                out.push('"');
+                bs = 0;
+            }
+            c => {
+                for _ in 0..bs {
+                    out.push('\\');
+                }
+                bs = 0;
+                out.push(c);
+            }
+        }
+    }
+    for _ in 0..bs {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -59,7 +110,7 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 /// Windows 10/11 "app mode" light theme flag from the registry.
 pub fn system_prefers_light() -> bool {
     use std::os::windows::process::CommandExt;
-    let out = Command::new("reg")
+    let out = Command::new(crate::util::sys32("reg.exe"))
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
@@ -139,7 +190,7 @@ pub fn hostname() -> String {
 /// "Prosvet" scheduled task for autostart with highest privileges.
 pub fn autostart_enabled() -> bool {
     use std::os::windows::process::CommandExt;
-    Command::new("schtasks")
+    Command::new(crate::util::sys32("schtasks.exe"))
         .args(["/Query", "/TN", "Prosvet"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(std::process::Stdio::null())
@@ -152,7 +203,7 @@ pub fn autostart_enabled() -> bool {
 /// Legacy Flowseal service `zapret` (installed via service.bat) is running.
 pub fn zapret_service_running() -> bool {
     use std::os::windows::process::CommandExt;
-    match Command::new("sc")
+    match Command::new(crate::util::sys32("sc.exe"))
         .args(["query", "zapret"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -171,7 +222,7 @@ pub fn stop_legacy_zapret() -> bool {
     if !zapret_service_running() {
         return false;
     }
-    let _ = Command::new("sc")
+    let _ = Command::new(crate::util::sys32("sc.exe"))
         .args(["stop", "zapret"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(std::process::Stdio::null())
@@ -190,7 +241,7 @@ pub fn stop_legacy_zapret() -> bool {
 /// остановленную службу zapret), чтобы два движка не конфликтовали.
 pub fn kill_winws2_processes() {
     use std::os::windows::process::CommandExt;
-    let _ = Command::new("taskkill")
+    let _ = Command::new(crate::util::sys32("taskkill.exe"))
         .args(["/IM", "winws2.exe", "/F"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(std::process::Stdio::null())
@@ -223,7 +274,7 @@ pub fn set_autostart(enable: bool, start_minimized: bool) -> Result<(), String> 
         if start_minimized {
             tr.push_str(" --minimized");
         }
-        let out = Command::new("schtasks")
+        let out = Command::new(crate::util::sys32("schtasks.exe"))
             .args([
                 "/Create", "/TN", "Prosvet", "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST",
                 "/F",
@@ -243,7 +294,7 @@ pub fn set_autostart(enable: bool, start_minimized: bool) -> Result<(), String> 
             ))
         }
     } else {
-        let out = Command::new("schtasks")
+        let out = Command::new(crate::util::sys32("schtasks.exe"))
             .args(["/Delete", "/TN", "Prosvet", "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()

@@ -560,6 +560,15 @@ pub fn t(s: &'static str) -> &'static str {
         "Проверяет реальный WireGuard-handshake с Cloudflare WARP, не меняя маршрутизацию." => "Performs a real WireGuard handshake with Cloudflare WARP without changing routing.",
         "Endpoint'ы ответили, но WireGuard-handshake не завершён" => "Endpoints replied, but the WireGuard handshake did not complete",
         "Нет ответов от Cloudflare WARP — UDP к WARP, вероятно, блокируется провайдером или фаерволом" => "No replies from Cloudflare WARP — UDP to WARP is likely blocked by the ISP or firewall",
+        "Последняя диагностика доступности. Полная проверка сервисов покажет задержки по каждому." => "Latest reachability diagnostics. A full service check will show latency for each.",
+        "публичный пул CF" => "public CF pool",
+        "Все" => "All",
+        "Список хранится в настройках (config.json) и применяется без перезапуска движка." => "The list is stored in settings (config.json) and applied without restarting the engine.",
+        "Дождитесь завершения операции DoH" => "Wait for the DoH operation to finish",
+        "Стратегия {} · движок работает" => "Strategy {} · engine running",
+        "pid {}" => "pid {}",
+        "· {} мс · {}" => "· {} ms · {}",
+        "{} · {}" => "{} · {}",
         _ => s,
     }
 }
@@ -727,6 +736,11 @@ pub fn fmt_t(template: &'static str, args: &[String]) -> String {
         "WARP недоступен: {}" => "WARP is unavailable: {}",
         "Cloudflare WARP присылает только cookie-ответы ({} из {}), handshake не завершён — возможно, не совпадает MAC/cookie" => "Cloudflare WARP sends only cookie replies ({} of {}), handshake did not complete — MAC/cookie mismatch is likely",
         "Получены ответы ({}), но WireGuard-handshake не завершён (ошибок: {})" => "Replies received ({}), but the WireGuard handshake did not complete (errors: {})",
+        "Стратегия {} · движок работает" => "Strategy {} · engine running",
+        "pid {}" => "pid {}",
+        "· {} мс · {}" => "· {} ms · {}",
+        "{} · {}" => "{} · {}",
+        "{} — {}" => "{} — {}",
         other => other,
         }
     };

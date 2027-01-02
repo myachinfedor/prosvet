@@ -300,6 +300,15 @@ impl TgProxy {
             };
         }
         let args = build_args(cfg, port, &cfg.tg_proxy_secret, transport);
+        // Встроенный прокси не должен наследовать пользовательские TG_* из
+        // окружения (TG_SKIP_TLS_VERIFY, TG_SOCKS_ENABLED, TG_CF_DISABLE_TLS и т.п.).
+        let tg_vars: Vec<String> = std::env::vars()
+            .map(|(k, _)| k)
+            .filter(|k| k.starts_with("TG_"))
+            .collect();
+        for k in tg_vars {
+            std::env::remove_var(k);
+        }
         let pc = match ProxyConfig::try_from_cli_line(&args) {
             Ok(p) => p,
             Err(e) => {
@@ -380,7 +389,7 @@ impl Drop for TgProxy {
 /// Открыть `tg://proxy?...` в Telegram Desktop (через обработчик URL Windows).
 pub fn open_link(link: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("rundll32.exe")
+    std::process::Command::new(crate::util::sys32("rundll32.exe"))
         .args(["url.dll,FileProtocolHandler", link])
         .creation_flags(crate::util::CREATE_NO_WINDOW)
         .spawn()

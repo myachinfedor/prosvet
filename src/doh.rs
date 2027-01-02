@@ -408,7 +408,12 @@ pub fn current_meta_profile(dir: &Path) -> usize {
 /// этот профиль ко всем соединениям Meta, пока не найдётся лучший.
 pub fn set_meta_profile(dir: &Path, idx: usize) {
     let _ = std::fs::create_dir_all(dir);
-    let _ = std::fs::write(meta_profile_path(dir), (idx % crate::planner::META_TLS_PROFILES).to_string());
+    let tmp = dir.join(format!("meta_profile.txt.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, (idx % crate::planner::META_TLS_PROFILES).to_string()).is_ok()
+        && std::fs::rename(&tmp, meta_profile_path(dir)).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 fn load_meta_persist(dir: &Path, g: &mut MetaCache) {
@@ -485,9 +490,9 @@ fn save_meta_locked(g: &MetaCache) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let tmp = dir.join("meta_edges.json.tmp");
-    if std::fs::write(&tmp, data).is_ok() {
-        let _ = std::fs::rename(&tmp, persist_path(dir));
+    let tmp = dir.join(format!("meta_edges.json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, persist_path(dir)).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -567,11 +572,15 @@ pub fn cached_meta_edge(host: &str) -> Option<Ipv4Addr> {
     }
     if age <= Duration::from_secs(EDGE_MAX_AGE_SECS) && tls_reachable(host, edge.ip, 1200) {
         if let Ok(mut g) = meta_cache_state().lock() {
+            // Освежаем только ту запись, которую реально проверяли: если другой
+            // поток уже заменил edge, не помечаем новый IP «свежим» без проверки.
             if let Some(e) = g.edges.get_mut(&canon) {
-                e.at = Instant::now();
-                e.unix = crate::util::now_unix();
+                if e.ip == edge.ip {
+                    e.at = Instant::now();
+                    e.unix = crate::util::now_unix();
+                    save_meta_locked(&g);
+                }
             }
-            save_meta_locked(&g);
         }
         return Some(edge.ip);
     }
@@ -580,8 +589,13 @@ pub fn cached_meta_edge(host: &str) -> Option<Ipv4Addr> {
             Ok(g) => g,
             Err(_) => return None,
         };
-        g.edges.remove(&canon);
-        save_meta_locked(&g);
+        if g.edges.get(&canon).map(|e| e.ip) == Some(edge.ip) {
+            g.edges.remove(&canon);
+            save_meta_locked(&g);
+        } else {
+            // Запись уже заменена другим потоком — её не трогаем.
+            return g.edges.get(&canon).map(|e| e.ip);
+        }
         g.dir.clone()
     };
     if let Some(d) = dir {
@@ -830,7 +844,7 @@ fn run_ps(_data_dir: &Path, script: &str) -> Result<String, String> {
     let ps_exe = if ps_exe.exists() {
         ps_exe
     } else {
-        PathBuf::from("powershell")
+        crate::util::powershell_exe()
     };
     let out = Command::new(ps_exe)
         .args([
@@ -871,32 +885,49 @@ pub fn apply_system(data_dir: &Path) -> Result<String, String> {
 $ErrorActionPreference = 'Stop'
 try {{
   $backup = '{backup}'
-  if (-not (Test-Path $backup)) {{
-    $list = @()
-    foreach ($i in Get-NetIPInterface -AddressFamily IPv4) {{
-      if ($i.ConnectionState -ne 'Connected') {{ continue }}
-      $d = Get-DnsClientServerAddress -InterfaceIndex $i.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
-      if ($d -and $d.ServerAddresses -and $d.ServerAddresses.Count -gt 0) {{
-        $list += [pscustomobject]@{{ index = [int]$i.InterfaceIndex; alias = [string]$i.InterfaceAlias; dhcp = ($i.Dhcp -eq 'Enabled'); servers = @($d.ServerAddresses) }}
+  $netsh = Join-Path $env:SystemRoot 'System32\\netsh.exe'
+  $ourIps = @('45.11.45.11','217.146.2.63')
+  $entries = @()
+  if (Test-Path $backup) {{ try {{ $entries = @(Get-Content $backup -Raw | ConvertFrom-Json) }} catch {{ $entries = @() }} }}
+  $map = @{{}}
+  foreach ($e in $entries) {{ $map[[int]$e.index] = $e }}
+  $active = @(Get-NetIPInterface -AddressFamily IPv4 | Where-Object {{ $_.ConnectionState -eq 'Connected' }})
+  foreach ($i in $active) {{
+    $idx = [int]$i.InterfaceIndex
+    $d = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    if (-not ($d -and $d.ServerAddresses -and $d.ServerAddresses.Count -gt 0)) {{ continue }}
+    if (-not $map.ContainsKey($idx)) {{
+      $srv = @($d.ServerAddresses)
+      $isOurs = $false
+      foreach ($s in $srv) {{ if ($ourIps -contains $s) {{ $isOurs = $true }} }}
+      if (-not $isOurs) {{
+        $ne = [pscustomobject]@{{ index = $idx; alias = [string]$i.InterfaceAlias; dhcp = ($i.Dhcp -eq 'Enabled'); servers = $srv }}
+        $map[$idx] = $ne
+        $entries += $ne
       }}
     }}
-    if ($list.Count -eq 0) {{ throw 'не найдено активных интерфейсов с DNS' }}
-    $list | ConvertTo-Json -Depth 4 | Set-Content -Path $backup -Encoding UTF8
   }}
+  if ($entries.Count -eq 0) {{ throw 'не найдено активных интерфейсов с DNS' }}
+  $entries | ConvertTo-Json -Depth 4 | Set-Content -Path $backup -Encoding UTF8
   foreach ($s in @(
     @{{ip='45.11.45.11'; tpl='https://doh.sb/dns-query'}},
     @{{ip='217.146.2.63'; tpl='https://dns.nextdns.io/dns-query'}}
   )) {{
-    & netsh dns add encryption ("server=" + $s.ip) ("dohtemplate=" + $s.tpl) autoupgrade=yes udpfallback=no 2>&1 | Out-Null
-    & netsh dns set encryption ("server=" + $s.ip) ("dohtemplate=" + $s.tpl) autoupgrade=yes udpfallback=no 2>&1 | Out-Null
+    & $netsh dns add encryption ("server=" + $s.ip) ("dohtemplate=" + $s.tpl) autoupgrade=yes udpfallback=no 2>&1 | Out-Null
+    & $netsh dns set encryption ("server=" + $s.ip) ("dohtemplate=" + $s.tpl) autoupgrade=yes udpfallback=no 2>&1 | Out-Null
   }}
-  & netsh dns set global doh=yes 2>&1 | Out-Null
-  $entries = @(Get-Content $backup -Raw | ConvertFrom-Json)
-  foreach ($e in $entries) {{
-    $idx = [int]$e.index
-    & netsh dns set interface ("name=" + $idx) ddr=yes ddrfallback=no 2>&1 | Out-Null
-    Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @('45.11.45.11','217.146.2.63') -ErrorAction Stop | Out-Null
+  & $netsh dns set global doh=yes 2>&1 | Out-Null
+  $failed = 0
+  foreach ($i in $active) {{
+    $idx = [int]$i.InterfaceIndex
+    $d = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    if (-not ($d -and $d.ServerAddresses -and $d.ServerAddresses.Count -gt 0)) {{ continue }}
+    try {{
+      & $netsh dns set interface ("name=" + $idx) ddr=yes ddrfallback=no 2>&1 | Out-Null
+      Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @('45.11.45.11','217.146.2.63') -ErrorAction Stop | Out-Null
+    }} catch {{ $failed++ }}
   }}
+  if ($failed -gt 0) {{ throw ('не удалось настроить интерфейсов: ' + $failed) }}
   Clear-DnsClientCache -ErrorAction SilentlyContinue
   Write-Output 'OK'
 }} catch {{
@@ -925,24 +956,38 @@ pub fn apply_system_local(data_dir: &Path) -> Result<String, String> {
 $ErrorActionPreference = 'Stop'
 try {{
   $backup = '{backup}'
-  if (-not (Test-Path $backup)) {{
-    $list = @()
-    foreach ($i in Get-NetIPInterface -AddressFamily IPv4) {{
-      if ($i.ConnectionState -ne 'Connected') {{ continue }}
-      $d = Get-DnsClientServerAddress -InterfaceIndex $i.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
-      if ($d -and $d.ServerAddresses -and $d.ServerAddresses.Count -gt 0) {{
-        $list += [pscustomobject]@{{ index = [int]$i.InterfaceIndex; alias = [string]$i.InterfaceAlias; dhcp = ($i.Dhcp -eq 'Enabled'); servers = @($d.ServerAddresses) }}
+  $netsh = Join-Path $env:SystemRoot 'System32\\netsh.exe'
+  $entries = @()
+  if (Test-Path $backup) {{ try {{ $entries = @(Get-Content $backup -Raw | ConvertFrom-Json) }} catch {{ $entries = @() }} }}
+  $map = @{{}}
+  foreach ($e in $entries) {{ $map[[int]$e.index] = $e }}
+  $active = @(Get-NetIPInterface -AddressFamily IPv4 | Where-Object {{ $_.ConnectionState -eq 'Connected' }})
+  foreach ($i in $active) {{
+    $idx = [int]$i.InterfaceIndex
+    $d = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    if (-not ($d -and $d.ServerAddresses -and $d.ServerAddresses.Count -gt 0)) {{ continue }}
+    if (-not $map.ContainsKey($idx)) {{
+      $srv = @($d.ServerAddresses)
+      if (-not ($srv -contains '127.0.0.1')) {{
+        $ne = [pscustomobject]@{{ index = $idx; alias = [string]$i.InterfaceAlias; dhcp = ($i.Dhcp -eq 'Enabled'); servers = $srv }}
+        $map[$idx] = $ne
+        $entries += $ne
       }}
     }}
-    if ($list.Count -eq 0) {{ throw 'не найдено активных интерфейсов с DNS' }}
-    $list | ConvertTo-Json -Depth 4 | Set-Content -Path $backup -Encoding UTF8
   }}
-  $entries = @(Get-Content $backup -Raw | ConvertFrom-Json)
-  foreach ($e in $entries) {{
-    $idx = [int]$e.index
-    & netsh dns set interface ("name=" + $idx) ddr=no ddrfallback=no 2>&1 | Out-Null
-    Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @('127.0.0.1') -ErrorAction Stop | Out-Null
+  if ($entries.Count -eq 0) {{ throw 'не найдено активных интерфейсов с DNS' }}
+  $entries | ConvertTo-Json -Depth 4 | Set-Content -Path $backup -Encoding UTF8
+  $failed = 0
+  foreach ($i in $active) {{
+    $idx = [int]$i.InterfaceIndex
+    $d = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    if (-not ($d -and $d.ServerAddresses -and $d.ServerAddresses.Count -gt 0)) {{ continue }}
+    try {{
+      & $netsh dns set interface ("name=" + $idx) ddr=no ddrfallback=no 2>&1 | Out-Null
+      Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @('127.0.0.1') -ErrorAction Stop | Out-Null
+    }} catch {{ $failed++ }}
   }}
+  if ($failed -gt 0) {{ throw ('не удалось настроить интерфейсов: ' + $failed) }}
   Clear-DnsClientCache -ErrorAction SilentlyContinue
   Write-Output 'OK'
 }} catch {{
@@ -951,12 +996,18 @@ try {{
 "#,
         backup = backup
     );
-    let out = run_ps(data_dir, &ps)?;
+    // Сторож запускается ДО изменения DNS: если скрипт упадёт на середине,
+    // уже переключённые интерфейсы не останутся на мёртвом 127.0.0.1.
+    spawn_dns_watchdog();
+    let out = match run_ps(data_dir, &ps) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = revert_system(data_dir);
+            return Err(e);
+        }
+    };
     let _ = out;
     clear_cache();
-    // Страховка: если Просвет закроют/он упадёт, системный DNS не должен
-    // остаться на мёртвом 127.0.0.1 — сторож вернёт удалённые DoH-серверы.
-    spawn_dns_watchdog();
     Ok("Системный DNS переключён на локальный DoH-прокси 127.0.0.1".into())
 }
 
@@ -1087,7 +1138,11 @@ pub fn watchdog_run(parent_pid: u32) {
         });
     let cfg = crate::config::load(&data_dir);
     if cfg.doh_enabled {
-        let _ = apply_system(&data_dir);
+        if apply_system(&data_dir).is_err() {
+            // Не смогли вернуть DoH — возвращаем исходные DNS, чтобы не
+            // оставить систему без разрешения имён.
+            let _ = revert_system(&data_dir);
+        }
     } else {
         let _ = revert_system(&data_dir);
     }
@@ -1111,29 +1166,37 @@ pub fn revert_system(data_dir: &Path) -> Result<String, String> {
 $ErrorActionPreference = 'Stop'
 try {{
   $backup = '{backup}'
+  $netsh = Join-Path $env:SystemRoot 'System32\\netsh.exe'
+  $failed = 0
   if (Test-Path $backup) {{
-    $entries = @(Get-Content $backup -Raw | ConvertFrom-Json)
+    $entries = @()
+    try {{ $entries = @(Get-Content $backup -Raw | ConvertFrom-Json) }} catch {{ $entries = @() }}
     foreach ($e in $entries) {{
       $idx = [int]$e.index
-      if ($e.dhcp) {{ Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses -ErrorAction Stop | Out-Null }}
-      else {{ Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @($e.servers) -ErrorAction Stop | Out-Null }}
-      & netsh dns set interface ("name=" + $idx) ddr=no ddrfallback=no 2>&1 | Out-Null
+      if (-not (Get-NetIPInterface -InterfaceIndex $idx -ErrorAction SilentlyContinue)) {{ continue }}
+      try {{
+        if ($e.dhcp) {{ Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses -ErrorAction Stop | Out-Null }}
+        else {{ Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @($e.servers) -ErrorAction Stop | Out-Null }}
+        & $netsh dns set interface ("name=" + $idx) ddr=no ddrfallback=no 2>&1 | Out-Null
+      }} catch {{ $failed++ }}
     }}
   }} else {{
+    // Без бэкапа трогаем только явно наши DoH-серверы; 127.0.0.1 может быть
+    // чужим локальным резолвером (Pi-hole/AdGuard и т.п.) — его не сбрасываем.
     foreach ($i in Get-NetIPInterface -AddressFamily IPv4) {{
       if ($i.ConnectionState -ne 'Connected') {{ continue }}
       $d = Get-DnsClientServerAddress -InterfaceIndex $i.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
-      if ($d -and ($d.ServerAddresses -contains '45.11.45.11' -or $d.ServerAddresses -contains '217.146.2.63' -or $d.ServerAddresses -contains '127.0.0.1')) {{
-        Set-DnsClientServerAddress -InterfaceIndex $i.InterfaceIndex -ResetServerAddresses -ErrorAction Stop | Out-Null
+      if ($d -and ($d.ServerAddresses -contains '45.11.45.11' -or $d.ServerAddresses -contains '217.146.2.63')) {{
+        try {{ Set-DnsClientServerAddress -InterfaceIndex $i.InterfaceIndex -ResetServerAddresses -ErrorAction Stop | Out-Null }} catch {{ $failed++ }}
       }}
     }}
   }}
   foreach ($ip in @('45.11.45.11','217.146.2.63')) {{
-    & netsh dns set encryption ("server=" + $ip) autoupgrade=no udpfallback=no 2>&1 | Out-Null
+    & $netsh dns set encryption ("server=" + $ip) autoupgrade=no udpfallback=no 2>&1 | Out-Null
   }}
-  if (Test-Path $backup) {{ Remove-Item $backup -Force -ErrorAction SilentlyContinue }}
+  if ($failed -eq 0 -and (Test-Path $backup)) {{ Remove-Item $backup -Force -ErrorAction SilentlyContinue }}
   Clear-DnsClientCache -ErrorAction SilentlyContinue
-  Write-Output 'OK'
+  if ($failed -gt 0) {{ Write-Output ('ERR не удалось восстановить интерфейсов: ' + $failed) }} else {{ Write-Output 'OK' }}
 }} catch {{
   Write-Output ('ERR ' + $_.Exception.Message)
 }}

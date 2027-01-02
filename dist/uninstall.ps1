@@ -1,4 +1,4 @@
-﻿# Просвет — удаление (откатывает системный DoH и hosts-блок Prosvet)
+# Просвет — удаление (откатывает системный DoH и hosts-блок Prosvet)
 $ErrorActionPreference = "Continue"
 $dst = Join-Path $env:LOCALAPPDATA "Programs\Prosvet"
 $cli = Join-Path $dst "Prosvet-cli.exe"
@@ -16,7 +16,7 @@ $hasProsvetDns = $false
 try {
     $dns = Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue
     foreach ($d in @($dns)) {
-        if ($d.ServerAddresses -contains '127.0.0.1' -or $d.ServerAddresses -contains '45.11.45.11' -or $d.ServerAddresses -contains '217.146.2.63') {
+        if ($d.ServerAddresses -contains '45.11.45.11' -or $d.ServerAddresses -contains '217.146.2.63' -or ($hasDoh -and $d.ServerAddresses -contains '127.0.0.1')) {
             $hasProsvetDns = $true
         }
     }
@@ -30,7 +30,8 @@ if (-not $isAdmin -and $needRollback) {
     $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"'
     if ($args -contains "-Purge") { $argLine += ' -Purge' }
     try {
-        $p = Start-Process powershell -Verb RunAs -ArgumentList $argLine -PassThru -Wait
+        $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $p = Start-Process $psExe -Verb RunAs -ArgumentList $argLine -PassThru -Wait
         if ($p -and $p.ExitCode -eq 0) { exit 0 }
         Write-Host "Отмена UAC или ошибка отката системных настроек — удаление прервано, программа оставлена."
         exit 1

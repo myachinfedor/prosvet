@@ -1011,7 +1011,9 @@ impl Config {
             return format!("ee{}{}", hex::encode(key), hex::encode(domain.as_bytes()));
         }
 
-        if secret.starts_with("dd") || secret.starts_with("ee") {
+        // 32-символьный plain-секрет может случайно начинаться с "dd"/"ee" —
+        // префикс считаем настоящим только у более длинной строки (dd+32hex и т.п.).
+        if secret.len() > 32 && (secret.starts_with("dd") || secret.starts_with("ee")) {
             secret.to_string()
         } else {
             format!("dd{}", secret)

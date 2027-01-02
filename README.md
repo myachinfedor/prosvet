@@ -1,6 +1,6 @@
-# Просвет 1.1.12 — исходники и сборка
+# Просвет 1.2.0 — исходники и сборка
 
-**Скачать:** [Prosvet 1.1.12 (Releases)](https://github.com/myachinfedor/prosvet/releases) — `Prosvet-Setup-1.1.12.exe`, `Prosvet-1.1.12.zip`, `SHA256SUMS.txt`.
+**Скачать:** [Prosvet 1.2.0 (Releases)](https://github.com/myachinfedor/prosvet/releases) — `Prosvet-Setup-1.2.0.exe`, `Prosvet-1.2.0.zip`, `SHA256SUMS.txt`.
 
 Рабочее приложение (M1): Rust + egui/eframe, два движка обхода — native (Rust+WinDivert,
 разбирает стратегии Flowseal `general*.bat` в собственные профили: fake/split/multisplit/

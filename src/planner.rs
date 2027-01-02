@@ -935,7 +935,8 @@ fn exec_actions(
                         continue;
                     }
                 }
-                let new_len = (len as i64 + *increment as i64).max(1) as usize;
+                let inc = (*increment).clamp(-64, 2048) as i64;
+                let new_len = (len as i64 + inc).clamp(1, 60000) as usize;
                 let mut new_payload = payload.to_vec();
                 if new_len > len {
                     new_payload.extend(std::iter::repeat(0u8).take(new_len - len));
@@ -954,7 +955,7 @@ fn exec_actions(
                 if !(8..=20).contains(&dcid) {
                     continue;
                 }
-                let scid_pos = 7 + dcid;
+                let scid_pos = 6 + dcid;
                 if scid_pos >= payload.len() {
                     continue;
                 }
@@ -968,6 +969,13 @@ fn exec_actions(
                 }
                 let mut qv2 = vec![0xd0, 0x6b, 0x33, 0x43, 0xcf];
                 qv2.extend_from_slice(&payload[5..header_end]);
+                // token length = 0 (varint), затем length (2-байтный varint):
+                // длина оставшейся части пакета включая padding.
+                qv2.push(0);
+                let remaining = 1200usize.saturating_sub(qv2.len() + 2);
+                let rem = (remaining.min(16383)) as u16;
+                qv2.push(0x40 | ((rem >> 8) as u8 & 0x3f));
+                qv2.push((rem & 0xff) as u8);
                 if qv2.len() < 1200 {
                     qv2.resize(1200, 0);
                 }
@@ -1098,6 +1106,16 @@ pub fn plan_packet(
     if ctx.protected {
         let _ = table.on_packet(key, now_ms);
         return (Plan::Pass, Profile::None);
+    }
+    // Новый SYN на том же 5-tuple (переиспользован локальный порт) — новое
+    // соединение; сбрасываем desync_done, иначе первый пакет уйдёт без обхода.
+    if key.proto == 6 && pkt.len() >= 20 {
+        let l4 = ((pkt[0] & 0x0f) as usize) * 4;
+        if let Some(flags) = pkt.get(l4 + 13) {
+            if flags & 0x02 != 0 && flags & 0x10 == 0 {
+                table.reset_flow(&key);
+            }
+        }
     }
     let entry = table.on_packet(key, now_ms).clone();
     if entry.desync_done {
@@ -1864,14 +1882,23 @@ fn plan_udp(pkt: &[u8], key: &FlowKey, ctx: &PacketCtx, now_ms: u64) -> (Plan, P
     if payload.is_empty() {
         return (Plan::Pass, Profile::None);
     }
+    // SNI из QUIC Initial: защищённые/исключённые домены не трогаем ни в одной
+    // из UDP-веток (включая IP Quic и DoQ).
+    let quic_sni = if key.dport == 443 && is_quic_initial(payload) {
+        crate::native::parse_quic_initial_sni(payload)
+    } else {
+        None
+    };
+    if let Some(sni) = quic_sni.as_deref() {
+        if crate::lists::is_protected_domain(sni) || routing.exclude.matches(sni) {
+            return (Plan::Pass, Profile::None);
+        }
+    }
     // Domain Quic: UDP/443, QUIC Initial, SNI из расшифрованного Initial в
     // general-списке (list-general + user + extra), fake quic_google ×5.
     if key.dport == 443 && opts.udp_quic && is_quic_initial(payload) && !blobs.quic_google.is_empty() {
-        if let Some(sni) = crate::native::parse_quic_initial_sni(payload) {
-            if !crate::lists::is_protected_domain(&sni)
-                && !routing.exclude.matches(&sni)
-                && routing.general.matches(&sni)
-            {
+        if let Some(sni) = quic_sni.as_deref() {
+            if routing.general.matches(sni) {
                 if let Some(plan) = strategy_plan(
                     pkt,
                     payload,
@@ -1928,6 +1955,7 @@ fn plan_udp(pkt: &[u8], key: &FlowKey, ctx: &PacketCtx, now_ms: u64) -> (Plan, P
     if key.dport == 443
         && opts.udp_quic
         && is_quic_initial(payload)
+        && quic_sni.is_none()
         && dst_hit(key, &routing.ipset, &routing.ipset_exclude)
         && !blobs.quic_google.is_empty()
     {

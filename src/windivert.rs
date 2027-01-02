@@ -154,9 +154,10 @@ impl Handle {
     pub fn send_inbound(&self, packet: &[u8], if_idx: u32, sub_if_idx: u32) -> Result<(), String> {
         let mut addr = [0u8; 128];
         // WINDIVERT_ADDRESS: offset 8..12 — Layer=NETWORK(0), Event=0,
-        // Outbound=0, IPv6=0, IPChecksum/TCPChecksum/UDPChecksum = 1;
+        // Outbound=0, IPv6 (bit 20), IPChecksum/TCPChecksum/UDPChecksum = 1;
         // offset 16..20 — IfIdx, 20..24 — SubIfIdx (WINDIVERT_DATA_NETWORK).
-        let flags: u32 = (1 << 21) | (1 << 22) | (1 << 23);
+        let v6 = packet.first().map(|b| (b >> 4) == 6).unwrap_or(false);
+        let flags: u32 = if v6 { 1 << 20 } else { 1 << 21 } | (1 << 22) | (1 << 23);
         addr[8..12].copy_from_slice(&flags.to_le_bytes());
         let if_idx = if if_idx != 0 {
             if_idx
@@ -220,10 +221,12 @@ pub fn spawn_reader(
     std::sync::mpsc::Receiver<RecvPacket>,
     std::thread::JoinHandle<()>,
 ) {
-    let (tx, rx) = std::sync::mpsc::channel();
+    // Ограниченная очередь: при переполнении читатель блокируется (backpressure
+    // на буфер WinDivert), не позволяя очереди расти до OOM.
+    let (tx, rx) = std::sync::mpsc::sync_channel(4096);
     let h = handle;
     let join = std::thread::spawn(move || {
-        let mut buf = vec![0u8; 65535];
+        let mut buf = vec![0u8; 65575];
         let mut addr = [0u8; 128];
         loop {
             match h.recv_with_addr(&mut buf, &mut addr) {

@@ -191,17 +191,32 @@ impl Paths {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
-        let runtime = std::env::var_os("PROSVET_RUNTIME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| exe_dir.join("runtime"));
-        let data_dir = std::env::var_os("PROSVET_DATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var_os("APPDATA")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| exe_dir.clone())
-                    .join("Prosvet")
-            });
+        // Переменные PROSVET_RUNTIME/PROSVET_DATA — инструмент разработки и
+        // тестов. Elevated-процесс не должен доверять окружению пользователя:
+        // иначе обычный пользователь через setx подменяет runtime (WinDivert.dll,
+        // winws2.exe) и получает выполнение кода от администратора.
+        let allow_env = !crate::procs::is_elevated();
+        let runtime = if allow_env {
+            std::env::var_os("PROSVET_RUNTIME").map(PathBuf::from)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| exe_dir.join("runtime"));
+        let data_dir = if allow_env {
+            std::env::var_os("PROSVET_DATA").map(PathBuf::from)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::var_os("LOCALAPPDATA")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| exe_dir.clone())
+                })
+                .join("Prosvet")
+        });
         Paths {
             exe_dir,
             runtime,

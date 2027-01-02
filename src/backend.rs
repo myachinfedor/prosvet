@@ -574,7 +574,15 @@ fn log_tail(path: &Path, max_chars: usize) -> String {
         .chars()
         .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
         .collect();
-    util::truncate_chars(clean.trim(), max_chars)
+    // Берём ПОСЛЕДНИЕ max_chars символов (свежие строки), а не начало окна.
+    let trimmed = clean.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        trimmed.to_string()
+    } else {
+        let skip = count - max_chars;
+        trimmed.chars().skip(skip).collect()
+    }
 }
 
 fn best_error_line(tail: &str) -> String {
@@ -2405,17 +2413,21 @@ fn controller_loop(
                     do_stop(&mut ctl, &snap, true);
                 }
                 Cmd::PauseHour => {
-                    do_stop(&mut ctl, &snap, false);
-                    ctl.paused_apps.clear();
-                    let until = Instant::now() + Duration::from_secs(3600);
-                    resume_at = Some(until);
-                    upd_snap(&snap, |s| s.paused_until = Some(until));
-                    push_event(
-                        &snap,
-                        2,
-                        "Пауза на 1 час",
-                        crate::i18n::t("Обход выключен; автоматически включится через час (или кнопкой питания / Ctrl+Alt+P)"),
-                    );
+                    // Пауза имеет смысл только для работающего обхода: иначе
+                    // через час таймер сам включит обход, который был выключен.
+                    if ctl.child.is_some() {
+                        do_stop(&mut ctl, &snap, false);
+                        ctl.paused_apps.clear();
+                        let until = Instant::now() + Duration::from_secs(3600);
+                        resume_at = Some(until);
+                        upd_snap(&snap, |s| s.paused_until = Some(until));
+                        push_event(
+                            &snap,
+                            2,
+                            "Пауза на 1 час",
+                            crate::i18n::t("Обход выключен; автоматически включится через час (или кнопкой питания / Ctrl+Alt+P)"),
+                        );
+                    }
                 }
                 Cmd::ConfigChanged => {
                     let c = lock_cfg(&cfg);
@@ -3134,19 +3146,27 @@ impl Backend {
                         crate::warp_tunnel::append_log(&data_dir, &dbg);
                     }
                     if desired != written {
+                        // Только атомарная запись через tmp+rename: прямая запись
+                        // в request-файл могла совпасть с чтением движком и дать
+                        // ложный "off" (мигание туннеля).
                         let tmp = req_path.with_extension("request.tmp");
-                        let ok = (std::fs::write(&tmp, desired).is_ok()
-                            && std::fs::rename(&tmp, &req_path).is_ok())
-                            || std::fs::write(&req_path, desired).is_ok();
-                        // Обновляем запомненное состояние только при успешной
-                        // записи — иначе повторим на следующей итерации.
+                        let ok = std::fs::write(&tmp, desired).is_ok()
+                            && std::fs::rename(&tmp, &req_path).is_ok();
                         if ok {
                             written = desired.to_string();
                         }
                     }
-                    // Кнопка «Повторить подбор» в уведомлении о недоступности WARP.
+                    // Кнопка «Повторить подбор» в уведомлении о недоступности WARP:
+                    // пишем токен в apex_tunnel.retry — движок сбрасывает next_try и
+                    // запускает preflight немедленно.
                     if WARP_RETRY.swap(false, Ordering::SeqCst) {
                         fail_reported.clear();
+                        let retry_path = data_dir.join("apex_tunnel.retry");
+                        let token = format!("{}", crate::util::now_unix());
+                        let rtmp = retry_path.with_extension("retry.tmp");
+                        if std::fs::write(&rtmp, &token).is_ok() {
+                            let _ = std::fs::rename(&rtmp, &retry_path);
+                        }
                         written.clear();
                         if let Ok(mut s) = s2.lock() {
                             s.warp_error = None;

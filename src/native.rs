@@ -237,6 +237,8 @@ pub struct ClientHelloLayout {
     pub sni_name_len_offset: Option<usize>,
     pub sni_list_len_offset: Option<usize>,
     pub sni_ext_len_offset: Option<usize>,
+    /// Общая длина секции extensions (2 байта) в ClientHello.
+    pub extensions_len_offset: Option<usize>,
 }
 
 /// Разбор структуры ClientHello со смещениями (см. `parse_tls_client_hello`).
@@ -282,6 +284,7 @@ pub fn parse_tls_client_hello_layout(payload: &[u8]) -> Option<ClientHelloLayout
         return None;
     }
     let ext_total = u16::from_be_bytes([hs[pos], hs[pos + 1]]) as usize;
+    let extensions_len_offset = Some(hs_abs + pos);
     pos += 2;
     let ext_end = (pos + ext_total).min(hs.len());
     let mut out = ClientHelloLayout {
@@ -292,6 +295,7 @@ pub fn parse_tls_client_hello_layout(payload: &[u8]) -> Option<ClientHelloLayout
         sni_name_len_offset: None,
         sni_list_len_offset: None,
         sni_ext_len_offset: None,
+        extensions_len_offset,
     };
     while pos + 4 <= ext_end {
         let etype = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
@@ -382,6 +386,7 @@ pub fn tls_mod_client_hello(
         adjust_u16(&mut rebuilt, layout.sni_name_len_offset?, delta)?;
         adjust_u16(&mut rebuilt, layout.sni_list_len_offset?, delta)?;
         adjust_u16(&mut rebuilt, layout.sni_ext_len_offset?, delta)?;
+        adjust_u16(&mut rebuilt, layout.extensions_len_offset?, delta)?;
         // handshake length (u24) в [6..9], record length (u16) в [3..5]
         if rebuilt.len() < 9 {
             return None;
@@ -402,15 +407,25 @@ pub fn tls_mod_client_hello(
 /// Host из HTTP/1.x запроса.
 pub fn parse_http_host(payload: &[u8]) -> Option<String> {
     let head = payload.get(..payload.len().min(8192))?;
-    let text = std::str::from_utf8(head).ok()?;
-    let first = text.lines().next()?;
+    // Берём только заголовки (до пустой строки): бинарное тело POST в том же
+    // сегменте не должно ломать разбор.
+    let hdr_end = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .or_else(|| head.windows(2).position(|w| w == b"\n\n").map(|p| p + 2))
+        .unwrap_or(head.len());
+    let headers = &head[..hdr_end];
+    let text = String::from_utf8_lossy(headers);
+    let mut lines = text.split('\n').map(|l| l.trim_end_matches('\r'));
+    let first = lines.next()?;
     let ok_method = ["GET ", "POST ", "HEAD ", "PUT ", "OPTIONS ", "CONNECT ", "PATCH ", "DELETE "]
         .iter()
         .any(|m| first.starts_with(m));
     if !ok_method || !(first.ends_with(" HTTP/1.1") || first.ends_with(" HTTP/1.0")) {
         return None;
     }
-    for line in text.split("\r\n").skip(1) {
+    for line in lines {
         if line.is_empty() {
             break;
         }
@@ -515,6 +530,9 @@ pub fn parse_autottl(s: &str) -> Option<(i16, u8, u8)> {
     let s = s.trim();
     let (d, rng) = s.split_once(',')?;
     let delta: i16 = d.trim().parse().ok()?;
+    if !(-1000..=1000).contains(&delta) {
+        return None;
+    }
     let (mn, mx) = rng.trim().split_once('-')?;
     let min: u8 = mn.trim().parse().ok()?;
     let max: u8 = mx.trim().parse().ok()?;
@@ -532,18 +550,24 @@ pub fn autottl_value(incoming_ttl: u8, delta: i16, min: u8, max: u8) -> Option<u
     if min == 0 || max == 0 || min > max {
         return None;
     }
-    let d = hops as i16 + delta;
-    let fake = if d < min as i16 {
-        min
-    } else if d > max as i16 {
-        max
-    } else {
-        d as u8
-    };
-    if (delta < 0 && fake >= hops) || (delta >= 0 && fake < hops) {
+    let d = hops as i32 + delta as i32;
+    let mut fake = d.clamp(min as i32, max as i32);
+    if delta < 0 {
+        // Фейк должен умереть, не доходя до сервера: TTL == hops истекает на
+        // последнем маршрутизаторе, поэтому допустимо fake <= hops.
+        if hops == 0 {
+            return None;
+        }
+        if fake >= hops as i32 {
+            fake = hops as i32 - 1;
+        }
+        if fake < 1 {
+            return None;
+        }
+    } else if fake < hops as i32 {
         return None;
     }
-    Some(fake)
+    Some(fake as u8)
 }
 
 /// Похож ли UDP-payload на QUIC Initial (long header, тип Initial, версия v1/v2).
@@ -1318,8 +1342,8 @@ mod tests {
         assert_eq!(autottl_value(54, -3, 2, 8), Some(7));
         // hops=4, delta=-3 → clamp(1,2,8)=2 (<4)
         assert_eq!(autottl_value(124, -3, 2, 8), Some(2));
-        // hops=2: clamp( -1, 2,8)=2, 2>=2 → нельзя (дошёл бы до сервера)
-        assert_eq!(autottl_value(126, -3, 2, 8), None);
+        // hops=2: clamp(-1,2,8)=2 >= hops → уменьшаем до hops-1 = 1 (умирает до сервера)
+        assert_eq!(autottl_value(126, -3, 2, 8), Some(1));
         // положительная дельта: fake должен быть >= hops
         assert_eq!(autottl_value(54, 2, 2, 8), None); // 8 < 10
         assert_eq!(autottl_value(124, 2, 2, 8), Some(6));

@@ -2,24 +2,27 @@
 
 use crate::util::CREATE_NO_WINDOW;
 use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 /// Жив ли процесс с данным pid (сторож дочерних туннелей/движков).
 pub fn process_alive(pid: u32) -> bool {
     if pid == 0 {
-        return true;
+        return false;
     }
     unsafe {
-        let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+        // SYNCHRONIZE нужен для WaitForSingleObject (0x00100000).
+        let access = windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(
+            PROCESS_QUERY_LIMITED_INFORMATION.0 | 0x0010_0000,
+        );
+        let h = match OpenProcess(access, false, pid) {
             Ok(h) => h,
             Err(_) => {
                 // Отказ в доступе (например, защищённый/повышенный процесс) не
@@ -29,10 +32,11 @@ pub fn process_alive(pid: u32) -> bool {
                 return err == windows::Win32::Foundation::ERROR_ACCESS_DENIED;
             }
         };
-        let mut code = 0u32;
-        let ok = GetExitCodeProcess(h, &mut code).is_ok();
+        // WaitForSingleObject(0) различает «жив» и «завершился с кодом 259».
+        let alive = windows::Win32::System::Threading::WaitForSingleObject(h, 0)
+            == windows::Win32::Foundation::WAIT_TIMEOUT;
         let _ = CloseHandle(h);
-        ok && code == 259
+        alive
     }
 }
 
@@ -134,7 +138,7 @@ pub fn udp_owner_pid(local_port: u16) -> Option<u32> {
         let no_order = windows::Win32::Foundation::BOOL(0);
         let mut size: u32 = 0;
         let _ = GetExtendedUdpTable(None, &mut size, no_order, AF_INET, UDP_TABLE_OWNER_PID, 0);
-        if size >= 4 {
+        if size as usize >= std::mem::size_of::<MIB_UDPTABLE_OWNER_PID>() {
             let mut buf = Align8::zeroed(size as usize);
             let rc = GetExtendedUdpTable(
                 Some(buf.as_mut_ptr::<core::ffi::c_void>()),
@@ -161,7 +165,7 @@ pub fn udp_owner_pid(local_port: u16) -> Option<u32> {
         // IPv6 / dual-stack сокеты
         let mut size6: u32 = 0;
         let _ = GetExtendedUdpTable(None, &mut size6, no_order, AF_INET6, UDP_TABLE_OWNER_PID, 0);
-        if size6 >= 4 {
+        if size6 as usize >= std::mem::size_of::<MIB_UDP6TABLE_OWNER_PID>() {
             let mut buf = Align8::zeroed(size6 as usize);
             let rc = GetExtendedUdpTable(
                 Some(buf.as_mut_ptr::<core::ffi::c_void>()),
@@ -203,7 +207,7 @@ pub fn tcp_owner_pid(local_port: u16, remote_port: u16) -> Option<u32> {
         let no_order = windows::Win32::Foundation::BOOL(0);
         let mut size: u32 = 0;
         let _ = GetExtendedTcpTable(None, &mut size, no_order, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
-        if size >= 4 {
+        if size as usize >= std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() {
             let mut buf = Align8::zeroed(size as usize);
             let rc = GetExtendedTcpTable(
                 Some(buf.as_mut_ptr::<core::ffi::c_void>()),
@@ -221,7 +225,7 @@ pub fn tcp_owner_pid(local_port: u16, remote_port: u16) -> Option<u32> {
                 for row in rows {
                     let lp = u16::from_be(row.dwLocalPort as u16);
                     let rp = u16::from_be(row.dwRemotePort as u16);
-                    if lp == local_port && (remote_port == 0 || rp == remote_port) {
+                    if row.dwOwningPid != 0 && lp == local_port && (remote_port == 0 || rp == remote_port) {
                         return Some(row.dwOwningPid);
                     }
                 }
@@ -229,7 +233,7 @@ pub fn tcp_owner_pid(local_port: u16, remote_port: u16) -> Option<u32> {
         }
         let mut size6: u32 = 0;
         let _ = GetExtendedTcpTable(None, &mut size6, no_order, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
-        if size6 >= 4 {
+        if size6 as usize >= std::mem::size_of::<MIB_TCP6TABLE_OWNER_PID>() {
             let mut buf = Align8::zeroed(size6 as usize);
             let rc = GetExtendedTcpTable(
                 Some(buf.as_mut_ptr::<core::ffi::c_void>()),
@@ -247,7 +251,7 @@ pub fn tcp_owner_pid(local_port: u16, remote_port: u16) -> Option<u32> {
                 for row in rows {
                     let lp = u16::from_be(row.dwLocalPort as u16);
                     let rp = u16::from_be(row.dwRemotePort as u16);
-                    if lp == local_port && (remote_port == 0 || rp == remote_port) {
+                    if row.dwOwningPid != 0 && lp == local_port && (remote_port == 0 || rp == remote_port) {
                         return Some(row.dwOwningPid);
                     }
                 }
@@ -313,16 +317,30 @@ pub fn hotkey_ctrl_alt_p() -> bool {
 }
 
 /// True when the current process has an elevated token.
-/// `fltmc` requires elevation; its exit status is a reliable indicator and
-/// avoids token API plumbing.
+/// Проверка через токен процесса (без запуска внешних утилит).
 pub fn is_elevated() -> bool {
-    Command::new("fltmc")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
 }
 
 /// Аргументы перезапуска с повышением прав: сохраняют --data/--runtime,
@@ -364,7 +382,7 @@ pub fn relaunch_elevated(extra_args: &[String]) -> Result<(), String> {
     let ps_exe = if ps_exe.exists() {
         ps_exe
     } else {
-        std::path::PathBuf::from("powershell")
+        crate::util::powershell_exe()
     };
     let status = Command::new(ps_exe)
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])

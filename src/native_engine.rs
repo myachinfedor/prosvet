@@ -283,32 +283,44 @@ pub fn run_intercept(
     let force_all = std::env::var("PROSVET_APEX_TUNNEL_ALL")
         .map(|v| v == "1")
         .unwrap_or(false);
-    let read_request = || -> TunnelRequest {
+    let read_request = || -> Option<TunnelRequest> {
         if force_off {
-            return TunnelRequest::Off;
+            return Some(TunnelRequest::Off);
         }
         if force_request {
-            return if force_all {
+            return Some(if force_all {
                 TunnelRequest::All
             } else {
                 TunnelRequest::Target
-            };
+            });
         }
         let Some(p) = request_path.as_ref() else {
-            return TunnelRequest::Off;
+            return Some(TunnelRequest::Off);
         };
-        match std::fs::read_to_string(p)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
+        // Пустой/недочитанный файл (гонка записи) — «не менять состояние»,
+        // а не ложное выключение туннеля.
+        let text = std::fs::read_to_string(p).ok()?;
+        let s = text.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            return None;
+        }
+        Some(match s.as_str() {
             "target" | "1" => TunnelRequest::Target,
             "apps" => TunnelRequest::Apps,
             "all" => TunnelRequest::All,
             _ => TunnelRequest::Off,
-        }
+        })
     };
+    let retry_path = data_dir.as_ref().map(|d| d.join("apex_tunnel.retry"));
+    let read_retry = || -> String {
+        retry_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let mut last_retry = read_retry();
     let log_tunnel = |msg: &str| {
         if let Some(d) = data_dir.as_ref() {
             crate::warp_tunnel::append_log(d, msg);
@@ -399,7 +411,10 @@ pub fn run_intercept(
     // (proto, локальный порт) → процесс-владелец, TTL кэша 30 с.
     // Нужен и для Discord Voice, и для жёсткого щита native (protected_skipped),
     // и для определения процессов Apex/EA при туннелировании.
-    let mut proc_cache: HashMap<u32, (Option<crate::procs::ProcInfo>, u64)> = HashMap::new();
+    let mut proc_cache: HashMap<
+        crate::flow::FlowKey,
+        (Option<crate::procs::ProcInfo>, u64),
+    > = HashMap::new();
     let mut logged_targets: HashSet<String> = HashSet::new();
     let mut last_report_ms: u64 = 0;
     let mut last_ctrl: Option<Instant> = None;
@@ -441,7 +456,14 @@ pub fn run_intercept(
         {
             last_ctrl = Some(Instant::now());
             let prev_want = want;
-            want = read_request();
+            if let Some(w) = read_request() {
+                want = w;
+            }
+            let retry_now = read_retry();
+            if retry_now != last_retry {
+                last_retry = retry_now;
+                next_try = Instant::now();
+            }
             // Список приложений для режима "apps" перечитываем раз в ~500 мс:
             // изменения в настройках применяются без перезапуска движка.
             if last_apps_load.elapsed() >= Duration::from_millis(500) {
@@ -475,9 +497,9 @@ pub fn run_intercept(
                                     match Handle::open(dll, &flt, 0) {
                                         Ok(new_handle) => {
                                             // Останавливаем читатель старого узкого
-                                            // хэндла и переключаемся на широкий.
-                                            handle.shutdown_recv();
-                                            let _ = reader_join.join();
+                                            // хэндла, дренируя уже снятые пакеты обратно
+                                            // в стек (без потерь), и переключаемся на широкий.
+                                            drain_old_reader(handle.as_ref(), &pkt_rx, reader_join);
                                             handle = std::sync::Arc::new(new_handle);
                                             let (rx2, j2) =
                                                 crate::windivert::spawn_reader(handle.clone());
@@ -538,8 +560,7 @@ pub fn run_intercept(
                     for _ in 0..3 {
                         match Handle::open(dll, filter, 0) {
                             Ok(h) => {
-                                handle.shutdown_recv();
-                                let _ = reader_join.join();
+                                drain_old_reader(handle.as_ref(), &pkt_rx, reader_join);
                                 handle = std::sync::Arc::new(h);
                                 let (rx2, j2) =
                                     crate::windivert::spawn_reader(handle.clone());
@@ -698,6 +719,16 @@ pub fn run_intercept(
         }
 
         let pkt = &buf[..n];
+        if let Some(key) = flow_key_of(pkt) {
+            if is_local_dst(key.dst) {
+                stats.passed += 1;
+                if handle.send(pkt, &addr).is_err() {
+                    stats.errors += 1;
+                }
+                report_progress!(now_ms);
+                continue;
+            }
+        }
         let plan = if let Some(key) = flow_key_of(pkt) {
             // Быстрый путь: поток уже обработан/пропущен — не парсим и не ищем процесс,
             // только продлеваем last_seen, чтобы активный поток не «протух» через TTL.
@@ -714,37 +745,49 @@ pub fn run_intercept(
                 let src_exe = proc_info.as_ref().map(|p| p.exe_lower());
                 // autottl: TTL фейка по последнему входящему TTL от этого IP
                 let mut ttl_opts: Option<crate::planner::PlanOpts> = None;
-                let eff_opts: &crate::planner::PlanOpts = if let Some((delta, mn, mx)) = opts.autottl {
+                let mut disable_desync = false;
+                if let Some((delta, mn, mx)) = opts.autottl {
                     if key.proto == 6 {
                         let inc = ttl_map.lock().ok().and_then(|g| g.get(&key.dst).copied());
                         if let Some(inc) = inc {
-                            if let Some(t) = crate::native::autottl_value(inc, delta, mn, mx) {
-                                let mut o = opts.clone();
-                                o.fake_ttl = t;
-                                ttl_opts = Some(o);
-                                stats.autottl_flows += 1;
-                                stats.autottl_last_ttl = t;
+                            match crate::native::autottl_value(inc, delta, mn, mx) {
+                                Some(t) => {
+                                    let mut o = opts.clone();
+                                    o.fake_ttl = t;
+                                    ttl_opts = Some(o);
+                                    stats.autottl_flows += 1;
+                                    stats.autottl_last_ttl = t;
+                                }
+                                None => {
+                                    // Безопасный TTL фейка подобрать нельзя
+                                    // (например, сервер в 0-1 хопе) — не шлём фейки,
+                                    // иначе они дойдут до сервера и сломают поток.
+                                    disable_desync = true;
+                                }
                             }
                         }
                     }
-                    ttl_opts.as_ref().unwrap_or(opts)
-                } else {
-                    opts
-                };
-                let ctx = PacketCtx {
-                    routing,
-                    blobs,
-                    opts: eff_opts,
-                    src_exe: src_exe.as_deref(),
-                    protected,
-                };
-                let res = plan_packet(pkt, &mut table, &ctx, now_ms);
-                if protected {
-                    // поток защищённого процесса — больше не проверяем до истечения TTL
-                    table.mark_desync_done(&key);
-                    stats.protected_skipped += 1;
                 }
-                res
+                let eff_opts: &crate::planner::PlanOpts = ttl_opts.as_ref().unwrap_or(opts);
+                if disable_desync {
+                    table.mark_desync_done(&key);
+                    (crate::planner::Plan::Pass, crate::flow::Profile::None)
+                } else {
+                    let ctx = PacketCtx {
+                        routing,
+                        blobs,
+                        opts: eff_opts,
+                        src_exe: src_exe.as_deref(),
+                        protected,
+                    };
+                    let res = plan_packet(pkt, &mut table, &ctx, now_ms);
+                    if protected {
+                        // поток защищённого процесса — больше не проверяем до истечения TTL
+                        table.mark_desync_done(&key);
+                        stats.protected_skipped += 1;
+                    }
+                    res
+                }
             }
         } else {
             (Plan::Pass, crate::flow::Profile::None)
@@ -788,8 +831,7 @@ pub fn run_intercept(
         }
         report_progress!(now_ms);
     }
-    handle.shutdown_recv();
-    let _ = reader_join.join();
+    drain_old_reader(handle.as_ref(), &pkt_rx, reader_join);
     sniff_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if control {
         status.set("off");
@@ -798,14 +840,65 @@ pub fn run_intercept(
     Ok(stats)
 }
 
+/// Остановить читателя старого хэндла WinDivert, вернув в стек уже снятые
+/// им, но не обработанные пакеты (intercept-хэндл нельзя просто закрыть —
+/// пакеты будут потеряны).
+fn drain_old_reader(
+    h: &Handle,
+    rx: &std::sync::mpsc::Receiver<crate::windivert::RecvPacket>,
+    join: std::thread::JoinHandle<()>,
+) {
+    h.shutdown_recv();
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+            Ok((pkt, addr)) => {
+                let _ = h.send(&pkt, &addr);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if join.is_finished() {
+                    while let Ok((pkt, addr)) = rx.try_recv() {
+                        let _ = h.send(&pkt, &addr);
+                    }
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = join.join();
+}
+
+/// Локальные/приватные адреса назначения: их трафик не должен проходить через
+/// DPI-планировщик (фейки на loopback/LAN ломают локальные соединения).
+fn is_local_dst(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || o[0] >= 224
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
 fn proc_for_flow(
     key: &crate::flow::FlowKey,
-    proc_cache: &mut std::collections::HashMap<u32, (Option<crate::procs::ProcInfo>, u64)>,
+    proc_cache: &mut std::collections::HashMap<
+        crate::flow::FlowKey,
+        (Option<crate::procs::ProcInfo>, u64),
+    >,
     now_ms: u64,
 ) -> Option<crate::procs::ProcInfo> {
-    let ck = ((key.proto as u32) << 16) | key.sport as u32;
-    if let Some((p, t)) = proc_cache.get(&ck) {
-        if now_ms.saturating_sub(*t) < 30_000 {
+    if let Some((p, t)) = proc_cache.get(key) {
+        if now_ms.saturating_sub(*t) < 10_000 {
             return p.clone();
         }
     }
@@ -817,7 +910,11 @@ fn proc_for_flow(
     if proc_cache.len() > 2048 {
         proc_cache.clear();
     }
-    proc_cache.insert(ck, (p.clone(), now_ms));
+    // Отрицательный результат не кэшируем: иначе первый SYN нового потока
+    // (пока таблица сокетов ещё не содержит соединение) 30 с шёл бы мимо WARP/щита.
+    if p.is_some() {
+        proc_cache.insert(*key, (p.clone(), now_ms));
+    }
     p
 }
 
