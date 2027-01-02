@@ -595,17 +595,43 @@ fn transport_probe_hosts(cfg: &Config) -> Vec<String> {
         }
     }
     if bases.is_empty() {
-        for d in [
-            "pclead.co.uk",
-            "offshor.co.uk",
-            "sorokdva.co.uk",
-            "cakeisalie.co.uk",
-            "lovetrue.co.uk",
-            "noskomnadzor.co.uk",
-            "kartoshka.co.uk",
-            "notelega.co.uk",
-        ] {
-            bases.push(d.to_string());
+        // Тот же список доменов, что использует ядро: при default_domains
+        // пробуем загрузить актуальный список с GitHub (с таймаутом), иначе —
+        // встроенный fallback ядра.
+        if cfg.tg_proxy_default_domains {
+            let fetched = std::thread::scope(|s| {
+                s.spawn(|| -> Option<Vec<String>> {
+                    let line = build_args(cfg, 1444, &cfg.tg_proxy_secret, CfTransport::TlsFallback);
+                    let pc = ProxyConfig::try_from_cli_line(&line).ok()?;
+                    let outbound = pc.outbound_connector().ok()?;
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()?;
+                    rt.block_on(async {
+                        tokio::time::timeout(
+                            Duration::from_secs(8),
+                            tg_ws_proxy_rs::default_domains::try_fetch_default_domains(&outbound),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                    })
+                })
+                .join()
+                .ok()
+                .flatten()
+            });
+            if let Some(list) = fetched {
+                for d in list {
+                    if !d.trim().is_empty() && !bases.iter().any(|b| b.eq_ignore_ascii_case(&d)) {
+                        bases.push(d);
+                    }
+                }
+            }
+        }
+        if bases.is_empty() {
+            bases = tg_ws_proxy_rs::default_domains::fallback_domains();
         }
     }
     bases

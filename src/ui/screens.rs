@@ -2240,7 +2240,7 @@ impl App {
                     let mut badge_resp = None;
                     ui.allocate_ui_with_layout(Vec2::new(52.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
                         match row {
-                            Some(r) if r.total > 0 && !r.note.contains(crate::i18n::t("не запустился")) => {
+                            Some(r) if r.total > 0 && !r.note.contains("не запустился") && !r.note.contains("failed to start") => {
                                 let col = if r.ok == r.total { p.green_txt } else if r.ok * 2 >= r.total { p.warn } else { p.bad };
                                 let bg = if r.ok == r.total { p.tint_g } else if r.ok * 2 >= r.total { p.tint_w } else { p.tint_r };
                                 badge_resp = Some(ui.allocate_ui_with_layout(Vec2::new(52.0, 24.0), Layout::left_to_right(Align::Center), |ui| {

@@ -363,6 +363,7 @@ pub fn run_intercept(
     let mut last_apps_load = Instant::now();
 
     let mut table = FlowTable::new(16384, 120_000);
+    let mut reasm: HashMap<crate::flow::FlowKey, TcpReasm> = HashMap::new();
     let mut stats = InterceptStats::default();
     let mut buf = vec![0u8; 65535];
     let mut addr: [u8; 128];
@@ -442,6 +443,20 @@ pub fn run_intercept(
         }};
     }
     loop {
+        // Освобождать «зависшие» буферы reassembly по таймауту нужно на КАЖДОЙ
+        // итерации: при плотном потоке пакетов recv_timeout не срабатывает.
+        if !reasm.is_empty() {
+            let expired: Vec<crate::flow::FlowKey> = reasm
+                .iter()
+                .filter(|(_, s)| s.last.elapsed() >= REASM_TIMEOUT)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in expired {
+                if let Some(st) = reasm.remove(&k) {
+                    release_reasm_raw(st, handle.as_ref(), &mut stats);
+                }
+            }
+        }
         // Сторож родителя (Prosvet.exe): работает всегда, даже без активного
         // туннеля, чтобы осиротевший движок не держал WinDivert-хэндл.
         if last_parent_check.elapsed() >= Duration::from_secs(1) {
@@ -662,10 +677,24 @@ pub fn run_intercept(
         };
         let (pkt, addr_in) = match pkt_rx.recv_timeout(recv_timeout) {
             Ok(p) => p,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !reasm.is_empty() {
+                    let expired: Vec<crate::flow::FlowKey> = reasm
+                        .iter()
+                        .filter(|(_, s)| s.last.elapsed() >= REASM_TIMEOUT)
+                        .map(|(k, _)| *k)
+                        .collect();
+                    for k in expired {
+                        if let Some(st) = reasm.remove(&k) {
+                            release_reasm_raw(st, handle.as_ref(), &mut stats);
+                        }
+                    }
+                }
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        let n = pkt.len().min(buf.len());
+        let mut n = pkt.len().min(buf.len());
         buf[..n].copy_from_slice(&pkt[..n]);
         addr = addr_in;
         let now_ms = std::time::SystemTime::now()
@@ -728,6 +757,59 @@ pub fn run_intercept(
                     }
                 }
             }
+        }
+
+        // TCP reassembly: если ClientHello/HTTP-заголовок разбит на несколько
+        // сегментов, копим payload до появления SNI/Host (или таймаута 150 мс),
+        // затем планируем desync по синтетическому сегменту целиком.
+        let mut reasm_consume = false;
+        if let Some((key, dport, seq, flags, hdr_len, payload)) = tcp_payload_parts(&buf[..n]) {
+            let target_port = matches!(
+                dport,
+                80 | 443 | 8443 | 853 | 2053 | 2083 | 2087 | 2096 | 5222
+            );
+            if target_port && !payload.is_empty() && (flags & 0x07) == 0 {
+                if let Some(st) = reasm.get_mut(&key) {
+                    match reasm_on_segment(st, &buf[..n], &addr, seq, &payload) {
+                        ReasmAction::Consume => reasm_consume = true,
+                        ReasmAction::ReleaseRaw => {
+                            if let Some(st) = reasm.remove(&key) {
+                                release_reasm_raw(st, handle.as_ref(), &mut stats);
+                            }
+                            // текущий пакет обрабатывается обычным путём
+                        }
+                        ReasmAction::Flush(syn) => {
+                            if let Some(st) = reasm.remove(&key) {
+                                if syn.len() <= buf.len() {
+                                    buf[..syn.len()].copy_from_slice(&syn);
+                                    n = syn.len();
+                                    addr = st.addr;
+                                } else {
+                                    release_reasm_raw(st, handle.as_ref(), &mut stats);
+                                }
+                            }
+                        }
+                    }
+                } else if tcp_should_buffer(&payload) {
+                    reasm.insert(
+                        key,
+                        TcpReasm {
+                            hdr: buf[..hdr_len].to_vec(),
+                            seq0: seq,
+                            payload,
+                            pkts: vec![(buf[..n].to_vec(), addr)],
+                            addr,
+                            last: Instant::now(),
+                        },
+                    );
+                    reasm_consume = true;
+                }
+            }
+        }
+        if reasm_consume {
+            stats.passed += 1;
+            report_progress!(now_ms);
+            continue;
         }
 
         let pkt = &buf[..n];
@@ -843,6 +925,9 @@ pub fn run_intercept(
         }
         report_progress!(now_ms);
     }
+    for (_, st) in reasm.drain() {
+        release_reasm_raw(st, handle.as_ref(), &mut stats);
+    }
     drain_old_reader(handle.as_ref(), &pkt_rx, reader_join);
     sniff_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if control {
@@ -850,6 +935,119 @@ pub fn run_intercept(
     }
     progress(&stats);
     Ok(stats)
+}
+
+// ---- TCP reassembly для разбитых ClientHello / HTTP-заголовков ----
+const REASM_MAX: usize = 4096;
+const REASM_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
+
+struct TcpReasm {
+    hdr: Vec<u8>,
+    seq0: u32,
+    payload: Vec<u8>,
+    pkts: Vec<(Vec<u8>, [u8; 128])>,
+    addr: [u8; 128],
+    last: std::time::Instant,
+}
+
+enum ReasmAction {
+    Consume,
+    ReleaseRaw,
+    Flush(Vec<u8>),
+}
+
+fn tcp_payload_parts(
+    pkt: &[u8],
+) -> Option<(crate::flow::FlowKey, u16, u32, u8, usize, Vec<u8>)> {
+    let key = crate::planner::flow_key_of(pkt)?;
+    if key.proto != 6 {
+        return None;
+    }
+    let info = crate::desync::ip_info(pkt)?;
+    if info.proto != 6 || info.total < info.l4 + 20 {
+        return None;
+    }
+    let tcp = info.l4;
+    let doff = ((pkt[tcp + 12] >> 4) as usize) * 4;
+    if doff < 20 || tcp + doff > info.total {
+        return None;
+    }
+    let seq = u32::from_be_bytes([pkt[tcp + 4], pkt[tcp + 5], pkt[tcp + 6], pkt[tcp + 7]]);
+    let flags = pkt[tcp + 13];
+    let payload = pkt[tcp + doff..info.total].to_vec();
+    Some((key, key.dport, seq, flags, tcp + doff, payload))
+}
+
+fn tcp_should_buffer(payload: &[u8]) -> bool {
+    if payload.len() >= 3 && payload[0] == 0x16 && payload[1] == 0x03 {
+        return parse_tls_client_hello(payload).is_none();
+    }
+    const METHODS: &[&[u8]] = &[
+        b"GET ", b"POST ", b"HEAD ", b"PUT ", b"OPTIONS ", b"CONNECT ", b"PATCH ", b"DELETE ",
+    ];
+    if METHODS.iter().any(|m| payload.starts_with(m)) {
+        let complete = crate::native::parse_http_host(payload).is_some()
+            || payload.windows(4).any(|w| w == b"\r\n\r\n")
+            || payload.windows(2).any(|w| w == b"\n\n");
+        return !complete;
+    }
+    false
+}
+
+fn fix_ip_len_for_synth(pkt: &mut [u8]) {
+    if pkt.is_empty() {
+        return;
+    }
+    if pkt[0] >> 4 == 6 {
+        let l = (pkt.len().saturating_sub(40)) as u16;
+        pkt[4..6].copy_from_slice(&l.to_be_bytes());
+    } else {
+        let l = pkt.len() as u16;
+        pkt[2..4].copy_from_slice(&l.to_be_bytes());
+    }
+}
+
+fn reasm_on_segment(
+    st: &mut TcpReasm,
+    pkt: &[u8],
+    addr: &[u8; 128],
+    seq: u32,
+    payload: &[u8],
+) -> ReasmAction {
+    let covered_end = st.seq0.wrapping_add(st.payload.len() as u32);
+    if seq == covered_end && st.payload.len() + payload.len() <= REASM_MAX {
+        st.pkts.push((pkt.to_vec(), *addr));
+        st.last = std::time::Instant::now();
+        st.payload.extend_from_slice(payload);
+        if !tcp_should_buffer(&st.payload) {
+            let mut syn = Vec::with_capacity(st.hdr.len() + st.payload.len());
+            syn.extend_from_slice(&st.hdr);
+            syn.extend_from_slice(&st.payload);
+            fix_ip_len_for_synth(&mut syn);
+            if crate::desync::recompute_checksums(&mut syn).is_some() {
+                return ReasmAction::Flush(syn);
+            }
+            return ReasmAction::ReleaseRaw;
+        }
+        ReasmAction::Consume
+    } else if seq.wrapping_sub(st.seq0) < st.payload.len() as u32 {
+        // Дубликат/перекрытие уже буферизованного диапазона.
+        ReasmAction::Consume
+    } else {
+        ReasmAction::ReleaseRaw
+    }
+}
+
+fn release_reasm_raw(
+    st: TcpReasm,
+    handle: &Handle,
+    stats: &mut InterceptStats,
+) {
+    for (p, a) in st.pkts {
+        if handle.send(&p, &a).is_ok() {
+            stats.passed += 1;
+        }
+    }
 }
 
 /// Остановить читателя старого хэндла WinDivert, вернув в стек уже снятые

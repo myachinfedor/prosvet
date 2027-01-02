@@ -1601,7 +1601,7 @@ fn run_autopilot(
                         total: crate::probe::AUTOPILOT_TARGETS.len(),
                         avg_ms: 0,
                         score: -100_000,
-                        note: format!("движок не запустился: {}", best_error_line(&tail)),
+                        note: crate::i18n::fmt_t("движок не запустился: {}", &[best_error_line(&tail)]),
                         groups: Vec::new(),
                     }
                 } else {
@@ -1805,7 +1805,7 @@ fn probe_compat_library(
                         total: crate::probe::AUTOPILOT_TARGETS.len(),
                         avg_ms: 0,
                         score: -100_000,
-                        note: format!("движок не запустился: {}", best_error_line(&tail)),
+                        note: crate::i18n::fmt_t("движок не запустился: {}", &[best_error_line(&tail)]),
                         groups: Vec::new(),
                     }
                 } else {
@@ -1916,7 +1916,7 @@ fn run_native_autopilot(
                         total: crate::probe::AUTOPILOT_TARGETS.len(),
                         avg_ms: 0,
                         score: -100_000,
-                        note: format!("движок не запустился: {}", best_error_line(&tail)),
+                        note: crate::i18n::fmt_t("движок не запустился: {}", &[best_error_line(&tail)]),
                         groups: Vec::new(),
                     }
                 } else {

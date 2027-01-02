@@ -565,6 +565,9 @@ pub fn t(s: &'static str) -> &'static str {
         "Все" => "All",
         "Список хранится в настройках (config.json) и применяется без перезапуска движка." => "The list is stored in settings (config.json) and applied without restarting the engine.",
         "Дождитесь завершения операции DoH" => "Wait for the DoH operation to finish",
+        "МБ" => "MB",
+        "КБ" => "KB",
+        "Б" => "B",
         "Стратегия {} · движок работает" => "Strategy {} · engine running",
         "pid {}" => "pid {}",
         "· {} мс · {}" => "· {} ms · {}",
@@ -756,6 +759,7 @@ pub fn fmt_t(template: &'static str, args: &[String]) -> String {
         "· {} мс · {}" => "· {} ms · {}",
         "{} · {}" => "{} · {}",
         "{} — {}" => "{} — {}",
+        "движок не запустился: {}" => "engine failed to start: {}",
         other => other,
         }
     };

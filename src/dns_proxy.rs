@@ -15,6 +15,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const PROXY_ADDR: &str = "127.0.0.1:53";
+pub const PROXY_ADDR_V6: &str = "[::1]:53";
+static IPV6_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Слушает ли локальный DNS-прокси также [::1]:53.
+pub fn ipv6_running() -> bool {
+    IPV6_RUNNING.load(Ordering::Relaxed)
+}
 const UPSTREAMS: &[&str] = &[
     "https://doh.sb/dns-query",
     "https://dns.nextdns.io/dns-query",
@@ -78,88 +85,30 @@ pub fn start() -> Result<(), String> {
     let cache: Cache = Arc::new(Mutex::new(HashMap::new()));
     let tcp_streams: Arc<Mutex<Vec<(u64, TcpStream)>>> = Arc::new(Mutex::new(Vec::new()));
     let mut joins: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    joins.push(spawn_udp_listener(udp, stop.clone(), cache.clone()));
+    joins.push(spawn_tcp_listener(tcp, stop.clone(), cache.clone(), tcp_streams.clone()));
 
-    // UDP-обработчик: владеет сокетом; запросы обрабатываются в отдельных
-    // потоках (с лимитом), ответы возвращаются через канал — так stop()
-    // реально закрывает сокет и освобождает порт 53.
-    {
-        let stop = stop.clone();
-        let cache = cache.clone();
-        let (resp_tx, resp_rx) = std::sync::mpsc::channel::<(Vec<u8>, std::net::SocketAddr)>();
-        joins.push(std::thread::spawn(move || {
-            let _ = udp.set_read_timeout(Some(Duration::from_millis(10)));
-            let mut buf = [0u8; 4096];
-            while !stop.load(Ordering::Relaxed) {
-                match udp.recv_from(&mut buf) {
-                    Ok((n, peer)) => {
-                        if n < 12 {
-                            continue;
-                        }
-                        let cur = INFLIGHT.load(Ordering::Relaxed);
-                        if cur >= MAX_INFLIGHT {
-                            // Перегрузка: не плодим потоки, клиент повторит запрос.
-                            continue;
-                        }
-                        INFLIGHT.fetch_add(1, Ordering::Relaxed);
-                        let q = buf[..n].to_vec();
-                        let cache = cache.clone();
-                        let tx = resp_tx.clone();
-                        std::thread::spawn(move || {
-                            let resp = resolve_query(&q, &cache);
-                            INFLIGHT.fetch_sub(1, Ordering::Relaxed);
-                            let _ = tx.send((resp, peer));
-                        });
-                    }
-                    Err(_) => {}
-                }
-                while let Ok((resp, peer)) = resp_rx.try_recv() {
-                    let _ = udp.send_to(&resp, peer);
-                }
-            }
-        }));
+    // IPv6 loopback [::1]:53 (best-effort): нужен для IPv6 DNS на ::1.
+    let mut v6_ok = false;
+    let mut udp6 = None;
+    for _ in 0..5 {
+        if let Ok(s) = UdpSocket::bind(PROXY_ADDR_V6) {
+            udp6 = Some(s);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    // TCP-обработчик (DNS over TCP, 2-байтовый префикс длины).
-    {
-        let stop = stop.clone();
-        let cache = cache.clone();
-        let streams = tcp_streams.clone();
-        joins.push(std::thread::spawn(move || {
-            let _ = tcp.set_nonblocking(true);
-            let mut next_id: u64 = 1;
-            while !stop.load(Ordering::Relaxed) {
-                match tcp.accept() {
-                    Ok((stream, _)) => {
-                        let cur = INFLIGHT.load(Ordering::Relaxed);
-                        if cur >= MAX_INFLIGHT {
-                            continue;
-                        }
-                        let cache = cache.clone();
-                        let streams = streams.clone();
-                        let stop2 = stop.clone();
-                        let id = next_id;
-                        next_id += 1;
-                        if let Ok(clone) = stream.try_clone() {
-                            if let Ok(mut v) = streams.lock() {
-                                v.push((id, clone));
-                            }
-                        }
-                        INFLIGHT.fetch_add(1, Ordering::Relaxed);
-                        std::thread::spawn(move || {
-                            let _ = handle_tcp(stream, &cache, &stop2);
-                            INFLIGHT.fetch_sub(1, Ordering::Relaxed);
-                            if let Ok(mut v) = streams.lock() {
-                                v.retain(|(i, _)| *i != id);
-                            }
-                        });
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(40));
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(40)),
-                }
-            }
-        }));
+    if let Some(u6) = udp6 {
+        if let Ok(t6) = TcpListener::bind(PROXY_ADDR_V6) {
+            make_non_inheritable(&u6);
+            make_non_inheritable(&t6);
+            joins.push(spawn_udp_listener(u6, stop.clone(), cache.clone()));
+            joins.push(spawn_tcp_listener(t6, stop.clone(), cache.clone(), tcp_streams.clone()));
+            v6_ok = true;
+        }
     }
+    IPV6_RUNNING.store(v6_ok, Ordering::Relaxed);
+
     *g = Some(Inner {
         stop,
         cache,
@@ -183,6 +132,88 @@ pub fn start() -> Result<(), String> {
         crate::doh::warm_meta_edges();
     });
     Ok(())
+}
+
+fn spawn_udp_listener(
+    udp: UdpSocket,
+    stop: Arc<AtomicBool>,
+    cache: Cache,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let _ = udp.set_read_timeout(Some(Duration::from_millis(10)));
+        let mut buf = [0u8; 4096];
+        let (resp_tx, resp_rx) = std::sync::mpsc::channel::<(Vec<u8>, std::net::SocketAddr)>();
+        while !stop.load(Ordering::Relaxed) {
+            match udp.recv_from(&mut buf) {
+                Ok((n, peer)) => {
+                    if n < 12 {
+                        continue;
+                    }
+                    let cur = INFLIGHT.load(Ordering::Relaxed);
+                    if cur >= MAX_INFLIGHT {
+                        continue;
+                    }
+                    INFLIGHT.fetch_add(1, Ordering::Relaxed);
+                    let q = buf[..n].to_vec();
+                    let cache = cache.clone();
+                    let tx = resp_tx.clone();
+                    let _ = std::thread::Builder::new().spawn(move || {
+                        let resp = resolve_query(&q, &cache);
+                        INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+                        let _ = tx.send((resp, peer));
+                    });
+                }
+                Err(_) => {}
+            }
+            while let Ok((resp, peer)) = resp_rx.try_recv() {
+                let _ = udp.send_to(&resp, peer);
+            }
+        }
+    })
+}
+
+fn spawn_tcp_listener(
+    tcp: TcpListener,
+    stop: Arc<AtomicBool>,
+    cache: Cache,
+    streams: Arc<Mutex<Vec<(u64, TcpStream)>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let _ = tcp.set_nonblocking(true);
+        let mut next_id: u64 = 1;
+        while !stop.load(Ordering::Relaxed) {
+            match tcp.accept() {
+                Ok((stream, _)) => {
+                    let cur = INFLIGHT.load(Ordering::Relaxed);
+                    if cur >= MAX_INFLIGHT {
+                        continue;
+                    }
+                    let cache = cache.clone();
+                    let streams = streams.clone();
+                    let stop2 = stop.clone();
+                    let id = next_id;
+                    next_id += 1;
+                    if let Ok(clone) = stream.try_clone() {
+                        if let Ok(mut v) = streams.lock() {
+                            v.push((id, clone));
+                        }
+                    }
+                    INFLIGHT.fetch_add(1, Ordering::Relaxed);
+                    let _ = std::thread::Builder::new().spawn(move || {
+                        let _ = handle_tcp(stream, &cache, &stop2);
+                        INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+                        if let Ok(mut v) = streams.lock() {
+                            v.retain(|(i, _)| *i != id);
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(40)),
+            }
+        }
+    })
 }
 
 /// Сокет DNS-прокси не должен наследоваться дочерними процессами
@@ -211,6 +242,7 @@ pub fn stop() {
         .lock()
         .ok()
         .and_then(|mut g| g.take());
+    IPV6_RUNNING.store(false, Ordering::Relaxed);
     if let Some(inner) = inner {
         inner.stop.store(true, Ordering::Relaxed);
         if let Ok(mut v) = inner.tcp_streams.lock() {

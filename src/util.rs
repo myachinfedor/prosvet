@@ -86,11 +86,11 @@ pub fn fmt_duration(d: Duration) -> String {
 
 pub fn human_bytes(n: u64) -> String {
     if n >= 1_048_576 {
-        format!("{:.1} МБ", n as f64 / 1_048_576.0)
+        format!("{:.1} {}", n as f64 / 1_048_576.0, crate::i18n::t("МБ"))
     } else if n >= 1024 {
-        format!("{:.0} КБ", n as f64 / 1024.0)
+        format!("{:.0} {}", n as f64 / 1024.0, crate::i18n::t("КБ"))
     } else {
-        format!("{} Б", n)
+        format!("{} {}", n, crate::i18n::t("Б"))
     }
 }
 

@@ -968,12 +968,14 @@ pub fn apply_system_local(data_dir: &Path) -> Result<String, String> {
         return Err("нужны права администратора — запустите Просвет от имени администратора".into());
     }
     let backup = backup_path(data_dir).display().to_string().replace('\'', "''");
+    let set_v6 = if crate::dns_proxy::ipv6_running() { "$true" } else { "$false" };
     let ps = format!(
         r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 try {{
   $backup = '{backup}'
+  $setV6 = {set_v6}
   $netsh = Join-Path $env:SystemRoot 'System32\\netsh.exe'
   $entries = @()
   if (Test-Path $backup) {{ try {{ $entries = @(Get-Content $backup -Raw | ConvertFrom-Json) }} catch {{ $entries = @() }} }}
@@ -984,10 +986,22 @@ try {{
     $idx = [int]$i.InterfaceIndex
     $d = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue
     if (-not ($d -and $d.ServerAddresses -and $d.ServerAddresses.Count -gt 0)) {{ continue }}
-    if (-not $map.ContainsKey($idx)) {{
+    if ($map.ContainsKey($idx)) {{
+      $old = $map[$idx]
+      if (-not ($old.PSObject.Properties.Name -contains 'v6')) {{
+        $d6 = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction SilentlyContinue
+        $s6 = @()
+        if ($d6 -and $d6.ServerAddresses) {{ $s6 = @($d6.ServerAddresses) }}
+        $old | Add-Member -NotePropertyName servers6 -NotePropertyValue $s6 -Force
+        $old | Add-Member -NotePropertyName v6 -NotePropertyValue $setV6 -Force
+      }}
+    }} elseif (-not $map.ContainsKey($idx)) {{
       $srv = @($d.ServerAddresses)
       if (-not ($srv -contains '127.0.0.1')) {{
-        $ne = [pscustomobject]@{{ index = $idx; alias = [string]$i.InterfaceAlias; dhcp = ($i.Dhcp -eq 'Enabled'); servers = $srv }}
+        $d6 = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction SilentlyContinue
+        $s6 = @()
+        if ($d6 -and $d6.ServerAddresses) {{ $s6 = @($d6.ServerAddresses) }}
+        $ne = [pscustomobject]@{{ index = $idx; alias = [string]$i.InterfaceAlias; dhcp = ($i.Dhcp -eq 'Enabled'); servers = $srv; servers6 = $s6; v6 = $setV6 }}
         $map[$idx] = $ne
         $entries += $ne
       }}
@@ -1003,6 +1017,9 @@ try {{
     try {{
       & $netsh dns set interface ("name=" + $idx) ddr=no ddrfallback=no 2>&1 | Out-Null
       Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @('127.0.0.1') -ErrorAction Stop | Out-Null
+      if ($setV6) {{
+        try {{ Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @('::1') -ErrorAction SilentlyContinue | Out-Null }} catch {{ }}
+      }}
     }} catch {{ $failed++ }}
   }}
   if ($failed -gt 0) {{ throw ('не удалось настроить интерфейсов: ' + $failed) }}
@@ -1012,7 +1029,8 @@ try {{
   Write-Output ('ERR ' + $_.Exception.Message)
 }}
 "#,
-        backup = backup
+        backup = backup,
+        set_v6 = set_v6
     );
     // Сторож запускается ДО изменения DNS: если скрипт упадёт на середине,
     // уже переключённые интерфейсы не останутся на мёртвом 127.0.0.1.
@@ -1196,6 +1214,16 @@ try {{
         if ($e.dhcp) {{ Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses -ErrorAction Stop | Out-Null }}
         else {{ Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @($e.servers) -ErrorAction Stop | Out-Null }}
         & $netsh dns set interface ("name=" + $idx) ddr=no ddrfallback=no 2>&1 | Out-Null
+        try {{
+          $s6 = @()
+          if ($e.PSObject.Properties.Name -contains 'servers6' -and $e.servers6) {{ $s6 = @($e.servers6) }}
+          $wasv6 = ($e.PSObject.Properties.Name -contains 'v6' -and $e.v6)
+          if ($s6.Count -gt 0) {{ Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses $s6 -ErrorAction SilentlyContinue | Out-Null }}
+          elseif ($wasv6) {{
+            if ($e.dhcp) {{ Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses -ErrorAction SilentlyContinue | Out-Null }}
+            else {{ Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @($e.servers) -ErrorAction SilentlyContinue | Out-Null }}
+          }}
+        }} catch {{ }}
       }} catch {{ $failed++ }}
     }}
   }} else {{
