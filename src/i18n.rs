@@ -454,6 +454,7 @@ pub fn t(s: &'static str) -> &'static str {
         "Важное" => "Important",
         "Нет событий по выбранному фильтру." => "No events match the selected filter.",
         "Публичный пул CF" => "public CF pool",
+        "Через прокси" => "Via proxy",
         "Повторить подбор" => "Retry selection",
         "Повторяю подбор транспорта Telegram-прокси…" => "Retrying Telegram proxy transport selection…",
         "Прокси и домены (расширенное)" => "Proxy and domains (advanced)",
@@ -655,6 +656,7 @@ pub fn fmt_t(template: &'static str, args: &[String]) -> String {
         "недоступны: {}" => "unavailable: {}",
         "последних {}" => "last {}",
         "среднее {} мс" => "avg {} ms",
+        "Через прокси · порт {}" => "Via proxy · port {}",
         other => other,
         }
     };

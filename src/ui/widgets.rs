@@ -277,13 +277,17 @@ pub fn icon_btn(ui: &mut Ui, p: &Palette, kind: IconKind, size: f32) -> Response
 /// угловой перелив + верхний блик + тёмный кант), мягкое свечение при активном
 /// обходе и подсветка при наведении. Рисуется мешем высокой плотности, без
 /// грубых ступеней градиента.
-pub fn power_orb(painter: &egui::Painter, center: Pos2, active: bool, hovered: bool, p: &Palette) {
+pub fn power_orb(painter: &egui::Painter, center: Pos2, size: f32, active: bool, hovered: bool, p: &Palette) {
+    // Все радиусы считаются от выделенного квадрата `size`, чтобы свечение
+    // и кант не выходили за границы карточки.
+    let unit = (size / 72.0).max(0.2);
     if active {
-        // мягкое внешнее свечение
+        // мягкое внешнее свечение (не больше половины выделенной области)
         let glow_a = if hovered { 34 } else { 20 };
-        painter.circle_filled(center, 55.0, Color32::from_rgba_unmultiplied(p.accent2.r(), p.accent2.g(), p.accent2.b(), glow_a / 2));
-        painter.circle_filled(center, 50.5, Color32::from_rgba_unmultiplied(p.accent2.r(), p.accent2.g(), p.accent2.b(), glow_a));
-        let radius = if hovered { 47.0 } else { 46.0 };
+        let glow_outer = 34.5 * unit;
+        let radius = if hovered { 29.0 * unit } else { 28.0 * unit };
+        painter.circle_filled(center, glow_outer, Color32::from_rgba_unmultiplied(p.accent2.r(), p.accent2.g(), p.accent2.b(), glow_a / 2));
+        painter.circle_filled(center, radius + 4.0 * unit, Color32::from_rgba_unmultiplied(p.accent2.r(), p.accent2.g(), p.accent2.b(), glow_a));
         orb_mesh(painter, center, radius, 14, 96, |x, y, rn| {
             // угловой перелив: синий слева-сверху → бирюзовый справа-снизу
             let t = ((x + y) * 0.5 + 0.5).clamp(0.0, 1.0);
@@ -301,19 +305,19 @@ pub fn power_orb(painter: &egui::Painter, center: Pos2, active: bool, hovered: b
             c
         });
         // тонкий светлый кант внутри и тёмная окантовка снаружи
-        painter.circle_stroke(center, radius - 0.8, Stroke::new(1.4_f32, Color32::from_white_alpha(46)));
-        painter.circle_stroke(center, radius + 0.5, Stroke::new(1.0_f32, Color32::from_black_alpha(40)));
+        painter.circle_stroke(center, radius - 0.8 * unit, Stroke::new(1.4_f32, Color32::from_white_alpha(46)));
+        painter.circle_stroke(center, radius + 0.5 * unit, Stroke::new(1.0_f32, Color32::from_black_alpha(40)));
         draw_icon(
             painter,
-            egui::Rect::from_center_size(center, Vec2::splat(35.0)),
+            egui::Rect::from_center_size(center, Vec2::splat(23.0 * unit)),
             IconKind::Power,
             Color32::from_rgb(7, 17, 26),
             2.5,
         );
     } else {
         // Неактивное состояние: мягкий объёмный диск без резких колец
-        let radius = 46.0;
-        painter.circle_filled(center, radius + 7.5, p.w04);
+        let radius = 28.0 * unit;
+        painter.circle_filled(center, radius + 6.0 * unit, p.w04);
         orb_mesh(painter, center, radius, 10, 72, |_x, y, rn| {
             let top = ((y + 1.0) * 0.5).clamp(0.0, 1.0);
             let base = if hovered { lerp(p.w10, p.w06, top) } else { lerp(p.w08, p.w04, top) };
@@ -323,12 +327,12 @@ pub fn power_orb(painter: &egui::Painter, center: Pos2, active: bool, hovered: b
         painter.circle_stroke(center, radius, Stroke::new(1.0_f32, if hovered { p.stroke2 } else { p.stroke }));
         painter.circle_stroke(
             center,
-            radius - 1.2,
+            radius - 1.2 * unit,
             Stroke::new(1.0_f32, Color32::from_white_alpha(if p.light { 140 } else { 18 })),
         );
         draw_icon(
             painter,
-            egui::Rect::from_center_size(center, Vec2::splat(34.0)),
+            egui::Rect::from_center_size(center, Vec2::splat(22.0 * unit)),
             IconKind::Power,
             if hovered { p.text } else { p.muted },
             2.4,

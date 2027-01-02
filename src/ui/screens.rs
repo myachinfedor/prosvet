@@ -373,9 +373,9 @@ impl App {
             card_fill(ui, &p, pad + 2.0, if active { p.hero } else { p.hero_off }, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(66.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::click());
                     let painter = ui.painter();
-                    power_orb(painter, rect.center(), active, resp.hovered(), &p);
+                    power_orb(painter, rect.center(), 72.0, active, resp.hovered(), &p);
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -664,17 +664,15 @@ impl App {
                     );
                     return;
                 }
-                // Группируем соседние одинаковые события: Telegram-прокси запущен ×2.
+                // Группируем одинаковые события по всей ленте (не только соседние):
+                // Telegram-прокси запущен ×2, даже если между ними другое событие.
                 let mut groups: Vec<Vec<&crate::backend::Event>> = Vec::new();
                 for ev in filtered {
-                    let same = groups
-                        .last()
-                        .and_then(|g| g.first())
-                        .is_some_and(|first| first.title == ev.title && first.kind == ev.kind);
-                    if same {
-                        if let Some(g) = groups.last_mut() {
-                            g.push(ev);
-                        }
+                    if let Some(g) = groups.iter_mut().find(|g| {
+                        g.first()
+                            .is_some_and(|first| first.title == ev.title && first.kind == ev.kind)
+                    }) {
+                        g.push(ev);
                     } else {
                         groups.push(vec![ev]);
                     }
@@ -824,7 +822,7 @@ impl App {
                                             ui.spacing_mut().item_spacing.x = 5.0;
                                             if tg_via {
                                                 dot(ui, p.good, 6.0);
-                                                dim_label(ui, crate::i18n::t("Через встроенный прокси"), 11.0, p.muted);
+                                                dim_label(ui, crate::i18n::t("Через прокси"), 11.0, p.muted);
                                             } else {
                                                 match res {
                                                     Some(r) if r.ok => {
@@ -1224,7 +1222,8 @@ impl App {
                                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                                     match res {
                                         _ if tg_via => {
-                                            pill(ui, &p, crate::i18n::t("через прокси"), p.tint_t, p.link);
+                                            // Та же плашка, что у остальных работающих сервисов.
+                                            pill(ui, &p, crate::i18n::t("работает"), p.tint_g, p.green_txt);
                                         }
                                         Some(r) if r.ok => {
                                             pill(ui, &p, crate::i18n::t("работает"), p.tint_g, p.green_txt);
@@ -1247,14 +1246,15 @@ impl App {
                                 match res {
                                     _ if tg_via => {
                                         dot(ui, p.good, 7.0);
-                                        if snap.report.is_some() {
-                                            dim_label(ui, crate::i18n::t("Обход работает через встроенный прокси"), 12.0, p.green_txt);
-                                        } else {
-                                            dim_label(ui, crate::i18n::t("Прокси работает — нажмите «Подключить Telegram» выше"), 12.0, p.green_txt);
-                                        }
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            sb(ui, crate::i18n::fmt_t("порт {}", &[format!("{}", snap.tg_proxy.port)]), 12.0, p.green_txt);
-                                        });
+                                        dim_label(
+                                            ui,
+                                            &crate::i18n::fmt_t(
+                                                "Через прокси · порт {}",
+                                                &[format!("{}", snap.tg_proxy.port)],
+                                            ),
+                                            12.0,
+                                            p.green_txt,
+                                        );
                                     }
                                     Some(r) if r.ok => {
                                         dot(ui, p.good, 7.0);
