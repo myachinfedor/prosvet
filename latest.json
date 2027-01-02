@@ -1,8 +1,8 @@
 {
-    "version":  "1.2.8",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.8/Prosvet.exe",
-    "sha256":  "2035dc4473dee2a1383312181afaf2816e2c76da4bb0b0dc9eaa94f13f2a67a4",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.8/Prosvet-cli.exe",
-    "sha256_cli":  "7ba7fc0fe8507a101c166043c2dc57268da75f1e294a9872f54e5c32123dbebf",
-    "notes":  "Prosvet 1.2.8: added Flow Labs company slogan to About section"
+    "version":  "1.2.9",
+    "url":  "https://github.com/Flow-Labs-Team/Prosvet/releases/download/v1.2.9/Prosvet.exe",
+    "sha256":  "8a4660ae6af45155cffa357b5db7f616420ea738c2a122b44a4ed9842b54a88e",
+    "url_cli":  "https://github.com/Flow-Labs-Team/Prosvet/releases/download/v1.2.9/Prosvet-cli.exe",
+    "sha256_cli":  "6d6503608aa7fff8cd5a8ddcbc0396cfbc0d69fd6312f5e52045a852c3600749",
+    "notes":  "Prosvet 1.2.9: project moved to Flow-Labs-Team/Prosvet; updater and links point to new repository"
 }

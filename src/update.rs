@@ -12,7 +12,7 @@ use std::time::Duration;
 /// Вшитый по умолчанию адрес манифеста автообновления (файл `latest.json` в
 /// ветке `main` GitHub-репозитория). Обновляется при каждом релизе.
 pub const DEFAULT_UPDATE_URL: &str =
-    "https://raw.githubusercontent.com/myachinfedor/prosvet/main/latest.json";
+    "https://raw.githubusercontent.com/Flow-Labs-Team/Prosvet/main/latest.json";
 
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct Manifest {
@@ -500,7 +500,7 @@ mod tests {
     fn default_update_url_is_embedded_github_manifest() {
         assert_eq!(
             DEFAULT_UPDATE_URL,
-            "https://raw.githubusercontent.com/myachinfedor/prosvet/main/latest.json"
+            "https://raw.githubusercontent.com/Flow-Labs-Team/Prosvet/main/latest.json"
         );
     }
 

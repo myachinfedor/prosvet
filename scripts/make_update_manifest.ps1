@@ -1,7 +1,7 @@
 ﻿# Build an auto-update manifest (latest.json) for the current dist build.
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make_update_manifest.ps1 `
-#       [-BaseUrl "https://github.com/myachinfedor/prosvet/releases/download/v1.0.12"] [-Notes "What's new"]
+#       [-BaseUrl "https://github.com/Flow-Labs-Team/Prosvet/releases/download/v1.0.12"] [-Notes "What's new"]
 # Output: dist\latest.json and ..\latest.json (repo root, served from main).
 param(
   [string]$BaseUrl = "",
@@ -23,7 +23,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 $Version = $Version.TrimStart("v")
 if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
-    $BaseUrl = "https://github.com/myachinfedor/prosvet/releases/download/v$Version"
+    $BaseUrl = "https://github.com/Flow-Labs-Team/Prosvet/releases/download/v$Version"
 }
 
 function Get-Sha256([string]$path) {

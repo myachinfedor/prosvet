@@ -3592,7 +3592,7 @@ impl App {
                         ui,
                         &crate::i18n::fmt_t(
                             "Автообновление: {}",
-                            &["GitHub · myachinfedor/prosvet".to_string()],
+                            &["GitHub · Flow-Labs-Team/Prosvet".to_string()],
                         ),
                         12.0,
                         p.dim,
