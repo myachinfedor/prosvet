@@ -596,7 +596,7 @@ impl App {
 
         egui::SidePanel::left("side")
             .resizable(false)
-            .exact_width(if compact { 212.0 } else { 236.0 })
+            .exact_width(if compact { 208.0 } else { 226.0 })
             .frame(egui::Frame::none().fill(p.side))
             .show(ctx, |ui| {
                 self.sidebar(ui);
@@ -607,7 +607,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::TopBottomPanel::top("topbar")
                     .frame(egui::Frame::none().fill(p.bg))
-                    .exact_height(if compact { 54.0 } else { 68.0 })
+                    .exact_height(if compact { 52.0 } else { 60.0 })
                     .show_inside(ui, |ui| {
                         self.topbar(ui);
                     });
@@ -667,7 +667,7 @@ impl App {
                                 ui.painter(),
                                 Rect::from_center_size(rect.center(), Vec2::splat(20.0)),
                                 IconKind::Bolt,
-                                p.bg,
+                                Color32::from_rgb(7, 17, 26),
                                 0.0,
                             );
                         }
@@ -675,20 +675,21 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.add_space(1.0);
-                        bold(ui, crate::i18n::t("Просвет"), 16.0, p.text);
+                        bold(ui, crate::i18n::t("Просвет"), 16.5, p.text);
                         ui.add_space(1.0);
-                        sb(ui, "DPI BYPASS", 10.5, p.muted);
+                        sb(ui, "DPI BYPASS", 9.5, p.dim);
                     });
                 });
                 ui.add_space(if compact { 12.0 } else { 18.0 });
 
-                let items: [(Tab, IconKind, &str, Option<String>); 6] = [
+                let items: [(Tab, IconKind, &str, Option<String>); 7] = [
                     (Tab::Dashboard, IconKind::Dashboard, crate::i18n::t("Обзор"), None),
                     (Tab::Services, IconKind::Layers, crate::i18n::t("Сервисы"), Some(crate::probe::TARGETS.len().to_string())),
                     (Tab::Compat, IconKind::Gamepad, crate::i18n::t("Совместимость"), None),
                     (Tab::Strategies, IconKind::Bolt, crate::i18n::t("Стратегии"), None),
                     (Tab::Check, IconKind::Shield, crate::i18n::t("Проверка"), None),
                     (Tab::Lists, IconKind::Database, crate::i18n::t("Списки и IP"), None),
+                    (Tab::Settings, IconKind::Sliders, crate::i18n::t("Настройки"), None),
                 ];
                 for (tab, icon, label, badge) in &items {
                     if nav_item(ui, &p, self.tab == *tab, *icon, label, badge.as_deref(), compact) {
@@ -696,43 +697,30 @@ impl App {
                     }
                 }
 
-                // Нижняя зона сайдбара как в макете: «Настройки» отдельно,
-                // под ними карточка сети и версия.
-                let nav_h = if compact { 38.0 } else { 44.0 };
-                let footer_h = 86.0 + nav_h + 8.0;
+                // footer, pinned to the bottom of the sidebar
+                let footer_h = 86.0;
                 let free = ui.available_height() - footer_h;
                 if free > 0.0 {
                     ui.add_space(free);
                 } else {
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                 }
-                if nav_item(
-                    ui,
-                    &p,
-                    self.tab == Tab::Settings,
-                    IconKind::Sliders,
-                    crate::i18n::t("Настройки"),
-                    None,
-                    compact,
-                ) {
-                    self.tab = Tab::Settings;
-                }
-                ui.add_space(8.0);
                 egui::Frame::none()
                     .fill(p.w04)
-                    .rounding(Rounding::same(10.0_f32))
+                    .stroke(Stroke::new(1.0_f32, p.stroke))
+                    .rounding(Rounding::same(14.0_f32))
                     .inner_margin(Margin::same(10.0_f32))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                            ui.painter().rect_filled(r, Rounding::same(10.0_f32), p.w08);
+                            ui.painter().rect_filled(r, Rounding::same(10.0_f32), p.tint_t);
                             draw_icon(
                                 ui.painter(),
                                 Rect::from_center_size(r.center(), Vec2::splat(17.0)),
                                 IconKind::Wifi,
-                                p.text,
+                                p.accent2,
                                 1.9,
                             );
                             ui.vertical(|ui| {
@@ -752,15 +740,14 @@ impl App {
 
     fn topbar(&mut self, ui: &mut Ui) {
         let p = self.p;
-        let compact = self.compact;
         let rect = ui.max_rect();
         ui.painter().line_segment(
             [Pos2::new(rect.left(), rect.bottom()), Pos2::new(rect.right(), rect.bottom())],
             Stroke::new(1.0_f32, p.stroke),
         );
         ui.horizontal_centered(|ui| {
-            ui.add_space(26.0);
-            bold(ui, self.tab.title(), if compact { 19.0 } else { 22.0 }, p.text);
+            ui.add_space(24.0);
+            bold(ui, self.tab.title(), 16.5, p.text);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(22.0);
                 // status pill
@@ -1114,31 +1101,29 @@ impl App {
 }
 
 fn nav_item(ui: &mut Ui, p: &Palette, active: bool, icon: IconKind, label: &str, badge: Option<&str>, compact: bool) -> bool {
-    let h = if compact { 38.0 } else { 44.0 };
+    let h = if compact { 36.0 } else { 40.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
     let painter = ui.painter();
-    let rnd = Rounding::same(10.0_f32);
     if active {
-        painter.rect_filled(rect, rnd, p.w06);
+        painter.rect_filled(rect, Rounding::same(12.0_f32), p.tint_a2);
+        let bar = Rect::from_min_size(Pos2::new(rect.left() - 10.0, rect.top() + 9.0), Vec2::new(3.0, rect.height() - 18.0));
+        painter.rect_filled(bar, Rounding::same(2.0_f32), p.accent);
     } else if resp.hovered() {
-        painter.rect_filled(rect, rnd, p.w04);
+        painter.rect_filled(rect, Rounding::same(12.0_f32), p.w04);
     }
-    let ic_size = if compact { 18.0 } else { 20.0 };
-    let ic_x = rect.left() + 16.0 + ic_size * 0.5;
-    let ic = Rect::from_center_size(Pos2::new(ic_x, rect.center().y), Vec2::splat(ic_size));
+    let ic = Rect::from_center_size(Pos2::new(rect.left() + 22.0, rect.center().y), Vec2::splat(18.0));
     draw_icon(painter, ic, icon, if active { p.strong } else { p.muted }, 1.8);
-    let font_size = if compact { 13.0 } else { 14.0 };
     painter.text(
-        Pos2::new(rect.left() + 16.0 + ic_size + 12.0, rect.center().y),
+        Pos2::new(rect.left() + 42.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::new(font_size, if active { fam_sb() } else { FontFamily::Proportional }),
+        FontId::new(13.5, if active { fam_sb() } else { FontFamily::Proportional }),
         if active { p.strong } else { p.muted },
     );
     if let Some(b) = badge {
-        let br = Rect::from_center_size(Pos2::new(rect.right() - 18.0, rect.center().y), Vec2::new(28.0, 18.0));
-        painter.rect_filled(br, Rounding::same(5.0_f32), if active { p.w08 } else { p.w06 });
-        painter.text(br.center(), Align2::CENTER_CENTER, b, FontId::new(10.0, fam_sb()), p.muted);
+        let br = Rect::from_center_size(Pos2::new(rect.right() - 22.0, rect.center().y), Vec2::new(26.0, 18.0));
+        painter.rect_filled(br, Rounding::same(9.0_f32), p.tint_a2);
+        painter.text(br.center(), Align2::CENTER_CENTER, b, FontId::new(11.0, fam_sb()), p.blue_txt);
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

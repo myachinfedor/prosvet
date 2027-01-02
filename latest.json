@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.11",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.11/Prosvet.exe",
-    "sha256":  "edb4c40d6bd0627d3b5220c397e42d730ca3dfba45334ce9e52ac0b856fa6997",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.11/Prosvet-cli.exe",
-    "sha256_cli":  "d843be8e0a9ce1416fc795359cb749319fa5db699be93848ee90543359b461f6",
-    "notes":  "Prosvet 1.1.11: UI redesign in Figma Modern Dashboard style (neutral graphite theme, sidebar, controls)"
+    "version":  "1.1.10",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.10/Prosvet.exe",
+    "sha256":  "cf25781cf9cc0ce46a29009217cdb5c328436ea00d0edba5ed4c1b81ae9e36e6",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.10/Prosvet-cli.exe",
+    "sha256_cli":  "f73bd6bb3b1ca0000437da0624342b7dbf1499d1b815b50d975e4b22312dc2a1",
+    "notes":  "Prosvet 1.1.10: Meta stability — shorter edge/DNS cache, TLS recheck, profile restore, meta.log diagnostics"
 }

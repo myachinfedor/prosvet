@@ -195,8 +195,8 @@ fn setting_row(
 /// Поле поиска с иконкой (как на вкладке «Сервисы»).
 fn search_field(ui: &mut Ui, p: &Palette, value: &mut String, hint: &str, width: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::same(10.0_f32), p.input_bg);
-    ui.painter().rect_stroke(rect, Rounding::same(10.0_f32), Stroke::new(1.0_f32, p.stroke2));
+    ui.painter().rect_filled(rect, Rounding::same(11.0_f32), p.w04);
+    ui.painter().rect_stroke(rect, Rounding::same(11.0_f32), Stroke::new(1.0_f32, p.stroke));
     draw_icon(
         ui.painter(),
         egui::Rect::from_center_size(egui::pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(15.0)),
@@ -1710,7 +1710,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
                     ui.painter().rect_filled(r, Rounding::same(12.0_f32), p.accent);
-                    draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(20.0)), IconKind::Help, p.bg, 2.0);
+                    draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(20.0)), IconKind::Help, Color32::from_rgb(7, 17, 26), 2.0);
                     sb(ui, crate::i18n::t("Проверить приложение"), 15.0, p.text);
                 });
                 ui.add_space(4.0);
@@ -1797,7 +1797,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
                     ui.painter().rect_filled(r, Rounding::same(12.0_f32), p.accent);
-                    draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(19.0)), IconKind::Bolt, p.bg, 0.0);
+                    draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(19.0)), IconKind::Bolt, Color32::from_rgb(7, 17, 26), 0.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.horizontal(|ui| {
@@ -1829,7 +1829,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 14.0;
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
                 ui.painter().rect_filled(r, Rounding::same(13.0_f32), p.accent);
-                draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(21.0)), IconKind::Bolt, p.bg, 0.0);
+                draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(21.0)), IconKind::Bolt, Color32::from_rgb(7, 17, 26), 0.0);
                 let text_w = (ui.available_width() - 250.0).max(220.0);
                 ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(text_w);
@@ -2842,7 +2842,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 14.0;
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
                 ui.painter().rect_filled(r, Rounding::same(12.0_f32), p.accent);
-                draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(19.0)), IconKind::Download, p.bg, 2.0);
+                draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(19.0)), IconKind::Download, Color32::from_rgb(7, 17, 26), 2.0);
                 let text_w = (ui.available_width() - 270.0).max(180.0);
                 ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(text_w);
