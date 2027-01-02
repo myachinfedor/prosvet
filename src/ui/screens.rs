@@ -426,6 +426,10 @@ impl App {
         let active = snap.status.is_active();
         let mut power_clicked = false;
 
+        let mut open_services = false;
+        let mut activity_filter = self.ui_state.activity_filter;
+        let mut expanded_events = std::mem::take(&mut self.expanded_events);
+
         row2(ui, &p, 0.60, 14.0, |ui| {
             card_fill(ui, &p, pad + 2.0, if active { p.hero } else { p.hero_off }, |ui| {
                 ui.horizontal(|ui| {
@@ -516,6 +520,129 @@ impl App {
                         stat_block(&mut cols[i], &p, label, value);
                     }
                 });
+            });
+            ui.add_space(16.0);
+            if section_head(ui, &p, crate::i18n::t("Сервисы"), Some(crate::i18n::t("Все сервисы →"))) {
+                open_services = true;
+            }
+            ui.add_space(2.0);
+            Self::service_tiles(ui, p, &snap, 3, 10.0, 6);
+            ui.add_space(16.0);
+            card(ui, &p, pad, |ui| {
+                ui.horizontal(|ui| {
+                    sb(ui, crate::i18n::t("Активность"), 15.0, p.text);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let labels = [crate::i18n::t("Всё"), crate::i18n::t("Ошибки"), crate::i18n::t("Важное")];
+                        let sel = (activity_filter as usize).min(2);
+                        if let Some(i) = segmented(ui, &p, &labels, sel, 44.0) {
+                            activity_filter = i as u8;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                let filter = activity_filter;
+                let filtered: Vec<&crate::backend::Event> = snap
+                    .events
+                    .iter()
+                    .filter(|ev| match filter {
+                        1 => ev.kind == 3,
+                        2 => ev.kind == 0 || ev.kind == 3,
+                        _ => true,
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    dim_label(
+                        ui,
+                        if snap.events.is_empty() {
+                            crate::i18n::t("Событий пока нет. Включите обход или запустите проверку.")
+                        } else {
+                            crate::i18n::t("Нет событий по выбранному фильтру.")
+                        },
+                        12.5,
+                        p.muted,
+                    );
+                    return;
+                }
+                // Группируем одинаковые события по всей ленте (не только соседние):
+                // Telegram-прокси запущен ×2, даже если между ними другое событие.
+                let mut groups: Vec<Vec<&crate::backend::Event>> = Vec::new();
+                for ev in filtered {
+                    if let Some(g) = groups.iter_mut().find(|g| {
+                        g.first()
+                            .is_some_and(|first| first.title == ev.title && first.kind == ev.kind)
+                    }) {
+                        g.push(ev);
+                    } else {
+                        groups.push(vec![ev]);
+                    }
+                }
+                let mut toggle_key: Option<String> = None;
+                for group in groups.iter().take(6) {
+                    let ev = group[0];
+                    let count = group.len();
+                    let key = format!("{}|{}", ev.title, ev.time);
+                    let expanded = expanded_events.contains(&key);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                        // Единый стиль иконок: одинаковый нейтральный тайл с тонкой
+                        // обводкой, цветом различается только смысл события.
+                        let (fg, icon) = match ev.kind {
+                            0 => (p.link, IconKind::Bolt),
+                            1 => (p.accent2, IconKind::Layers),
+                            2 => (p.good, IconKind::Check),
+                            _ => (p.warn, IconKind::Shield),
+                        };
+                        ui.painter().rect_filled(r, Rounding::same(8.0_f32), p.w06);
+                        ui.painter().rect_stroke(r, Rounding::same(8.0_f32), Stroke::new(1.0_f32, p.stroke));
+                        draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(15.0)), icon, fg, 1.8);
+                        let w = (ui.available_width() - 2.0).max(120.0);
+                        ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let title = ui.add(
+                                    egui::Label::new(RichText::new(ev.title.clone()).font(FontId::new(12.5, fam_sb())).color(p.text))
+                                        .sense(Sense::click()),
+                                );
+                                if title.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if title.clicked() {
+                                    toggle_key = Some(key.clone());
+                                }
+                                if count > 1 {
+                                    num_pill(ui, &crate::i18n::fmt_t("×{}", &[format!("{}", count)]), p.tint_a, p.blue_txt);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    num(ui, ev.time.clone(), 11.5, p.dim);
+                                });
+                            });
+                            let is_long = ev.detail.chars().count() > 64;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if expanded {
+                                    ui.add(egui::Label::new(RichText::new(ev.detail.clone()).size(12.0).color(p.muted)).wrap());
+                                } else {
+                                    let short = util::truncate_chars(&ev.detail, 64);
+                                    ui.add(egui::Label::new(RichText::new(short).size(12.0).color(p.muted)).truncate());
+                                }
+                                if is_long {
+                                    if link_btn(ui, &p, if expanded { crate::i18n::t("свернуть") } else { crate::i18n::t("подробнее") }) {
+                                        toggle_key = Some(key.clone());
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(3.0);
+                }
+                if let Some(k) = toggle_key {
+                    if !expanded_events.remove(&k) {
+                        expanded_events.insert(k);
+                    }
+                }
             });
         }, |ui| {
             card(ui, &p, pad, |ui| {
@@ -643,181 +770,7 @@ impl App {
                     p.dim,
                 );
             });
-        });
-
-        // Уведомления об ошибках с действиями (DoH / WARP) — вместо только тостов/логов.
-        if let Some(err) = snap.doh_start_error.clone() {
             ui.add_space(14.0);
-            card_fill(ui, &p, pad, p.tint_w, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    dot(ui, p.warn, 7.0);
-                    sb(ui, crate::i18n::t("DoH не применён при старте"), 13.5, p.warn);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if btn(ui, &p, crate::i18n::t("Скрыть"), false, true, true) {
-                            self.backend.set_doh_start_error(None);
-                        }
-                        if btn(
-                            ui,
-                            &p,
-                            if self.doh_retry_busy { crate::i18n::t("Применяю…") } else { crate::i18n::t("Повторить") },
-                            true,
-                            true,
-                            !self.doh_retry_busy,
-                        ) {
-                            self.retry_doh(ui.ctx());
-                        }
-                    });
-                });
-                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(p.muted)).wrap());
-            });
-        }
-        if let Some(err) = snap.warp_error.clone() {
-            ui.add_space(14.0);
-            card_fill(ui, &p, pad, p.tint_w, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    dot(ui, p.warn, 7.0);
-                    sb(ui, crate::i18n::t("Встроенный WARP недоступен — Apex идёт напрямую"), 13.5, p.warn);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if btn(ui, &p, crate::i18n::t("Пропустить"), false, true, true) {
-                            self.backend.dismiss_warp();
-                        }
-                        if btn(ui, &p, crate::i18n::t("Повторить подбор"), true, true, true) {
-                            self.backend.retry_warp();
-                        }
-                    });
-                });
-                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(p.muted)).wrap());
-            });
-        }
-
-        ui.add_space(16.0);
-        if section_head(ui, &p, crate::i18n::t("Сервисы"), Some(crate::i18n::t("Все сервисы →"))) {
-            self.tab = Tab::Services;
-        }
-        ui.add_space(2.0);
-        self.service_tiles(ui, &snap, 3, 10.0, 6);
-
-        ui.add_space(16.0);
-        row2(ui, &p, 0.60, 14.0, |ui| {
-            card(ui, &p, pad, |ui| {
-                ui.horizontal(|ui| {
-                    sb(ui, crate::i18n::t("Активность"), 15.0, p.text);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let labels = [crate::i18n::t("Всё"), crate::i18n::t("Ошибки"), crate::i18n::t("Важное")];
-                        let sel = (self.ui_state.activity_filter as usize).min(2);
-                        if let Some(i) = segmented(ui, &p, &labels, sel, 44.0) {
-                            self.ui_state.activity_filter = i as u8;
-                        }
-                    });
-                });
-                ui.add_space(2.0);
-                let filter = self.ui_state.activity_filter;
-                let filtered: Vec<&crate::backend::Event> = snap
-                    .events
-                    .iter()
-                    .filter(|ev| match filter {
-                        1 => ev.kind == 3,
-                        2 => ev.kind == 0 || ev.kind == 3,
-                        _ => true,
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    dim_label(
-                        ui,
-                        if snap.events.is_empty() {
-                            crate::i18n::t("Событий пока нет. Включите обход или запустите проверку.")
-                        } else {
-                            crate::i18n::t("Нет событий по выбранному фильтру.")
-                        },
-                        12.5,
-                        p.muted,
-                    );
-                    return;
-                }
-                // Группируем одинаковые события по всей ленте (не только соседние):
-                // Telegram-прокси запущен ×2, даже если между ними другое событие.
-                let mut groups: Vec<Vec<&crate::backend::Event>> = Vec::new();
-                for ev in filtered {
-                    if let Some(g) = groups.iter_mut().find(|g| {
-                        g.first()
-                            .is_some_and(|first| first.title == ev.title && first.kind == ev.kind)
-                    }) {
-                        g.push(ev);
-                    } else {
-                        groups.push(vec![ev]);
-                    }
-                }
-                let mut toggle_key: Option<String> = None;
-                for group in groups.iter().take(6) {
-                    let ev = group[0];
-                    let count = group.len();
-                    let key = format!("{}|{}", ev.title, ev.time);
-                    let expanded = self.expanded_events.contains(&key);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                        // Единый стиль иконок: одинаковый нейтральный тайл с тонкой
-                        // обводкой, цветом различается только смысл события.
-                        let (fg, icon) = match ev.kind {
-                            0 => (p.link, IconKind::Bolt),
-                            1 => (p.accent2, IconKind::Layers),
-                            2 => (p.good, IconKind::Check),
-                            _ => (p.warn, IconKind::Shield),
-                        };
-                        ui.painter().rect_filled(r, Rounding::same(8.0_f32), p.w06);
-                        ui.painter().rect_stroke(r, Rounding::same(8.0_f32), Stroke::new(1.0_f32, p.stroke));
-                        draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(15.0)), icon, fg, 1.8);
-                        let w = (ui.available_width() - 2.0).max(120.0);
-                        ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| {
-                            ui.set_width(w);
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let title = ui.add(
-                                    egui::Label::new(RichText::new(ev.title.clone()).font(FontId::new(12.5, fam_sb())).color(p.text))
-                                        .sense(Sense::click()),
-                                );
-                                if title.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if title.clicked() {
-                                    toggle_key = Some(key.clone());
-                                }
-                                if count > 1 {
-                                    num_pill(ui, &crate::i18n::fmt_t("×{}", &[format!("{}", count)]), p.tint_a, p.blue_txt);
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    num(ui, ev.time.clone(), 11.5, p.dim);
-                                });
-                            });
-                            let is_long = ev.detail.chars().count() > 64;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if expanded {
-                                    ui.add(egui::Label::new(RichText::new(ev.detail.clone()).size(12.0).color(p.muted)).wrap());
-                                } else {
-                                    let short = util::truncate_chars(&ev.detail, 64);
-                                    ui.add(egui::Label::new(RichText::new(short).size(12.0).color(p.muted)).truncate());
-                                }
-                                if is_long {
-                                    if link_btn(ui, &p, if expanded { crate::i18n::t("свернуть") } else { crate::i18n::t("подробнее") }) {
-                                        toggle_key = Some(key.clone());
-                                    }
-                                }
-                            });
-                        });
-                    });
-                    ui.add_space(3.0);
-                }
-                if let Some(k) = toggle_key {
-                    if !self.expanded_events.remove(&k) {
-                        self.expanded_events.insert(k);
-                    }
-                }
-            });
-        }, |ui| {
             card(ui, &p, pad, |ui| {
                 card_head(
                     ui,
@@ -869,13 +822,66 @@ impl App {
             });
         });
 
+        if open_services {
+            self.tab = Tab::Services;
+        }
+        self.ui_state.activity_filter = activity_filter;
+        self.expanded_events = expanded_events;
+
+        // Уведомления об ошибках с действиями (DoH / WARP) — вместо только тостов/логов.
+        if let Some(err) = snap.doh_start_error.clone() {
+            ui.add_space(14.0);
+            card_fill(ui, &p, pad, p.tint_w, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    dot(ui, p.warn, 7.0);
+                    sb(ui, crate::i18n::t("DoH не применён при старте"), 13.5, p.warn);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if btn(ui, &p, crate::i18n::t("Скрыть"), false, true, true) {
+                            self.backend.set_doh_start_error(None);
+                        }
+                        if btn(
+                            ui,
+                            &p,
+                            if self.doh_retry_busy { crate::i18n::t("Применяю…") } else { crate::i18n::t("Повторить") },
+                            true,
+                            true,
+                            !self.doh_retry_busy,
+                        ) {
+                            self.retry_doh(ui.ctx());
+                        }
+                    });
+                });
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(p.muted)).wrap());
+            });
+        }
+        if let Some(err) = snap.warp_error.clone() {
+            ui.add_space(14.0);
+            card_fill(ui, &p, pad, p.tint_w, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    dot(ui, p.warn, 7.0);
+                    sb(ui, crate::i18n::t("Встроенный WARP недоступен — Apex идёт напрямую"), 13.5, p.warn);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if btn(ui, &p, crate::i18n::t("Пропустить"), false, true, true) {
+                            self.backend.dismiss_warp();
+                        }
+                        if btn(ui, &p, crate::i18n::t("Повторить подбор"), true, true, true) {
+                            self.backend.retry_warp();
+                        }
+                    });
+                });
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(p.muted)).wrap());
+            });
+        }
+
+
         if power_clicked {
             self.power_clicked();
         }
     }
 
-    fn service_tiles(&mut self, ui: &mut Ui, snap: &Snapshot, max_cols: usize, gap: f32, limit: usize) {
-        let p = self.p;
+    fn service_tiles(ui: &mut Ui, p: Palette, snap: &Snapshot, max_cols: usize, gap: f32, limit: usize) {
         let avail = ui.available_width();
         let cols = if avail < 700.0 { 2 } else { max_cols };
         let tw = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
@@ -1931,7 +1937,7 @@ impl App {
                             } else {
                                 dim_label(
                                     ui,
-                                    crate::i18n::t("Проверка ещё не запускалась. 6 целей: Discord, YouTube, X, SoundCloud, RuTracker, Twitch."),
+                                    crate::i18n::t("Проверка ещё не запускалась. 5 целей: Discord, YouTube, X, SoundCloud, RuTracker."),
                                     12.0,
                                     p.muted,
                                 );

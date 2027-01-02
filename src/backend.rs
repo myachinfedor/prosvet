@@ -134,11 +134,26 @@ fn check_history_file(paths: &Paths) -> PathBuf {
     paths.data_dir.join("check_history.json")
 }
 
+/// Убрать Twitch из старых кэшированных отчётов (он не заблокирован в РФ и
+/// исключён из проверок): пересчитываем итог и чистим строки журнала.
+fn strip_twitch_from_report(rep: &mut CheckReport) {
+    rep.results
+        .retain(|r| !r.host.eq_ignore_ascii_case("www.twitch.tv") && !r.name.eq_ignore_ascii_case("Twitch"));
+    rep.ok_count = rep.results.iter().filter(|r| r.ok).count();
+    rep.log.retain(|l| {
+        let t = l.text.to_ascii_lowercase();
+        !t.contains("twitch")
+    });
+}
+
 fn load_check_history(paths: &Paths) -> Vec<CheckReport> {
     let mut h: Vec<CheckReport> = std::fs::read_to_string(check_history_file(paths))
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<CheckReport>>(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_default();
+    for rep in h.iter_mut() {
+        strip_twitch_from_report(rep);
+    }
     h.truncate(5);
     h
 }
@@ -159,9 +174,18 @@ fn health_file(paths: &Paths) -> PathBuf {
 }
 
 fn load_last_health(paths: &Paths) -> Option<HealthReport> {
-    std::fs::read_to_string(health_file(paths))
+    let mut h: HealthReport = std::fs::read_to_string(health_file(paths))
         .ok()
-        .and_then(|s| serde_json::from_str::<HealthReport>(s.trim_start_matches('\u{feff}')).ok())
+        .and_then(|s| serde_json::from_str::<HealthReport>(s.trim_start_matches('\u{feff}')).ok())?;
+    // Старый кэш health включал Twitch (6 целей) — приводим к 5 целям.
+    h.failed.retain(|f| !f.eq_ignore_ascii_case("Twitch"));
+    if h.total > 5 {
+        h.total = 5;
+    }
+    if h.ok > h.total {
+        h.ok = h.total;
+    }
+    Some(h)
 }
 
 fn save_last_health(paths: &Paths, report: &HealthReport) {

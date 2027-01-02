@@ -29,7 +29,7 @@ pub fn t(s: &'static str) -> &'static str {
         "не найден" => "not found",
         "Здоровье соединения" => "Connection health",
         "Деградация подтверждена повторной проверкой — запускался автопилот" => "Degradation confirmed by recheck — autopilot was launched",
-        "Проверка ещё не запускалась. 6 целей: Discord, YouTube, X, SoundCloud, RuTracker, Twitch." => "No check yet. 6 targets: Discord, YouTube, X, SoundCloud, RuTracker, Twitch.",
+        "Проверка ещё не запускалась. 5 целей: Discord, YouTube, X, SoundCloud, RuTracker." => "No check yet. 5 targets: Discord, YouTube, X, SoundCloud, RuTracker.",
         "Идёт проверка…" => "Checking…",
         "Продиагностировать сейчас" => "Diagnose now",
         "История переключений" => "Switch history",

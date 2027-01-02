@@ -30,7 +30,6 @@ pub const TARGETS: &[Target] = &[
     Target { id: "youtube", name: "YouTube", host: "www.youtube.com" },
     Target { id: "instagram", name: "Instagram", host: "www.instagram.com" },
     Target { id: "telegram", name: "Telegram", host: "telegram.org" },
-    Target { id: "twitch", name: "Twitch", host: "www.twitch.tv" },
     Target { id: "x", name: "X (Twitter)", host: "x.com" },
     Target { id: "soundcloud", name: "SoundCloud", host: "soundcloud.com" },
     Target { id: "facebook", name: "Facebook", host: "www.facebook.com" },
@@ -49,7 +48,8 @@ pub const TARGETS: &[Target] = &[
 ];
 
 /// Short list used by the autopilot (faster sweep). Только заблокированные
-/// сервисы: Twitch/Spotify/Steam открываются напрямую и исключены из проверок.
+/// сервисы: Spotify/Steam открываются напрямую, а Twitch не заблокирован в РФ —
+/// они исключены из проверок.
 /// Telegram исключён: при IP-блокировке он работает через встроенный
 /// MTProto→WebSocket прокси (tg_proxy) и не зависит от DPI-стратегии —
 /// иначе `telegram.org` всегда давал бы ложный провал в автопилоте.
@@ -240,8 +240,9 @@ pub fn probe_autopilot_ex(timeout_ms: u64, use_doh: bool) -> Vec<ProbeResult> {
 }
 
 /// Цели мониторинга auto_switch: только сервисы, которые обход реально может
-/// починить (без DNS-блокировок Instagram/Facebook/WhatsApp и Telegram).
-pub const HEALTH_TARGETS: &[&str] = &["discord", "youtube", "x", "soundcloud", "rutracker", "twitch"];
+/// починить (без DNS-блокировок Instagram/Facebook/WhatsApp, Telegram и
+/// незаблокированного в РФ Twitch).
+pub const HEALTH_TARGETS: &[&str] = &["discord", "youtube", "x", "soundcloud", "rutracker"];
 
 pub fn probe_health(timeout_ms: u64, use_doh: bool) -> Vec<ProbeResult> {
     let targets: Vec<Target> = TARGETS

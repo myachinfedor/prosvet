@@ -1,6 +1,6 @@
-# Просвет 1.1.2 — исходники и сборка
+# Просвет 1.1.3 — исходники и сборка
 
-**Скачать:** [Prosvet 1.1.2 (Releases)](https://github.com/myachinfedor/prosvet/releases) — `Prosvet-Setup-1.1.2.exe`, `Prosvet-1.1.2.zip`, `SHA256SUMS.txt`.
+**Скачать:** [Prosvet 1.1.3 (Releases)](https://github.com/myachinfedor/prosvet/releases) — `Prosvet-Setup-1.1.3.exe`, `Prosvet-1.1.3.zip`, `SHA256SUMS.txt`.
 
 Рабочее приложение (M1): Rust + egui/eframe, два движка обхода — native (Rust+WinDivert,
 разбирает стратегии Flowseal `general*.bat` в собственные профили: fake/split/multisplit/
@@ -59,7 +59,7 @@ prosvet/
 
 Проверка и «Обзор» учитывают встроенный прокси: при работающем прокси Telegram показывается как доступный
 («через встроенный прокси», в журнале проверки — `[ok] telegram.org через встроенный прокси (127.0.0.1:1444)`
-вместо TCP timeout, итог 20/20), плитка Telegram на «Обзоре» — «Через встроенный прокси».
+вместо TCP timeout, итог 19/19), плитка Telegram на «Обзоре» — «Через встроенный прокси».
 
 Автопилот оценивает 5 целей (Discord, YouTube, Instagram, X, SoundCloud): Telegram исключён, так как
 работает через встроенный прокси. В карточке Telegram есть кнопка «Проверить прокси» (end-to-end MTProto-тест
@@ -107,7 +107,7 @@ C:\prosvet-build\debug\prosvet.exe
   Лаунчеры в трее (Steam, Epic…) паузу не вызывают.
 - Обнаружение и автостоп старой службы `zapret` (Flowseal) + осиротевших `winws2.exe`.
 - Автопилот: последовательный замер всех стратегий (5 целей, TLS), выбор лучшей, прогресс.
-- Проверка: 20 сервисов (TLS-рукопожатие, общий дедлайн), чек-лист, журнал.
+- Проверка: 19 сервисов (TLS-рукопожатие, общий дедлайн), чек-лист, журнал.
 - Списки: статистика, обновление из Flowseal (5 файлов), пользовательские файлы, свои домены.
 - Telegram-прокси: встроенное ядро `tg-ws-proxy-rs` (MIT), MTProto → WebSocket через Cloudflare; свой домен
   Cloudflare (`kws1`–`kws5`) или Worker; ссылка `tg://proxy?...` и кнопка «Подключить Telegram».

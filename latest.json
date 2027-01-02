@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.2",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.2/Prosvet.exe",
-    "sha256":  "1d0e0cac8195ea69c6c5cea1a20efa06a6b47012f261d55f559dcad6540103a8",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.2/Prosvet-cli.exe",
-    "sha256_cli":  "f712cce2a31abe99437feebcf430e19737e647d47470e884ab71f4faa30cb479",
-    "notes":  "Prosvet 1.1.2: visual audit — dark/light contrast, tabular numbers, ping thresholds, Telegram banner, grouped launchers, compact strategies/check log, list icons, settings previews"
+    "version":  "1.1.3",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.3/Prosvet.exe",
+    "sha256":  "fb87dc3439f2ede3a152bc2784f0600b810728659ef98681ac0dcd344452bc6e",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.3/Prosvet-cli.exe",
+    "sha256_cli":  "8d3eb9813a1eda3cff3c6e1355a2267f0754a4a9e20cfa041a2a3de4eede7359",
+    "notes":  "Prosvet 1.1.3: dashboard layout without empty gap, Twitch removed from checks and health metrics"
 }
