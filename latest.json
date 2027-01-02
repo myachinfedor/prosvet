@@ -1,8 +1,8 @@
 {
-    "version":  "1.1.1",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.1/Prosvet.exe",
-    "sha256":  "d37272bca11a759230e762533676d1848603ee44d45a8e2e7da5b9fdbbb609ff",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.1/Prosvet-cli.exe",
-    "sha256_cli":  "87e9c62711c3144a9787088152c461300d72241433f9e087f5c66a00aa0c73f6",
-    "notes":  "Prosvet 1.1.1: fix power orb overflow and Telegram service tile overlap/alignment, merge duplicate activity events"
+    "version":  "1.1.2",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.2/Prosvet.exe",
+    "sha256":  "1d0e0cac8195ea69c6c5cea1a20efa06a6b47012f261d55f559dcad6540103a8",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.2/Prosvet-cli.exe",
+    "sha256_cli":  "f712cce2a31abe99437feebcf430e19737e647d47470e884ab71f4faa30cb479",
+    "notes":  "Prosvet 1.1.2: visual audit — dark/light contrast, tabular numbers, ping thresholds, Telegram banner, grouped launchers, compact strategies/check log, list icons, settings previews"
 }

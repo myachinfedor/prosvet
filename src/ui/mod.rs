@@ -90,6 +90,10 @@ pub struct UiState {
     pub tech_open: bool,
     /// Фильтр ленты активности: 0 всё, 1 ошибки, 2 важное.
     pub activity_filter: u8,
+    /// Фильтр библиотеки стратегий: 0 все, 1 проверенные.
+    pub strat_filter: u8,
+    /// Журнал проверки: true — компактная таблица, false — сырой лог.
+    pub check_compact: bool,
 }
 impl Default for UiState {
     fn default() -> Self {
@@ -100,6 +104,8 @@ impl Default for UiState {
             profiles_open: false,
             tech_open: false,
             activity_filter: 0,
+            strat_filter: 0,
+            check_compact: true,
         }
     }
 }
@@ -161,6 +167,7 @@ pub struct App {
     /// Раскрытые группы в ленте активности.
     pub expanded_events: HashSet<String>,
     pub compat_search: String,
+    pub compat_expanded: HashSet<String>,
     ui_scale_used: u32,
     tray_tg_error: bool,
     doh_retry_busy: bool,
@@ -304,6 +311,7 @@ impl App {
             ui_state_saved,
             expanded_events: HashSet::new(),
             compat_search: String::new(),
+            compat_expanded: HashSet::new(),
             ui_scale_used,
             tray_tg_error: false,
             doh_retry_busy: false,
@@ -753,9 +761,10 @@ impl App {
                     .fill(bg)
                     .stroke(Stroke::new(1.0_f32, line))
                     .rounding(Rounding::same(99.0_f32))
-                    .inner_margin(Margin::symmetric(11.0_f32, 6.0_f32))
+                    .inner_margin(Margin::symmetric(11.0_f32, 0.0_f32))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.set_height(34.0);
+                        ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             dot(ui, dot_c, 7.0);
                             sb(ui, label, 12.0, fg);
@@ -763,7 +772,7 @@ impl App {
                     });
                 ui.add_space(8.0);
                 let icon = if self.light { IconKind::Sun } else { IconKind::Moon };
-                if icon_btn(ui, &p, icon, 36.0).clicked() {
+                if icon_btn(ui, &p, icon, 34.0).clicked() {
                     let new_pref = if self.light { "dark" } else { "light" };
                     // theme_pref_used обновит update() при применении новой темы
                     // (если выставить его здесь, условие применения не сработает).

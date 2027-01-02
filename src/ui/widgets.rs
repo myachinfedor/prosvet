@@ -35,6 +35,98 @@ pub fn dim_label(ui: &mut Ui, s: impl Into<String>, size: f32, color: Color32) {
     ui.add(egui::Label::new(egui::RichText::new(s.into()).size(size.max(12.0)).color(color)));
 }
 
+/// Tabular numerals: Consolas даёт одинаковую ширину цифр для всех чисел,
+/// пингов, портов, счётчиков и времени.
+pub fn num(ui: &mut Ui, s: impl Into<String>, size: f32, color: Color32) -> Response {
+    ui.add(egui::Label::new(
+        egui::RichText::new(s.into())
+            .font(FontId::new(size, FontFamily::Monospace))
+            .color(color),
+    ))
+}
+
+pub fn num_sb(ui: &mut Ui, s: impl Into<String>, size: f32, color: Color32) -> Response {
+    ui.add(egui::Label::new(
+        egui::RichText::new(s.into())
+            .font(FontId::new(size, FontFamily::Monospace))
+            .strong()
+            .color(color),
+    ))
+}
+
+/// Ссылка-кнопка без фона (ghost): «подробнее», «свернуть», вторичные действия.
+pub fn link_btn(ui: &mut Ui, p: &Palette, label: &str) -> bool {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::new(12.0, fam_sb()),
+        p.link,
+    );
+    let size = Vec2::new(galley.size().x + 6.0, (galley.size().y + 4.0).max(22.0));
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, Rounding::same(6.0_f32), p.w08);
+    }
+    ui.painter().galley(
+        rect.center() - galley.size() * 0.5,
+        galley,
+        if resp.hovered() { p.text } else { p.link },
+    );
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            Rounding::same(6.0_f32),
+            Stroke::new(1.5_f32, p.accent),
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+/// Ghost-кнопка: прозрачная, с заметным ховером (вторичные действия рядом с primary).
+pub fn btn_ghost(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::new(12.5, fam_sb()),
+        p.text,
+    );
+    let w = galley.size().x + 24.0;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), sense);
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, Rounding::same(10.0_f32), p.w08);
+        ui.painter().rect_stroke(rect, Rounding::same(10.0_f32), Stroke::new(1.0_f32, p.stroke2));
+    }
+    if resp.has_focus() && enabled {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            Rounding::same(12.0_f32),
+            Stroke::new(1.5_f32, p.accent),
+        );
+    }
+    let fg = if !enabled {
+        p.dim
+    } else if resp.hovered() {
+        p.strong
+    } else {
+        p.link
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::new(12.5, fam_sb()),
+        fg,
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked() && enabled
+}
+
 pub fn card(ui: &mut Ui, p: &Palette, pad: f32, add: impl FnOnce(&mut Ui)) {
     card_fill(ui, p, pad, p.card, add);
 }
@@ -87,6 +179,18 @@ pub fn pill(ui: &mut Ui, _p: &Palette, label: &str, bg: Color32, fg: Color32) ->
         .response
 }
 
+/// Пилюля с числовым значением (tabular numerals).
+pub fn num_pill(ui: &mut Ui, label: &str, bg: Color32, fg: Color32) -> Response {
+    egui::Frame::none()
+        .fill(bg)
+        .rounding(Rounding::same(99.0_f32))
+        .inner_margin(egui::Margin::symmetric(9.0_f32, 4.0_f32))
+        .show(ui, |ui| {
+            num(ui, label, 11.5, fg);
+        })
+        .response
+}
+
 pub fn dot(ui: &mut Ui, color: Color32, size: f32) {
     let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     ui.painter().circle_filled(r.center(), size * 0.5, color);
@@ -98,11 +202,15 @@ pub fn switch(ui: &mut Ui, p: &Palette, value: &mut bool) -> bool {
     let painter = ui.painter();
     ui.painter().circle_filled(rect.center(), 0.0, Color32::TRANSPARENT);
     let bg = if on {
-        p.accent
-    } else if p.light {
-        Color32::from_rgb(0xc7, 0xce, 0xdb)
+        if resp.hovered() {
+            lerp(p.accent, Color32::WHITE, 0.14)
+        } else {
+            p.accent
+        }
+    } else if resp.hovered() {
+        p.w16
     } else {
-        Color32::from_rgb(0x2a, 0x30, 0x3e)
+        p.w12
     };
     painter.rect_filled(rect, Rounding::same(12.0_f32), bg);
     let (kx, kc) = if on {
@@ -110,7 +218,7 @@ pub fn switch(ui: &mut Ui, p: &Palette, value: &mut bool) -> bool {
     } else if p.light {
         (rect.left() + 12.0, Color32::WHITE)
     } else {
-        (rect.left() + 12.0, Color32::from_rgb(0xc7, 0xcd, 0xe0))
+        (rect.left() + 12.0, p.muted)
     };
     painter.circle_filled(Pos2::new(kx, rect.center().y), 9.0, kc);
     if resp.has_focus() {
@@ -246,10 +354,14 @@ pub fn segmented(ui: &mut Ui, p: &Palette, options: &[&str], selected: usize, mi
 /// Icon buttons (theme toggle etc.). Returns Response.
 pub fn icon_btn(ui: &mut Ui, p: &Palette, kind: IconKind, size: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let bg = if resp.hovered() { p.w08 } else { p.w04 };
+    let bg = if resp.hovered() { p.w10 } else { p.w04 };
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(10.0_f32), bg);
-    painter.rect_stroke(rect, Rounding::same(10.0_f32), Stroke::new(1.0_f32, p.stroke));
+    painter.rect_stroke(
+        rect,
+        Rounding::same(10.0_f32),
+        Stroke::new(1.0_f32, if resp.hovered() { p.stroke2 } else { p.stroke }),
+    );
     let inner = Rect::from_center_size(rect.center(), Vec2::splat(size * 0.46));
     draw_icon(painter, inner, kind, if resp.hovered() { p.text } else { p.muted }, 1.8);
     if resp.has_focus() {
@@ -466,6 +578,10 @@ pub enum IconKind {
     XMark,
     Power,
     Folder,
+    FileText,
+    Filter,
+    FileExclude,
+    Network,
 }
 
 fn arc(center: Pos2, r: f32, a0_deg: f32, a1_deg: f32, n: usize) -> Vec<Pos2> {
@@ -597,6 +713,44 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Col
         }
         IconKind::Folder => {
             painter.add(line(vec![p(3.0, 6.5), p(9.0, 6.5), p(11.0, 9.0), p(21.0, 9.0), p(21.0, 19.0), p(3.0, 19.0), p(3.0, 6.5)]));
+        }
+        IconKind::FileText => {
+            // лист с загнутым уголком и строками текста
+            painter.add(line(vec![
+                p(5.5, 3.0), p(14.0, 3.0), p(18.5, 7.5), p(18.5, 21.0), p(5.5, 21.0), p(5.5, 3.0),
+            ]));
+            painter.add(line(vec![p(14.0, 3.0), p(14.0, 7.5), p(18.5, 7.5)]));
+            painter.add(line(vec![p(8.5, 12.0), p(15.5, 12.0)]));
+            painter.add(line(vec![p(8.5, 15.2), p(15.5, 15.2)]));
+            painter.add(line(vec![p(8.5, 18.2), p(13.0, 18.2)]));
+        }
+        IconKind::Filter => {
+            // воронка фильтра
+            painter.add(line(vec![
+                p(3.5, 5.0), p(20.5, 5.0), p(14.0, 12.2), p(14.0, 19.5), p(10.0, 21.5), p(10.0, 12.2), p(3.5, 5.0),
+            ]));
+        }
+        IconKind::FileExclude => {
+            painter.add(line(vec![
+                p(5.5, 3.0), p(14.0, 3.0), p(18.5, 7.5), p(18.5, 21.0), p(5.5, 21.0), p(5.5, 3.0),
+            ]));
+            painter.add(line(vec![p(14.0, 3.0), p(14.0, 7.5), p(18.5, 7.5)]));
+            painter.add(line(vec![p(9.0, 12.2), p(15.0, 18.2)]));
+            painter.add(line(vec![p(15.0, 12.2), p(9.0, 18.2)]));
+        }
+        IconKind::Network => {
+            // глобус: круглая сеть для IP-списков
+            painter.circle_stroke(p(12.0, 12.0), 8.8 * s, st);
+            painter.add(line(vec![p(3.2, 12.0), p(20.8, 12.0)]));
+            painter.add(line(vec![p(12.0, 3.2), p(12.0, 20.8)]));
+            painter.add(egui::Shape::line(
+                arc(Pos2::new(c.x + 12.0 * s, c.y + 12.0 * s), 8.8 * s, 90.0, 270.0, 20).into_iter().map(|mut q| { q.x = 2.0 * (c.x + 12.0 * s) - q.x; q }).collect(),
+                Stroke::new((st.width * 0.7).max(1.0), color),
+            ));
+            painter.add(egui::Shape::line(
+                arc(Pos2::new(c.x + 12.0 * s, c.y + 12.0 * s), 8.8 * s, 90.0, 270.0, 20),
+                Stroke::new((st.width * 0.7).max(1.0), color),
+            ));
         }
     }
 }

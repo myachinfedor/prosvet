@@ -79,9 +79,9 @@ fn progress_bar(ui: &mut Ui, p: &Palette, frac: f32, color: Color32) {
 
 fn stat_block(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = 1.0;
         dim_label(ui, label, 11.0, p.dim);
-        bold(ui, value, 17.0, p.text);
+        num_sb(ui, value, 17.5, p.text);
     });
 }
 
@@ -95,8 +95,8 @@ fn stat_chip(ui: &mut Ui, p: &Palette, value: &str, label: &str, width: f32, pad
             .inner_margin(Margin::same(pad))
             .show(ui, |ui| {
                 ui.set_width((width - pad * 2.0).max(10.0));
-                ui.spacing_mut().item_spacing.y = 2.0;
-                bold(ui, value, 19.0, p.text);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                num_sb(ui, value, 19.0, p.text);
                 dim_label(ui, label, 11.5, p.muted);
             });
     });
@@ -176,7 +176,7 @@ fn setting_row(
 ) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
-        let max_text = (ui.available_width() - 190.0).max(160.0);
+        let max_text = (ui.available_width() - 132.0).max(160.0);
         ui.allocate_ui_with_layout(Vec2::new(max_text, 0.0), Layout::top_down(Align::Min), |ui| {
             ui.set_width(max_text);
             ui.vertical(|ui| {
@@ -322,6 +322,63 @@ fn friendly_tg_error(err: &str) -> String {
     }
 }
 
+/// Цвет задержки по порогам: <150 мс — норма, 150–400 — средне, >400 — предупреждение.
+fn ping_color(p: &Palette, ms: u64) -> Color32 {
+    if ms < 150 {
+        p.green_txt
+    } else if ms <= 400 {
+        p.warn
+    } else {
+        p.bad
+    }
+}
+
+/// Короткое время из "02.01.2027, 03:19:27" -> "03:19:27" для компактных подвалов.
+fn short_when(when: &str) -> String {
+    let t = when.trim();
+    let last = t.split_whitespace().last().unwrap_or("");
+    if last.contains(':') {
+        last.trim_matches(',').to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn list_file_icon(file: &str) -> IconKind {
+    match file {
+        "list-google.txt" | "list-extra.txt" => IconKind::Filter,
+        "list-exclude.txt" => IconKind::FileExclude,
+        "ipset-all.txt" | "ipset-exclude.txt" => IconKind::Network,
+        _ => IconKind::FileText,
+    }
+}
+
+/// Ячейка фиксированной ширины (для выравнивания колонок в таблицах).
+fn fixed_cell<R>(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    layout: Layout,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    add(&mut child)
+}
+
+/// «3 процесса» / «5 процессов» / «3 processes».
+fn processes_label(n: usize) -> String {
+    if crate::i18n::is_english() {
+        return crate::i18n::fmt_t("{} процессов", &[format!("{}", n)]);
+    }
+    let word = match (n % 10, n % 100) {
+        (1, x) if x != 11 => "процесс",
+        (2..=4, x) if !(12..=14).contains(&x) => "процесса",
+        _ => "процессов",
+    };
+    format!("{} {}", n, word)
+}
+
 impl App {
     pub fn screen(&mut self, ui: &mut Ui, pad: f32) {
         if self.snap.legacy_zapret && self.tab == Tab::Dashboard {
@@ -438,10 +495,10 @@ impl App {
                                 pill(ui, &p, &strat, p.w05, p.text);
                             }
                             if let Status::Running { pid, .. } = &snap.status {
-                                pill(ui, &p, &crate::i18n::fmt_t("pid {}", &[format!("{}", pid)]), p.w05, p.muted);
+                                num_pill(ui, &crate::i18n::fmt_t("pid {}", &[format!("{}", pid)]), p.w05, p.muted);
                             }
                             if let Some(t) = snap.started_at {
-                                pill(ui, &p, &util::fmt_duration(t.elapsed()), p.w05, p.muted);
+                                num_pill(ui, &util::fmt_duration(t.elapsed()), p.w05, p.muted);
                             }
                         });
                     });
@@ -468,13 +525,15 @@ impl App {
                     Some(rep) if !rep.results.is_empty() => {
                         let (ok, total, avg) = crate::backend::report_summary(rep);
                         ui.horizontal(|ui| {
-                            bold(ui, format!("{}/{}", ok, total), 19.0, if ok == total { p.green_txt } else { p.warn });
-                            dim_label(
+                            num_sb(ui, format!("{}/{}", ok, total), 19.0, if ok == total { p.green_txt } else { p.warn });
+                            ui.label(RichText::new("·").size(12.0).color(p.dim));
+                            num_sb(
                                 ui,
-                                &crate::i18n::fmt_t("· {} мс · {}", &[format!("{}", avg), format!("{}", rep.when)]),
+                                &crate::i18n::fmt_t("{} мс", &[format!("{}", avg)]),
                                 12.0,
-                                p.muted,
+                                ping_color(&p, avg),
                             );
+                            dim_label(ui, &format!("· {}", rep.when), 12.0, p.muted);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if btn(ui, &p, crate::i18n::t("Обновить"), false, true, !busy) {
                                     self.backend.run_check();
@@ -485,30 +544,43 @@ impl App {
                             let failed: Vec<String> = rep.results.iter().filter(|r| !r.ok).map(|r| r.name.clone()).collect();
                             dim_label(ui, &crate::i18n::fmt_t("Недоступны: {}", &[failed.join(", ")]), 12.0, p.bad);
                         }
-                        ui.add_space(2.0);
+                        ui.add_space(1.0);
                         let mut shown = 0;
                         let via_proxy = rep.results.iter().find(|r| r.ok && r.via_proxy);
                         for r in rep.results.iter().filter(|r| r.ok && !r.via_proxy).take(4) {
+                            let col = ping_color(&p, r.ms);
                             ui.horizontal(|ui| {
                                 sb(ui, r.name.clone(), 12.5, p.text);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    sb(ui, crate::i18n::fmt_t("{} мс", &[format!("{}", r.ms)]), 12.0, p.green_txt);
-                                    dim_label(ui, crate::i18n::t("  из "), 11.0, p.dim);
+                                    // Единая колонка задержек: фиксированная ширина, правый край.
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(84.0, 18.0),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            num_sb(ui, &crate::i18n::fmt_t("{} мс", &[format!("{}", r.ms)]), 12.0, col);
+                                        },
+                                    );
                                 });
                             });
-                            progress_bar(ui, &p, (r.ms as f32 / 300.0).clamp(0.05, 1.0), p.accent2);
-                            ui.add_space(4.0);
+                            progress_bar(ui, &p, (r.ms as f32 / 500.0).clamp(0.04, 1.0), col);
+                            ui.add_space(3.0);
                             shown += 1;
                         }
                         if let Some(r) = via_proxy {
                             ui.horizontal(|ui| {
                                 sb(ui, r.name.clone(), 12.5, p.text);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    sb(ui, crate::i18n::t("через встроенный прокси"), 12.0, p.green_txt);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(84.0, 18.0),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            dim_label(ui, crate::i18n::t("через прокси"), 12.0, p.green_txt);
+                                        },
+                                    );
                                 });
                             });
                             progress_bar(ui, &p, 1.0, p.accent2);
-                            ui.add_space(4.0);
+                            ui.add_space(3.0);
                         }
                         if shown == 0 && via_proxy.is_none() {
                             dim_label(ui, crate::i18n::t("Все проверенные сервисы сейчас недоступны."), 12.0, p.muted);
@@ -683,19 +755,24 @@ impl App {
                     let count = group.len();
                     let key = format!("{}|{}", ev.title, ev.time);
                     let expanded = self.expanded_events.contains(&key);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 11.0;
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                        let (bg, fg, icon) = match ev.kind {
-                            0 => (p.tint_a, p.link, IconKind::Bolt),
-                            1 => (p.tint_t, p.accent2, IconKind::Layers),
-                            2 => (p.tint_g, p.good, IconKind::Check),
-                            _ => (p.tint_w, p.warn, IconKind::Shield),
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                        // Единый стиль иконок: одинаковый нейтральный тайл с тонкой
+                        // обводкой, цветом различается только смысл события.
+                        let (fg, icon) = match ev.kind {
+                            0 => (p.link, IconKind::Bolt),
+                            1 => (p.accent2, IconKind::Layers),
+                            2 => (p.good, IconKind::Check),
+                            _ => (p.warn, IconKind::Shield),
                         };
-                        ui.painter().rect_filled(r, Rounding::same(9.0_f32), bg);
-                        draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(16.0)), icon, fg, 1.8);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.painter().rect_filled(r, Rounding::same(8.0_f32), p.w06);
+                        ui.painter().rect_stroke(r, Rounding::same(8.0_f32), Stroke::new(1.0_f32, p.stroke));
+                        draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(15.0)), icon, fg, 1.8);
+                        let w = (ui.available_width() - 2.0).max(120.0);
+                        ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let title = ui.add(
@@ -709,21 +786,30 @@ impl App {
                                     toggle_key = Some(key.clone());
                                 }
                                 if count > 1 {
-                                    pill(ui, &p, &crate::i18n::fmt_t("×{}", &[format!("{}", count)]), p.tint_a, p.blue_txt);
+                                    num_pill(ui, &crate::i18n::fmt_t("×{}", &[format!("{}", count)]), p.tint_a, p.blue_txt);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    num(ui, ev.time.clone(), 11.5, p.dim);
+                                });
+                            });
+                            let is_long = ev.detail.chars().count() > 64;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if expanded {
+                                    ui.add(egui::Label::new(RichText::new(ev.detail.clone()).size(12.0).color(p.muted)).wrap());
+                                } else {
+                                    let short = util::truncate_chars(&ev.detail, 64);
+                                    ui.add(egui::Label::new(RichText::new(short).size(12.0).color(p.muted)).truncate());
+                                }
+                                if is_long {
+                                    if link_btn(ui, &p, if expanded { crate::i18n::t("свернуть") } else { crate::i18n::t("подробнее") }) {
+                                        toggle_key = Some(key.clone());
+                                    }
                                 }
                             });
-                            if expanded {
-                                ui.add(egui::Label::new(RichText::new(ev.detail.clone()).size(12.0).color(p.muted)).wrap());
-                            } else {
-                                let short = util::truncate_chars(&ev.detail, 64);
-                                ui.add(egui::Label::new(RichText::new(short).size(12.0).color(p.muted)).truncate());
-                            }
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            dim_label(ui, ev.time.clone(), 11.0, p.dim);
                         });
                     });
-                    ui.add_space(2.0);
+                    ui.add_space(3.0);
                 }
                 if let Some(k) = toggle_key {
                     if !self.expanded_events.remove(&k) {
@@ -742,23 +828,22 @@ impl App {
                 let st = &snap.lists;
                 ui.columns(2, |cols| {
                     cols[0].vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        bold(ui, st.domains.to_string(), 21.0, p.text);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        num_sb(ui, st.domains.to_string(), 21.0, p.text);
                         dim_label(ui, crate::i18n::t("доменов"), 11.5, p.muted);
                     });
                     cols[1].vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        bold(ui, st.ips.to_string(), 21.0, p.text);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        num_sb(ui, st.ips.to_string(), 21.0, p.text);
                         dim_label(ui, crate::i18n::t("IP-адресов"), 11.5, p.muted);
                     });
                 });
                 ui.add_space(4.0);
-                dim_label(
+                num(
                     ui,
                     &crate::i18n::fmt_t(
-                        "обновлено {} · {} источников · {} доменов · {} IP · конфликтов {}",
+                        "{} источников · {} доменов · {} IP · конфликтов {}",
                         &[
-                            snap.lists.updated.map(util::format_unix).unwrap_or_else(|| "—".into()),
                             format!("{}", st.files),
                             format!("{}", st.domains),
                             format!("{}", st.ips),
@@ -776,8 +861,10 @@ impl App {
                     }
                 });
                 if let Some(msg) = &snap.lists_message {
-                    let err = msg.starts_with(crate::i18n::t("Ошибка")) || msg.starts_with("Error");
-                    dim_label(ui, msg.clone(), 12.0, if err { p.warn } else { p.green_txt });
+                    // Успешное обновление уже видно в сводке и дате выше — здесь только ошибки.
+                    if msg.starts_with(crate::i18n::t("Ошибка")) || msg.starts_with("Error") {
+                        dim_label(ui, msg.clone(), 12.0, p.warn);
+                    }
                 }
             });
         });
@@ -843,12 +930,12 @@ impl App {
                                     });
                                     if tg_via {
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            sb(ui, crate::i18n::fmt_t("порт {}", &[format!("{}", snap.tg_proxy.port)]), 11.5, p.green_txt);
+                                            num_sb(ui, &crate::i18n::fmt_t("порт {}", &[format!("{}", snap.tg_proxy.port)]), 11.5, p.green_txt);
                                         });
                                     } else if let Some(r) = res {
                                         if r.ok {
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                sb(ui, crate::i18n::fmt_t("{} мс", &[format!("{}", r.ms)]), 11.5, p.green_txt);
+                                                num_sb(ui, &crate::i18n::fmt_t("{} мс", &[format!("{}", r.ms)]), 11.5, ping_color(&p, r.ms));
                                             });
                                         }
                                     }
@@ -912,13 +999,23 @@ impl App {
                 tg.transport.clone()
             };
             let mut adv_open = self.ui_state.tg_advanced_open;
-            card(ui, &p, pad, |ui| {
+            // Акцентный виджет-баннер: лёгкая подложка и обводка в тон акценту.
+            let banner_fill = lerp(p.card, p.accent, if p.light { 0.055 } else { 0.10 });
+            let banner_stroke = lerp(p.stroke, p.accent, if p.light { 0.45 } else { 0.55 });
+            egui::Frame::none()
+                .fill(banner_fill)
+                .stroke(Stroke::new(1.5_f32, banner_stroke))
+                .rounding(Rounding::same(16.0_f32))
+                .inner_margin(Margin::same(pad + 2.0_f32))
+                .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    icon_tile(ui, "telegram", 42.0);
+                    icon_tile(ui, "telegram", 44.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        sb(ui, crate::i18n::t("Telegram через WebSocket-прокси"), 15.0, p.text);
+                        sb(ui, crate::i18n::t("Telegram через WebSocket-прокси"), 16.0, p.text);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(crate::i18n::t(
@@ -1013,11 +1110,11 @@ impl App {
                     ) {
                         self.backend.run_tg_check();
                     }
-                    if btn(ui, &p, crate::i18n::t("Скопировать ссылку"), false, true, can_link) {
+                    if btn_ghost(ui, &p, crate::i18n::t("Скопировать ссылку"), can_link) {
                         ui.ctx().copy_text(tg.link.clone());
                         self.toast(Some(crate::i18n::t("Ссылка прокси скопирована").into()));
                     }
-                    if btn(ui, &p, crate::i18n::t("Повторить подбор"), false, true, true) {
+                    if btn_ghost(ui, &p, crate::i18n::t("Повторить подбор"), true) {
                         self.backend.tg_reprobe();
                         self.toast(Some(crate::i18n::t("Повторяю подбор транспорта Telegram-прокси…").into()));
                     }
@@ -1217,6 +1314,8 @@ impl App {
                             && snap.tg_proxy.running
                             && !matches!(res, Some(r) if r.ok && !r.via_proxy);
                         card(ui, &p, pad, |ui| {
+                            // Одинаковая высота всех плиток сервисов.
+                            ui.set_min_height(128.0);
                             ui.horizontal(|ui| {
                                 icon_tile(ui, svc.id, 42.0);
                                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -1260,7 +1359,7 @@ impl App {
                                         dot(ui, p.good, 7.0);
                                         dim_label(ui, crate::i18n::t("Обход работает"), 12.0, p.green_txt);
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            sb(ui, crate::i18n::fmt_t("{} мс", &[format!("{}", r.ms)]), 12.0, p.green_txt);
+                                            num_sb(ui, &crate::i18n::fmt_t("{} мс", &[format!("{}", r.ms)]), 12.0, ping_color(&p, r.ms));
                                         });
                                     }
                                     Some(r) => {
@@ -1277,13 +1376,21 @@ impl App {
                             });
                             ui.add_space(2.0);
                             hline(ui, &p);
-                            let when = snap
-                                .report
-                                .as_ref()
-                                .map(|r| crate::i18n::fmt_t("Проверено: {}", &[format!("{}", r.when)]))
-                                .unwrap_or_else(|| crate::i18n::t("Проверка ещё не запускалась").into());
-                            ui.add_space(2.0);
-                            dim_label(ui, when, 11.0, p.dim);
+                            let (foot, full) = match snap.report.as_ref() {
+                                Some(r) => (
+                                    crate::i18n::fmt_t("проверено {}", &[short_when(&r.when)]),
+                                    crate::i18n::fmt_t("Проверено: {}", &[r.when.clone()]),
+                                ),
+                                None => (
+                                    crate::i18n::t("не проверялось").to_string(),
+                                    crate::i18n::t("Проверка ещё не запускалась").to_string(),
+                                ),
+                            };
+                            ui.add_space(1.0);
+                            ui.add(
+                                egui::Label::new(RichText::new(foot).size(12.0).color(p.dim)),
+                            )
+                            .on_hover_text(full);
                         });
                     });
                 }
@@ -1368,6 +1475,7 @@ impl App {
         ui.add_space(14.0);
         let mut pending_unprotect: Option<String> = None;
         let mut compat_q = std::mem::take(&mut self.compat_search);
+        let mut compat_expanded = std::mem::take(&mut self.compat_expanded);
         row2(ui, &p, 0.58, 14.0, |ui| {
             card(ui, &p, pad, |ui| {
                 card_head(ui, &p, crate::i18n::t("Лаунчеры и защищённые приложения"), Some(&crate::i18n::fmt_t("под защитой: {}", &[format!("{}", shield::protected_total(&cfg))])));
@@ -1393,55 +1501,111 @@ impl App {
                         || exe.to_ascii_lowercase().contains(&q)
                 };
                 let mut shown_any = false;
-                // running protected processes
+                // Запущенные защищённые процессы: группируем по приложению/лаунчеру
+                // (Steam · 3 процесса) с раскрытием списка процессов.
+                let draw_hit_status = |ui: &mut Ui, pause: bool| {
+                    if pause {
+                        if paused {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                    sb(ui, crate::i18n::t("обход приостановлен"), 12.0, p.warn);
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                    dim_label(ui, crate::i18n::t("0 изменённых пакетов"), 11.0, p.dim);
+                                });
+                            });
+                        } else {
+                            sb(ui, if active { crate::i18n::t("не трогаем") } else { crate::i18n::t("защищён") }, 12.0, p.green_txt);
+                        }
+                    } else {
+                        dim_label(ui, crate::i18n::t("лаунчер · не мешает"), 12.0, p.dim);
+                    }
+                };
                 if snap.shield_running.is_empty() {
                     dim_label(ui, crate::i18n::t("Сейчас защищённые лаунчеры и приложения не запущены."), 12.0, p.dim);
                     ui.add_space(4.0);
                 } else {
+                    let mut groups: Vec<(String, Vec<&crate::shield::ProtectedHit>)> = Vec::new();
                     for hit in &snap.shield_running {
-                        if !matches(&hit.title, &hit.exe) {
+                        if let Some((_, v)) = groups.iter_mut().find(|(t, _)| t == &hit.title) {
+                            v.push(hit);
+                        } else {
+                            groups.push((hit.title.clone(), vec![hit]));
+                        }
+                    }
+                    let mut toggle_group: Option<String> = None;
+                    for (title, hits) in &groups {
+                        let exes: String = hits.iter().map(|h| h.exe.clone()).collect::<Vec<_>>().join(" ");
+                        if !matches(title, &exes) {
                             continue;
                         }
                         shown_any = true;
-                        let initials = hit.title.chars().filter(|c| c.is_alphanumeric()).take(2).collect::<String>().to_uppercase();
+                        let first = hits[0];
+                        let count = hits.len();
+                        let is_open = compat_expanded.contains(title);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                            ui.painter().rect_filled(r, Rounding::same(10.0_f32), if hit.pause { p.accent } else { p.w12 });
-                            let _ = &initials;
-                            draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(16.0)), if hit.pause { IconKind::Gamepad } else { IconKind::Layers }, Color32::WHITE, 1.8);
+                            ui.painter().rect_filled(r, Rounding::same(10.0_f32), if first.pause { p.accent } else { p.w12 });
+                            draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(16.0)), if first.pause { IconKind::Gamepad } else { IconKind::Layers }, Color32::WHITE, 1.8);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    sb(ui, hit.title.clone(), 13.0, p.text);
+                                    sb(ui, title.clone(), 13.0, p.text);
                                     pill(ui, &p, crate::i18n::t("запущено"), p.tint_g, p.green_txt);
+                                    if count > 1 {
+                                        ui.label(RichText::new("·").size(12.0).color(p.dim));
+                                        dim_label(ui, &processes_label(count), 12.0, p.muted);
+                                    }
                                 });
-                                dim_label(ui, format!("{} · pid {} · {}", hit.exe, hit.pid, hit.kind), 11.0, p.muted);
+                                if count == 1 {
+                                    let line = ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.add(egui::Label::new(RichText::new(first.exe.clone()).size(12.0).color(p.muted)));
+                                        dim_label(ui, "·", 12.0, p.dim);
+                                        num(ui, format!("pid {}", first.pid), 12.0, p.muted);
+                                        dim_label(ui, &format!("· {}", first.kind), 12.0, p.muted);
+                                    });
+                                    line.response.on_hover_text(format!("{} · pid {} · {}", first.exe, first.pid, first.kind));
+                                } else {
+                                    let exes_list: Vec<String> = hits.iter().map(|h| h.exe.clone()).collect();
+                                    let short = util::truncate_chars(&exes_list.join(", "), 58);
+                                    dim_label(ui, short, 12.0, p.muted);
+                                }
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if hit.pause {
-                                    if paused {
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                                sb(ui, crate::i18n::t("обход приостановлен"), 12.0, p.warn);
-                                            });
-                                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                                dim_label(ui, crate::i18n::t("0 изменённых пакетов"), 11.0, p.dim);
-                                            });
-                                        });
-                                    } else {
-                                        sb(ui, if active { crate::i18n::t("не трогаем") } else { crate::i18n::t("защищён") }, 12.0, p.green_txt);
+                                draw_hit_status(ui, first.pause);
+                                if count > 1 {
+                                    ui.add_space(4.0);
+                                    if link_btn(ui, &p, if is_open { crate::i18n::t("свернуть") } else { crate::i18n::t("подробнее") }) {
+                                        toggle_group = Some(title.clone());
                                     }
-                                } else {
-                                    dim_label(ui, crate::i18n::t("лаунчер · не мешает"), 11.5, p.dim);
                                 }
                             });
                         });
+                        if count > 1 && is_open {
+                            for h in hits {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(42.0);
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    dot(ui, if h.pause { p.warn } else { p.dim }, 5.0);
+                                    ui.add(egui::Label::new(RichText::new(h.exe.clone()).size(12.0).color(p.muted)));
+                                    dim_label(ui, "·", 12.0, p.dim);
+                                    num(ui, format!("pid {}", h.pid), 12.0, p.dim);
+                                    dim_label(ui, &format!("· {}", h.kind), 12.0, p.dim);
+                                });
+                            }
+                        }
                         ui.add_space(2.0);
                         hline(ui, &p);
                         ui.add_space(2.0);
+                    }
+                    if let Some(k) = toggle_group {
+                        if !compat_expanded.remove(&k) {
+                            compat_expanded.insert(k);
+                        }
                     }
                 }
                 // manually added apps
@@ -1559,7 +1723,7 @@ impl App {
             card(ui, &p, pad, |ui| {
                 card_head(ui, &p, crate::i18n::t("Правила щита"), None);
                 let mut shield_on = cfg.shield_enabled;
-                setting_row(ui, &p, crate::i18n::t("Не трогать лаунчеры и добавленные приложения"), crate::i18n::t("Встроенный список лаунчеров + добавленные вручную игры и приложения"), |ui| {
+                setting_row(ui, &p, crate::i18n::t("Не трогать лаунчеры и добавленные приложения"), crate::i18n::t("Встроенный список лаунчеров + ручные приложения"), |ui| {
                     let mut v = shield_on;
                     if switch(ui, &p, &mut v) {
                         shield_on = v;
@@ -1569,7 +1733,7 @@ impl App {
                     self.set_cfg(|c| c.shield_enabled = shield_on);
                 }
                 let mut autopause = cfg.auto_pause;
-                setting_row(ui, &p, crate::i18n::t("Автопауза приложений · compat"), crate::i18n::t("Пока запущено добавленное вручную приложение, обход целиком приостанавливается (winws2 не умеет исключать по процессу)"), |ui| {
+                setting_row(ui, &p, crate::i18n::t("Автопауза приложений · compat"), crate::i18n::t("Пауза обхода, пока запущено добавленное приложение (compat-режим)"), |ui| {
                     let mut v = autopause;
                     if switch(ui, &p, &mut v) {
                         autopause = v;
@@ -1578,10 +1742,11 @@ impl App {
                 if autopause != cfg.auto_pause {
                     self.set_cfg(|c| c.auto_pause = autopause);
                 }
-                dim_label(ui, crate::i18n::t("Лаунчеры (Steam, Epic…) обход не останавливают. Игры и другие приложения добавляются вручную — по процессу или имени exe. В native-режиме их трафик исключается по процессу, а Discord и YouTube продолжают работать."), 11.0, p.dim);
+                dim_label(ui, crate::i18n::t("Игры добавляются вручную; в native их трафик исключается по процессу, Discord и YouTube продолжают работать."), 12.0, p.dim);
             });
         });
         self.compat_search = compat_q;
+        self.compat_expanded = compat_expanded;
         if let Some(exe) = pending_unprotect {
             self.unprotect_exe(&exe);
         }
@@ -1631,6 +1796,10 @@ impl App {
                             pill(ui, &p, crate::i18n::t("автопилот включён"), p.tint_g, p.green_txt);
                         } else {
                             pill(ui, &p, crate::i18n::t("автопилот выключен"), p.w05, p.muted);
+                        }
+                        ui.add_space(6.0);
+                        if btn(ui, &p, if busy { crate::i18n::t("Проверка…") } else { crate::i18n::t("Проверить") }, false, true, !busy) {
+                            self.backend.run_health();
                         }
                     });
                 });
@@ -2002,41 +2171,94 @@ impl App {
 
         ui.add_space(14.0);
         let count = snap.library.len();
+        let test = snap.test.clone().unwrap_or_default();
+        let best = test.best.clone();
         ui.horizontal(|ui| {
             sb(ui, crate::i18n::t("Библиотека стратегий"), 15.0, p.text);
             dim_label(ui, crate::i18n::fmt_t("· основная · {} из Flowseal general*.bat", &[format!("{}", count)]), 12.0, p.dim);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let labels = [crate::i18n::t("Все"), crate::i18n::t("Проверенные")];
+                let sel = (self.ui_state.strat_filter as usize).min(1);
+                if let Some(i) = segmented(ui, &p, &labels, sel, 54.0) {
+                    self.ui_state.strat_filter = i as u8;
+                }
+            });
         });
-        ui.add_space(2.0);
-
-        let test = snap.test.clone().unwrap_or_default();
-        let best = test.best.clone();
+        ui.add_space(4.0);
+        let filter_now = self.ui_state.strat_filter;
+        let visible: Vec<&crate::strategies::Strategy> = snap
+            .library
+            .iter()
+            .filter(|s| {
+                filter_now == 0
+                    || test
+                        .rows
+                        .iter()
+                        .any(|r| r.strategy == s.name && r.total > 0)
+            })
+            .collect();
+        if visible.is_empty() {
+            card(ui, &p, pad, |ui| {
+                dim_label(
+                    ui,
+                    crate::i18n::t("Проверенных стратегий пока нет — запустите автопилот или перетестирование."),
+                    12.0,
+                    p.muted,
+                );
+            });
+            ui.add_space(6.0);
+        }
         let mut clicked: Option<String> = None;
-        for strat in &snap.library {
+        for strat in visible {
             let sel = strat.name == cfg.strategy;
             let row = test.rows.iter().find(|r| r.strategy == strat.name);
-            card_fill(ui, &p, pad - 2.0, if sel { p.tint_a } else { p.card }, |ui| {
+            card_fill(ui, &p, 10.0, if sel { p.tint_a } else { p.card }, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    // score ring if tested
-                    if let Some(r) = row {
-                        if r.total > 0 && !r.note.contains(crate::i18n::t("не запустился")) {
-                            let frac = r.ok as f32 / r.total as f32;
-                            let col = if r.ok >= 4 { p.accent2 } else { p.warn };
-                            ring(ui, &p, 46.0, 4.0, frac, col, None, Some(&format!("{}/{}", r.ok, r.total)));
-                        } else {
-                            let (rc, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
-                            ui.painter().circle_stroke(rc.center(), 21.0, Stroke::new(4.0_f32, p.w08));
-                            draw_icon(ui.painter(), egui::Rect::from_center_size(rc.center(), Vec2::splat(16.0)), IconKind::XMark, p.bad, 2.0);
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    // Компактный статус теста вместо крупного кольца.
+                    let mut badge_resp = None;
+                    ui.allocate_ui_with_layout(Vec2::new(52.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                        match row {
+                            Some(r) if r.total > 0 && !r.note.contains(crate::i18n::t("не запустился")) => {
+                                let col = if r.ok == r.total { p.green_txt } else if r.ok * 2 >= r.total { p.warn } else { p.bad };
+                                let bg = if r.ok == r.total { p.tint_g } else if r.ok * 2 >= r.total { p.tint_w } else { p.tint_r };
+                                badge_resp = Some(ui.allocate_ui_with_layout(Vec2::new(52.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                                    num_pill(ui, &format!("{}/{}", r.ok, r.total), bg, col)
+                                }).inner);
+                            }
+                            Some(_) => {
+                                pill(ui, &p, "!", p.tint_r, p.bad);
+                            }
+                            None => {
+                                dim_label(ui, "—", 12.0, p.dim);
+                            }
                         }
-                    } else {
-                        let (rc, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
-                        ui.painter().circle_stroke(rc.center(), 21.0, Stroke::new(3.0_f32, p.w08));
+                    });
+                    if let (Some(resp), Some(r)) = (badge_resp, row) {
+                        if !r.groups.is_empty() {
+                            let parts: Vec<String> = r
+                                .groups
+                                .iter()
+                                .map(|(g, o, t, _)| {
+                                    let name = match g.as_str() {
+                                        "google" => "Google",
+                                        "discord" => "Discord",
+                                        "telegram" => "Telegram",
+                                        _ => crate::i18n::t("Общие"),
+                                    };
+                                    format!("{} {}/{}", name, o, t)
+                                })
+                                .collect();
+                            resp.on_hover_text(parts.join(" · "));
+                        }
                     }
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                    let mid_w = (ui.available_width() - 168.0).max(140.0);
+                    ui.allocate_ui_with_layout(Vec2::new(mid_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(mid_w);
+                        ui.spacing_mut().item_spacing.y = 1.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            sb(ui, strat.name.clone(), 14.0, p.text);
+                            sb(ui, strat.name.clone(), 13.5, p.text);
                             if best.as_deref() == Some(strat.name.as_str()) {
                                 pill(ui, &p, crate::i18n::t("рекомендована"), p.tint_g, p.green_txt);
                             }
@@ -2044,40 +2266,11 @@ impl App {
                                 pill(ui, &p, crate::i18n::t("выбрана"), p.tint_a2, p.sel_txt);
                             }
                         });
-                        dim_label(ui, format!("{} · {}", strat.summary, strat.file), 12.0, p.muted);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 14.0;
-                            if let Some(r) = row {
-                                if r.note.is_empty() {
-                                    dim_label(ui, crate::i18n::t("Рукопожатие "), 11.5, p.dim);
-                                    sb(ui, crate::i18n::fmt_t("{} мс", &[format!("{}", r.avg_ms)]), 11.5, p.strong);
-                                    dim_label(ui, crate::i18n::t("Успех "), 11.5, p.dim);
-                                    sb(ui, format!("{}/{}", r.ok, r.total), 11.5, p.strong);
-                                } else {
-                                    dim_label(ui, util::truncate_chars(&r.note, 110), 11.5, p.bad);
-                                }
-                            } else {
-                                dim_label(ui, crate::i18n::t("не тестировалась"), 11.5, p.dim);
-                            }
-                        });
-                        if let Some(r) = row {
-                            if !r.groups.is_empty() {
-                                let parts: Vec<String> = r
-                                    .groups
-                                    .iter()
-                                    .map(|(g, o, t, _)| {
-                                        let name = match g.as_str() {
-                                            "google" => "Google",
-                                            "discord" => "Discord",
-                                            "telegram" => "Telegram",
-                                            _ => crate::i18n::t("Общие"),
-                                        };
-                                        format!("{} {}/{}", name, o, t)
-                                    })
-                                    .collect();
-                                dim_label(ui, parts.join(" · "), 11.0, p.dim);
-                            }
-                        }
+                        let line = format!("{} · {}", strat.summary, strat.file);
+                        ui.add(
+                            egui::Label::new(RichText::new(util::truncate_chars(&line, 60)).size(12.0).color(p.muted)).truncate(),
+                        )
+                        .on_hover_text(format!("{}\n{}", strat.summary, strat.file));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if sel {
@@ -2085,10 +2278,36 @@ impl App {
                         } else if btn(ui, &p, crate::i18n::t("Выбрать"), false, true, !busy) {
                             clicked = Some(strat.name.clone());
                         }
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                if let Some(r) = row {
+                                    if r.note.is_empty() {
+                                        num_sb(ui, &crate::i18n::fmt_t("{} мс", &[format!("{}", r.avg_ms)]), 12.0, ping_color(&p, r.avg_ms));
+                                    } else {
+                                        dim_label(ui, crate::i18n::t("ошибка"), 12.0, p.bad);
+                                    }
+                                } else {
+                                    dim_label(ui, crate::i18n::t("не тестировалась"), 12.0, p.dim);
+                                }
+                            });
+                            if let Some(r) = row {
+                                if r.note.is_empty() {
+                                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                        dim_label(ui, &crate::i18n::fmt_t("успех {}/{}", &[format!("{}", r.ok), format!("{}", r.total)]), 11.5, p.dim);
+                                    });
+                                } else {
+                                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                        dim_label(ui, util::truncate_chars(&r.note, 32), 12.0, p.bad);
+                                    });
+                                }
+                            }
+                        });
                     });
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
         }
 
         let _ = &mut self.test_select_note;
@@ -2149,16 +2368,17 @@ impl App {
         let busy = snap.busy.is_some();
         let report = snap.report.clone();
 
-        row2(ui, &p, 0.40, 14.0, |ui| {
+        row2(ui, &p, 0.36, 14.0, |ui| {
             card_fill(ui, &p, pad + 4.0, p.card, |ui| {
+                ui.set_min_height(236.0);
                 ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    ui.add_space(4.0);
+                    ui.add_space(8.0);
                     match &report {
                         Some(rep) => {
                             let total = rep.results.len().max(1);
                             let frac = rep.ok_count as f32 / total as f32;
-                            ring(ui, &p, 128.0, 7.0, frac, p.accent2, Some((&format!("{}/{}", rep.ok_count, rep.results.len()), crate::i18n::t("доступны"))), None);
-                            ui.add_space(8.0);
+                            ring(ui, &p, 112.0, 6.0, frac, p.accent2, Some((&format!("{}/{}", rep.ok_count, rep.results.len()), crate::i18n::t("доступны"))), None);
+                            ui.add_space(6.0);
                             bold(
                                 ui,
                                 if rep.ok_count == rep.results.len() { crate::i18n::t("Все сервисы доступны") } else { crate::i18n::t("Есть недоступные сервисы") },
@@ -2176,8 +2396,8 @@ impl App {
                         None => {
                             if let Some(h) = &snap.health {
                                 let frac = if h.total > 0 { h.ok as f32 / h.total as f32 } else { 0.0 };
-                                ring(ui, &p, 128.0, 7.0, frac, p.accent2, Some((&format!("{}/{}", h.ok, h.total), crate::i18n::t("целей"))), None);
-                                ui.add_space(8.0);
+                                ring(ui, &p, 112.0, 6.0, frac, p.accent2, Some((&format!("{}/{}", h.ok, h.total), crate::i18n::t("целей"))), None);
+                                ui.add_space(6.0);
                                 bold(ui, crate::i18n::t("Последняя диагностика доступности"), 16.5, p.text);
                                 ui.add_space(2.0);
                                 dim_label(
@@ -2201,8 +2421,8 @@ impl App {
                                     p.muted,
                                 );
                             } else {
-                                ring(ui, &p, 128.0, 7.0, 0.0, p.accent2, Some(("—", crate::i18n::t("нет данных"))), None);
-                                ui.add_space(8.0);
+                                ring(ui, &p, 112.0, 6.0, 0.0, p.accent2, Some(("—", crate::i18n::t("нет данных"))), None);
+                                ui.add_space(6.0);
                                 bold(ui, crate::i18n::t("Проверка ещё не запускалась"), 16.5, p.text);
                                 ui.add_space(2.0);
                                 dim_label(
@@ -2218,15 +2438,16 @@ impl App {
                             }
                         }
                     }
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
                     if btn(ui, &p, if busy { crate::i18n::t("Проверяем…") } else { crate::i18n::t("Проверить всё") }, true, false, !busy) {
                         self.backend.run_check();
                     }
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
                 });
             });
         }, |ui| {
             card(ui, &p, pad, |ui| {
+                ui.set_min_height(236.0);
                 card_head(ui, &p, crate::i18n::t("Система"), None);
                 let rows: Vec<(bool, bool, String, String)> = if let Some(rep) = &report {
                     rep.checks.iter().map(|c| (c.ok, c.warn, c.title.clone(), c.value.clone())).collect()
@@ -2315,8 +2536,11 @@ impl App {
                             sb(ui, crate::i18n::t("текущая"), 12.5, p.text);
                         }
                         dim_label(ui, rep.when.clone(), 12.0, p.muted);
-                        sb(ui, format!("{}/{}", ok, total), 12.5, if all_ok { p.green_txt } else { p.warn });
-                        dim_label(ui, &crate::i18n::fmt_t("среднее {} мс", &[format!("{}", avg)]), 12.0, p.muted);
+                        ui.allocate_ui_with_layout(Vec2::new(48.0, 18.0), Layout::right_to_left(Align::Center), |ui| {
+                            num_sb(ui, format!("{}/{}", ok, total), 12.5, if all_ok { p.green_txt } else { p.warn });
+                        });
+                        dim_label(ui, crate::i18n::t("среднее"), 12.0, p.muted);
+                        num(ui, &crate::i18n::fmt_t("{} мс", &[format!("{}", avg)]), 12.0, ping_color(&p, avg));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             dim_label(
                                 ui,
@@ -2332,7 +2556,23 @@ impl App {
 
         ui.add_space(14.0);
         card(ui, &p, pad, |ui| {
-            card_head(ui, &p, crate::i18n::t("Журнал проверки"), Some("prosvet check --all"));
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(
+                    RichText::new(crate::i18n::t("Журнал проверки").to_uppercase())
+                        .font(FontId::new(11.0, fam_bold()))
+                        .color(p.muted),
+                ));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let labels = [crate::i18n::t("Компактный вид"), crate::i18n::t("Сырой лог")];
+                    let sel = if self.ui_state.check_compact { 0 } else { 1 };
+                    if let Some(i) = segmented(ui, &p, &labels, sel, 70.0) {
+                        self.ui_state.check_compact = i == 0;
+                    }
+                    ui.add_space(8.0);
+                    dim_label(ui, "prosvet check --all", 12.0, p.dim);
+                });
+            });
+            ui.add_space(4.0);
             egui::Frame::none()
                 .fill(p.log_bg)
                 .stroke(Stroke::new(1.0_f32, p.stroke))
@@ -2342,37 +2582,90 @@ impl App {
                     ui.set_width(ui.available_width());
                     match &report {
                         Some(rep) => {
-                            for line in &rep.log {
-                                let col = match (line.level, p.light) {
-                                    (0, true) => Color32::from_rgb(0x64, 0x74, 0x8b),
-                                    (0, false) => Color32::from_rgb(0x7a, 0x85, 0x9c),
-                                    (1, true) => Color32::from_rgb(0x0f, 0x9d, 0x6b),
-                                    (1, false) => Color32::from_rgb(0x63, 0xe2, 0xa8),
-                                    (2, true) => Color32::from_rgb(0x1e, 0x29, 0x3b),
-                                    (2, false) => Color32::from_rgb(0xe3, 0xe8, 0xf5),
-                                    (_, true) => Color32::from_rgb(0xd1, 0x43, 0x43),
-                                    (_, false) => Color32::from_rgb(0xff, 0x8a, 0x8a),
-                                };
+                            if self.ui_state.check_compact {
+                                // Компактная таблица: статус, сервис, домен и задержка по колонкам.
+                                let (w_st, w_name, w_ms) = (52.0_f32, 136.0_f32, 92.0_f32);
+                                let host_w = (ui.available_width() - w_st - w_name - w_ms - 24.0).max(120.0);
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    ui.add(egui::Label::new(
-                                        RichText::new(&line.time)
-                                            .font(FontId::new(11.5, FontFamily::Monospace))
-                                            .color(if p.light {
-                                                Color32::from_rgb(0x8a, 0x97, 0xaa)
-                                            } else {
-                                                Color32::from_rgb(0x56, 0x60, 0x78)
-                                            }),
-                                    ));
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&line.text)
-                                                .font(FontId::new(11.5, FontFamily::Monospace))
-                                                .color(col),
-                                        )
-                                        .wrap(),
-                                    );
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    for (label, w, right) in [
+                                        (crate::i18n::t("СТАТУС"), w_st, false),
+                                        (crate::i18n::t("СЕРВИС"), w_name, false),
+                                        (crate::i18n::t("ДОМЕН"), host_w, false),
+                                        (crate::i18n::t("ЗАДЕРЖКА"), w_ms, true),
+                                    ] {
+                                        let layout = if right { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
+                                        fixed_cell(ui, w, 16.0, layout, |ui| {
+                                            ui.add(egui::Label::new(RichText::new(label).font(FontId::new(10.5, fam_bold())).color(p.dim)));
+                                        });
+                                    }
                                 });
+                                ui.add_space(2.0);
+                                hline(ui, &p);
+                                ui.add_space(3.0);
+                                for r in &rep.results {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        fixed_cell(ui, w_st, 20.0, Layout::left_to_right(Align::Center), |ui| {
+                                            ui.add(egui::Label::new(
+                                                RichText::new(if r.ok { "[ok]" } else { "[!!]" })
+                                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                                    .color(if r.ok { p.green_txt } else { p.bad }),
+                                            ));
+                                        });
+                                        fixed_cell(ui, w_name, 20.0, Layout::left_to_right(Align::Center), |ui| {
+                                            ui.add(egui::Label::new(RichText::new(r.name.clone()).size(12.5).color(p.text)).truncate());
+                                        });
+                                        fixed_cell(ui, host_w, 20.0, Layout::left_to_right(Align::Center), |ui| {
+                                            let resp = ui.add(egui::Label::new(RichText::new(r.host.clone()).size(12.0).color(p.muted)).truncate());
+                                            if !r.ok && !r.error.is_empty() {
+                                                resp.on_hover_text(r.error.clone());
+                                            }
+                                        });
+                                        fixed_cell(ui, w_ms, 20.0, Layout::right_to_left(Align::Center), |ui| {
+                                            if r.via_proxy && r.ok {
+                                                dim_label(ui, crate::i18n::t("через прокси"), 12.0, p.green_txt);
+                                            } else if r.ok {
+                                                num_sb(ui, &crate::i18n::fmt_t("{} мс", &[format!("{}", r.ms)]), 12.0, ping_color(&p, r.ms));
+                                            } else {
+                                                dim_label(ui, crate::i18n::t("ошибка"), 12.0, p.bad);
+                                            }
+                                        });
+                                    });
+                                }
+                            } else {
+                                for line in &rep.log {
+                                    let col = match (line.level, p.light) {
+                                        (0, true) => Color32::from_rgb(0x64, 0x74, 0x8b),
+                                        (0, false) => Color32::from_rgb(0x7a, 0x85, 0x9c),
+                                        (1, true) => Color32::from_rgb(0x0f, 0x9d, 0x6b),
+                                        (1, false) => Color32::from_rgb(0x63, 0xe2, 0xa8),
+                                        (2, true) => Color32::from_rgb(0x1e, 0x29, 0x3b),
+                                        (2, false) => Color32::from_rgb(0xe3, 0xe8, 0xf5),
+                                        (_, true) => Color32::from_rgb(0xd1, 0x43, 0x43),
+                                        (_, false) => Color32::from_rgb(0xff, 0x8a, 0x8a),
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        ui.add(egui::Label::new(
+                                            RichText::new(&line.time)
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(if p.light {
+                                                    Color32::from_rgb(0x8a, 0x97, 0xaa)
+                                                } else {
+                                                    Color32::from_rgb(0x56, 0x60, 0x78)
+                                                }),
+                                        ));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&line.text)
+                                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                                    .color(col),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                }
                             }
                         }
                         None => {
@@ -2432,7 +2725,7 @@ impl App {
                             format!("{}", st.conflicts),
                         ],
                     );
-                    ui.add(egui::Label::new(RichText::new(summary).font(FontId::new(14.0, fam_sb())).color(p.text)).wrap());
+                    num_sb(ui, summary, 13.5, p.text);
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let busy = snap.lists_updating;
@@ -2445,16 +2738,12 @@ impl App {
                 });
             });
             if let Some(msg) = &snap.lists_message {
-                ui.add_space(4.0);
+                // Успешное «Обновлено: …» дублирует сводку выше — показываем только ошибки.
                 let err = msg.starts_with(crate::i18n::t("Ошибка")) || msg.starts_with("Error");
-                ui.horizontal(|ui| {
-                    dim_label(ui, msg.clone(), 12.0, if err { p.warn } else { p.green_txt });
-                    if !err {
-                        if btn(ui, &p, crate::i18n::t("Показать обновлённые файлы"), false, true, true) {
-                            let _ = std::process::Command::new("explorer").arg(self.backend.paths.lists()).spawn();
-                        }
-                    }
-                });
+                if err {
+                    ui.add_space(4.0);
+                    dim_label(ui, msg.clone(), 12.0, p.warn);
+                }
             }
         });
         ui.add_space(14.0);
@@ -2466,19 +2755,19 @@ impl App {
                     .find(|(n, _)| *n == f.file)
                     .map(|(_, d)| *d)
                     .unwrap_or("");
-                let badge: String = match f.file.as_str() {
-                    "list-general.txt" => "LG".into(),
-                    "list-google.txt" => "GG".into(),
-                    "list-extra.txt" => "RF".into(),
-                    "list-exclude.txt" => "EX".into(),
-                    "ipset-all.txt" => "IP".into(),
-                    _ => "IX".into(),
-                };
+                let icon = list_file_icon(&f.file);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
                     ui.painter().rect_filled(r, Rounding::same(10.0_f32), p.w05);
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, FontId::new(11.0, fam_bold()), p.link);
+                    ui.painter().rect_stroke(r, Rounding::same(10.0_f32), Stroke::new(1.0_f32, p.stroke));
+                    draw_icon(
+                        ui.painter(),
+                        egui::Rect::from_center_size(r.center(), Vec2::splat(18.0)),
+                        icon,
+                        p.muted,
+                        1.7,
+                    );
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         sb(ui, f.file.clone(), 13.0, p.text);
@@ -2493,7 +2782,7 @@ impl App {
                             parts.push(crate::i18n::fmt_t("{} доменов", &[format!("{}", f.domains)]));
                         }
                         parts.push(util::human_bytes(f.bytes));
-                        sb(ui, parts.join(" · "), 12.0, p.text);
+                        num_sb(ui, parts.join(" · "), 12.0, p.text);
                     });
                 });
                 ui.add_space(2.0);
@@ -2526,7 +2815,7 @@ impl App {
                         self.modal = Some(Modal::AddDomain);
                     }
                     ui.add_space(4.0);
-                    sb(ui, crate::i18n::fmt_t("{} доменов", &[format!("{}", user_lines)]), 12.0, p.text);
+                    num_sb(ui, &crate::i18n::fmt_t("{} доменов", &[format!("{}", user_lines)]), 12.0, p.text);
                 });
             });
         });
@@ -2575,6 +2864,38 @@ impl App {
         let diag_busy = self.snap.diag_busy;
         let diag_result = self.snap.diag_result.clone();
         let mut open = self.ui_state.settings_open;
+        let on_off = |b: bool| {
+            if b {
+                crate::i18n::t("включён").to_string()
+            } else {
+                crate::i18n::t("выключен").to_string()
+            }
+        };
+        let theme_preview = match cfg.theme.as_str() {
+            "light" => crate::i18n::t("Светлая"),
+            "system" => crate::i18n::t("Системная"),
+            _ => crate::i18n::t("Тёмная"),
+        };
+        let basic_preview = crate::i18n::fmt_t(
+            "{} · автозапуск {} · масштаб {}%",
+            &[theme_preview.to_string(), on_off(cfg.autostart), cfg.ui_scale.to_string()],
+        );
+        let network_preview = crate::i18n::fmt_t(
+            "hosts {} · DoH {} · DNS-прокси {}",
+            &[
+                on_off(crate::lists::hosts_applied()),
+                on_off(cfg.doh_enabled),
+                on_off(cfg.doh_proxy),
+            ],
+        );
+        let games_preview = crate::i18n::fmt_t(
+            "{} · {} · WARP {}",
+            &[cfg.engine_mode.clone(), cfg.strategy.clone(), on_off(cfg.apex_warp)],
+        );
+        let update_preview = crate::i18n::fmt_t(
+            "v{} · автообновление GitHub",
+            &[crate::VERSION.to_string()],
+        );
 
         // ---- 1. Базовое: автозапуск, трей, тема, масштаб, язык, автопилот
         accordion_card(
@@ -2582,7 +2903,7 @@ impl App {
             &p,
             pad,
             crate::i18n::t("Базовое"),
-            Some(crate::i18n::t("автозапуск · трей · тема")),
+            Some(&basic_preview),
             &mut open[0],
             |ui| {
                 let mut v = cfg.autostart;
@@ -2746,7 +3067,7 @@ impl App {
             &p,
             pad,
             crate::i18n::t("Сеть"),
-            Some(crate::i18n::t("DNS · DoH · hosts")),
+            Some(&network_preview),
             &mut open[1],
             |ui| {
                 let hosts_on = crate::lists::hosts_applied();
@@ -2913,7 +3234,7 @@ impl App {
             &p,
             pad,
             crate::i18n::t("Игры и WARP"),
-            Some(crate::i18n::t("движок · Apex · WARP")),
+            Some(&games_preview),
             &mut open[2],
             |ui| {
                 let mut ap = cfg.auto_pause;
@@ -3001,7 +3322,7 @@ impl App {
             &p,
             pad,
             crate::i18n::t("Обновление и диагностика"),
-            Some(&format!("v{}", crate::VERSION)),
+            Some(&update_preview),
             &mut open[3],
             |ui| {
                 ui.horizontal(|ui| {
