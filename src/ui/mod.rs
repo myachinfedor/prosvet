@@ -164,6 +164,8 @@ pub struct App {
     /// Фирменный знак (icon-64.png) для бейджа в сайдбаре — как иконка приложения.
     brand_tex: Option<egui::TextureHandle>,
     mica_dark: Option<bool>,
+    /// Mica реально применена (Win11); иначе палитра остаётся непрозрачной.
+    mica_ok: bool,
     lang_used: String,
     tray_retry_at: Option<Instant>,
     /// Фоновое скачивание обновления: (скачано?, версия, сообщение) или ошибка.
@@ -327,6 +329,7 @@ impl App {
                     })
             },
             mica_dark: None,
+            mica_ok: false,
             lang_used,
             tray_retry_at: None,
             update_rx: None,
@@ -1144,6 +1147,15 @@ fn nav_item(ui: &mut Ui, p: &Palette, active: bool, icon: IconKind, label: &str,
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.cfg.mica && self.mica_ok {
+            // Прозрачный фон окна — видна DWM Mica-подложка.
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            visuals.panel_fill.to_normalized_gamma_f32()
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.snap = self.backend.snapshot();
         self.cfg = self.backend.config();
@@ -1326,6 +1338,7 @@ impl eframe::App for App {
                 self.light = light;
                 self.p = Palette::for_mode(light);
                 self.p.apply(ctx);
+                self.p.set_mica_alpha(self.cfg.mica && self.mica_ok);
             }
         }
         if self.cfg.ui_scale != self.ui_scale_used {
@@ -1334,16 +1347,22 @@ impl eframe::App for App {
         }
         self.compact = self.cfg.compact;
 
-        // Mica (Windows 11; на Windows 10 apply_mica вернёт ошибку — игнорируем)
+        // Mica (Windows 11; на Windows 10 apply_mica вернёт ошибку — остаёмся
+        // с обычным непрозрачным фоном).
         let want_dark = !self.light;
         if self.cfg.mica {
             if self.mica_dark != Some(want_dark) {
-                let _ = window_vibrancy::apply_mica(frame, Some(want_dark));
+                self.mica_ok = window_vibrancy::apply_mica(frame, Some(want_dark)).is_ok();
                 self.mica_dark = Some(want_dark);
+                self.p.set_mica_alpha(self.mica_ok);
             }
         } else if self.mica_dark.is_some() {
             let _ = window_vibrancy::clear_mica(frame);
             self.mica_dark = None;
+            if self.mica_ok {
+                self.mica_ok = false;
+                self.p = Palette::for_mode(self.light);
+            }
         }
 
         if self.toast.as_ref().map(|(_, t)| t.elapsed() > Duration::from_secs(5)).unwrap_or(false) {

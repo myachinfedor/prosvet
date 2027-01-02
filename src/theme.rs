@@ -144,6 +144,24 @@ pub fn light() -> Palette {
 }
 
 impl Palette {
+    /// Полупрозрачные фоны панелей для Mica (DWM-подложка видна сквозь окно).
+    pub fn set_mica_alpha(&mut self, on: bool) {
+        let f = |c: Color32, a: u8| -> Color32 {
+            if on {
+                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+            } else {
+                Color32::from_rgb(c.r(), c.g(), c.b())
+            }
+        };
+        self.bg = f(self.bg, 175);
+        self.side = f(self.side, 195);
+        self.card = f(self.card, 220);
+        self.card2 = f(self.card2, 210);
+        self.hero = f(self.hero, 220);
+        self.input_bg = f(self.input_bg, 215);
+        self.log_bg = f(self.log_bg, 220);
+    }
+
     pub fn for_mode(is_light: bool) -> Palette {
         if is_light {
             light()

@@ -568,7 +568,7 @@ fn probe_cf_host(host: String) -> (bool, bool) {
     let mut tls_ok = false;
     for ip in addrs.iter().take(2) {
         if let IpAddr::V4(v4) = ip {
-            if crate::doh::tls_reachable(&host, *v4, 1000) {
+            if crate::doh::tls_verified_reachable(&host, *v4, 1500) {
                 tls_ok = true;
                 break;
             }

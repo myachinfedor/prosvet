@@ -1,8 +1,8 @@
 {
-    "version":  "1.2.2",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.2/Prosvet.exe",
-    "sha256":  "6da51449ee3e59ddc09f492fafea5faa0d17f266324a5cacdfd65f7195214caa",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.2/Prosvet-cli.exe",
-    "sha256_cli":  "be552f222299141fc15b748991e5ece81c2f71c914c5295d529418a1ea715123",
-    "notes":  "Prosvet 1.2.2: hosts byte-safe, diagnostics masking, TG worker fallback/reprobe/restart, tcp_ts_up, single-instance window show, VERSION from Cargo"
+    "version":  "1.2.3",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.3/Prosvet.exe",
+    "sha256":  "08b5b71e8bf20ae15f70bb238f1cdc7575a8f8084bc7874e31ad5af1e96fa353",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.3/Prosvet-cli.exe",
+    "sha256_cli":  "a9bff8986cd27f74b59f47f7f39138eb23b895e251ce6b390065cd3fce39c154",
+    "notes":  "Prosvet 1.2.3: working Mica, hostfakesplit fooling (md5/seq/ack), TLS cert check for TG transport probe, i18n kinds"
 }

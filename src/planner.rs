@@ -1019,6 +1019,9 @@ fn exec_actions(
                     mid,
                     *repeats,
                     &fo,
+                    fooling.md5,
+                    fooling.tcp_seq,
+                    fooling.tcp_ack,
                     &mut rng,
                 );
                 if fooling.ts_up {
@@ -1828,6 +1831,9 @@ fn build_youtube(
         midhost,
         4,
         &fo,
+        false,
+        0,
+        0,
         &mut rng,
     );
     if pkts.len() < 2 {
@@ -1872,7 +1878,18 @@ fn build_domain_tls_http(
         };
     }
     let mut rng = Rng::new(flow_seed(opts, key, now_ms));
-    let hf = hostfakesplit_packets(pkt, (a, b), "mail.ru", None, opts.http_repeats, &fo, &mut rng);
+    let hf = hostfakesplit_packets(
+        pkt,
+        (a, b),
+        "mail.ru",
+        None,
+        opts.http_repeats,
+        &fo,
+        false,
+        0,
+        0,
+        &mut rng,
+    );
     if hf.is_empty() {
         return if out.is_empty() {
             None

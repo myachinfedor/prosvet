@@ -2,11 +2,11 @@
 ; Build (on a machine with Inno Setup 6+):
 ;   iscc.exe installer\Prosvet.iss
 ; Signing (optional, with a code-signing cert):
-;   signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist\Prosvet\Prosvet.exe dist\Prosvet\Prosvet-cli.exe dist\Prosvet-Setup-1.2.2.exe
+;   signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist\Prosvet\Prosvet.exe dist\Prosvet\Prosvet-cli.exe dist\Prosvet-Setup-1.2.3.exe
 ; Requires ..\dist\Prosvet\{Prosvet.exe,Prosvet-cli.exe,runtime\...} relative to this script.
 
 #define MyAppName "Prosvet"
-#define MyAppVersion "1.2.2"
+#define MyAppVersion "1.2.3"
 #define MyAppPublisher "Prosvet"
 #define MyAppExeName "Prosvet.exe"
 

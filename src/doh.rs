@@ -282,6 +282,24 @@ fn tls_probe_config() -> &'static Arc<rustls::ClientConfig> {
 /// указанным SNI. Одного TCP-connect недостаточно: часть заблокированных IP
 /// (например, 31.13.82.36) принимает SYN, но режет ClientHello — браузер потом
 /// висит до таймаута. Рабочие edge-IP Meta проходят рукопожатие за ~0.2–0.8 с.
+/// TLS-проверка с валидацией сертификата (системные корни, native-tls) —
+/// используется для проб Cloudflare/Telegram, чтобы MITM-сертификат не считался
+/// рабочим транспортом.
+pub fn tls_verified_reachable(host: &str, ip: Ipv4Addr, timeout_ms: u64) -> bool {
+    let timeout = Duration::from_millis(timeout_ms.max(150));
+    let addr = SocketAddr::new(IpAddr::V4(ip), 443);
+    let Ok(stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let host = host.trim().trim_end_matches('.');
+    let Ok(connector) = native_tls::TlsConnector::builder().build() else {
+        return false;
+    };
+    connector.connect(host, stream).is_ok()
+}
+
 pub fn tls_reachable(host: &str, ip: Ipv4Addr, timeout_ms: u64) -> bool {
     let timeout = Duration::from_millis(timeout_ms.max(150));
     let deadline = Instant::now() + timeout;

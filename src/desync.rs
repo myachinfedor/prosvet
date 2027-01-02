@@ -849,6 +849,7 @@ pub fn ipv4_tcp_multisplit(
 /// fake_host × repeats, after_host. Фейки получают полный fooling, настоящие
 /// части — только ip_id_zero (для IPv6 шаг пропускается). Поддерживает IPv4/IPv6.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn hostfakesplit_packets(
     pkt: &[u8],
     host_in_payload: (usize, usize),
@@ -856,6 +857,9 @@ pub fn hostfakesplit_packets(
     midhost: Option<usize>,
     repeats: usize,
     fake_fooling: &FoolingOpts,
+    md5: bool,
+    seq_delta: i32,
+    ack_delta: i32,
     rng: &mut crate::native::Rng,
 ) -> Vec<Vec<u8>> {
     let Some(info) = ip_info(pkt) else { return Vec::new(); };
@@ -884,7 +888,15 @@ pub fn hostfakesplit_packets(
             p
         }
     };
-    let fake_apply = |p: Vec<u8>| fake_fooling.apply(&p);
+    let fake_apply = |mut p: Vec<u8>| -> Option<Vec<u8>> {
+        if md5 {
+            p = with_tcp_md5(&p)?;
+        }
+        if seq_delta != 0 || ack_delta != 0 {
+            p = with_tcp_seq_ack(&p, seq_delta, ack_delta)?;
+        }
+        Some(fake_fooling.apply(&p))
+    };
 
     let mut out: Vec<Vec<u8>> = Vec::new();
     // Реальные сегменты: (смещение в payload, данные, последний?)
@@ -926,9 +938,10 @@ pub fn hostfakesplit_packets(
     // 2) fake part 1
     if repeats > 0 {
         if let Some(f) = tcp_segment_with_seq(pkt, fake, a as i64, true) {
-            let f = fake_apply(f);
-            for _ in 0..repeats {
-                out.push(f.clone());
+            if let Some(f) = fake_apply(f) {
+                for _ in 0..repeats {
+                    out.push(f.clone());
+                }
             }
         }
     }
@@ -940,9 +953,10 @@ pub fn hostfakesplit_packets(
     // 4) fake part 2
     if repeats > 0 {
         if let Some(f) = tcp_segment_with_seq(pkt, fake, a as i64, true) {
-            let f = fake_apply(f);
-            for _ in 0..repeats {
-                out.push(f.clone());
+            if let Some(f) = fake_apply(f) {
+                for _ in 0..repeats {
+                    out.push(f.clone());
+                }
             }
         }
     }
@@ -1462,7 +1476,7 @@ mod tests_hostfakesplit {
         // hostfakesplit с фейками (Youtube-профиль) на IPv6
         let mut rng = crate::native::Rng::new(7);
         let fo = FoolingOpts { ttl: Some(5), tcp_ts_delta: None, ip_id_zero: true };
-        let out = hostfakesplit_packets(&pkt, (a, b), "www.google.com", Some(a + 3), 2, &fo, &mut rng);
+        let out = hostfakesplit_packets(&pkt, (a, b), "www.google.com", Some(a + 3), 2, &fo, false, 0, 0, &mut rng);
         let fake_count = out.iter().filter(|f| f[7] == 5).count();
         let real_count = out.iter().filter(|f| f[7] == 64).count();
         assert_eq!(fake_count, 4, "2×2 fake packets with low hop limit");

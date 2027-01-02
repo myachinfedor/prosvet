@@ -572,6 +572,21 @@ pub fn t(s: &'static str) -> &'static str {
         _ => s,
     }
 }
+/// Перевод известных динамических строк (не &'static str).
+pub fn t_dyn(s: &str) -> String {
+    if !is_english() {
+        return s.to_string();
+    }
+    match s {
+        "Лаунчер" => "Launcher",
+        "Игра" => "Game",
+        "Приложение" => "Application",
+        "Добавлено вручную" => "added manually",
+        _ => s,
+    }
+    .to_string()
+}
+
 pub fn fmt_t(template: &'static str, args: &[String]) -> String {
     let tr = if !is_english() {
         template

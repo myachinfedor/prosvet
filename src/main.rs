@@ -102,6 +102,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1320.0, 860.0])
         .with_min_inner_size([1040.0, 700.0])
+        .with_transparent(true)
         .with_title("Просвет");
     // Иконка окна / панели задач — фирменный знак «Просвет» (градиентный квадрат с молнией),
     // а не стандартная «e» от egui.

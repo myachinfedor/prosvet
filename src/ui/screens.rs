@@ -1587,9 +1587,9 @@ impl App {
                                         ui.add(egui::Label::new(RichText::new(first.exe.clone()).size(12.0).color(p.muted)));
                                         dim_label(ui, "·", 12.0, p.dim);
                                         num(ui, format!("pid {}", first.pid), 12.0, p.muted);
-                                        dim_label(ui, &format!("· {}", first.kind), 12.0, p.muted);
+                                        dim_label(ui, &format!("· {}", crate::i18n::t_dyn(&first.kind)), 12.0, p.muted);
                                     });
-                                    line.response.on_hover_text(format!("{} · pid {} · {}", first.exe, first.pid, first.kind));
+                                    line.response.on_hover_text(format!("{} · pid {} · {}", first.exe, first.pid, crate::i18n::t_dyn(&first.kind)));
                                 } else {
                                     let exes_list: Vec<String> = hits.iter().map(|h| h.exe.clone()).collect();
                                     let short = util::truncate_chars(&exes_list.join(", "), 58);
@@ -1615,7 +1615,7 @@ impl App {
                                     ui.add(egui::Label::new(RichText::new(h.exe.clone()).size(12.0).color(p.muted)));
                                     dim_label(ui, "·", 12.0, p.dim);
                                     num(ui, format!("pid {}", h.pid), 12.0, p.dim);
-                                    dim_label(ui, &format!("· {}", h.kind), 12.0, p.dim);
+                                    dim_label(ui, &format!("· {}", crate::i18n::t_dyn(&h.kind)), 12.0, p.dim);
                                 });
                             }
                         }
@@ -1675,7 +1675,7 @@ impl App {
                         ui.painter().rect_filled(r, Rounding::same(8.0_f32), p.w06);
                         draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(14.0)), if app.pause { IconKind::Gamepad } else { IconKind::Layers }, p.muted, 1.7);
                         sb(ui, app.title, 12.5, p.text);
-                        dim_label(ui, app.kind, 11.5, p.dim);
+                        dim_label(ui, crate::i18n::t(app.kind), 11.5, p.dim);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             dim_label(ui, if app.pause { crate::i18n::t("игра · пауза при запуске") } else { crate::i18n::t("лаунчер · защищён") }, 11.5, p.dim);
                         });
