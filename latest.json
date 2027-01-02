@@ -1,8 +1,8 @@
 {
-    "version":  "Flow",
-    "url":  "by/Prosvet.exe",
+    "version":  "1.2.6",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.6/Prosvet.exe",
     "sha256":  "349c6204af000c4ed434e07404f7575e16d8845005a5254d1697761a4d607497",
-    "url_cli":  "by/Prosvet-cli.exe",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.6/Prosvet-cli.exe",
     "sha256_cli":  "0af77dae60a8f514c1a24d3c1bb11442cc6c8cc5a2a52db73df1015bb2cab0af",
-    "notes":  "Prosvet 1.2.6: added developer credit line Developed"
+    "notes":  "Prosvet 1.2.6: added Flow Labs Company developer credit line in About section"
 }
