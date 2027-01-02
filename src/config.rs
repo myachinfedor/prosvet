@@ -55,6 +55,8 @@ pub struct Config {
     /// "dark" | "light" | "system"
     pub theme: String,
     pub compact: bool,
+    /// Масштаб интерфейса, %: 100 | 125 | 150
+    pub ui_scale: u32,
     /// Mica-фон окна (Windows 11; на Windows 10 игнорируется)
     pub mica: bool,
     /// Закрытие окна (X) сворачивает приложение в трей, не выключая обход
@@ -109,6 +111,7 @@ impl Default for Config {
             lang: "ru".into(),
             theme: "dark".into(),
             compact: false,
+            ui_scale: 100,
             mica: true,
             close_to_tray: true,
             apex_warp: true,
@@ -301,6 +304,8 @@ mod tests {
         assert!(c.tg_proxy_default_domains);
         assert!(c.tg_proxy_h2);
         assert!(c.tg_proxy_cf_plain);
+        assert!(c.tg_proxy_auto_transport);
+        assert_eq!(c.ui_scale, 100);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,8 +1,8 @@
 {
-    "version":  "1.0.14",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.14/Prosvet.exe",
-    "sha256":  "60f6b89e63aa9fc8580a32aa06c8a65789a04ff877a5e70d4b6a5f115c179dfa",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.0.14/Prosvet-cli.exe",
-    "sha256_cli":  "69836e281c42fe4c5d8f3c3bc448a94eb8daa3810a81d0895514b79c5d3351f9",
-    "notes":  "Prosvet 1.0.14: automatic Telegram proxy transport selection (TLS/plain WebSocket probe + fallback)"
+    "version":  "1.1.0",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.0/Prosvet.exe",
+    "sha256":  "817f6f336eec46a328f97562cbac8f02fc2a067af1b0525375bf020cc705a1c9",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.1.0/Prosvet-cli.exe",
+    "sha256_cli":  "8bd1386900b7e36fe0e57f2de3823d6cec5f0e90d2ca58baa8313b68c7a9a5ed",
+    "notes":  "Prosvet 1.1.0: UI redesign (latest check, grouped activity, accordions, check history, proxy summary, search, accessibility, UI scale, saved UI state)"
 }

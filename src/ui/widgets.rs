@@ -31,7 +31,8 @@ pub fn bold(ui: &mut Ui, s: impl Into<String>, size: f32, color: Color32) -> Res
 }
 
 pub fn dim_label(ui: &mut Ui, s: impl Into<String>, size: f32, color: Color32) {
-    ui.add(egui::Label::new(egui::RichText::new(s.into()).size(size).color(color)));
+    // Второстепенные подписи не мельче 12 px — читаемость важнее плотности.
+    ui.add(egui::Label::new(egui::RichText::new(s.into()).size(size.max(12.0)).color(color)));
 }
 
 pub fn card(ui: &mut Ui, p: &Palette, pad: f32, add: impl FnOnce(&mut Ui)) {
@@ -112,6 +113,21 @@ pub fn switch(ui: &mut Ui, p: &Palette, value: &mut bool) -> bool {
         (rect.left() + 12.0, Color32::from_rgb(0xc7, 0xcd, 0xe0))
     };
     painter.circle_filled(Pos2::new(kx, rect.center().y), 9.0, kc);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.5),
+            Rounding::same(14.0_f32),
+            Stroke::new(1.5_f32, p.accent),
+        );
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            true,
+            on,
+            crate::i18n::t("Переключатель"),
+        )
+    });
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -165,6 +181,14 @@ pub fn btn_sized(
         painter.rect_stroke(rect, Rounding::same(10.0_f32), Stroke::new(1.0_f32, stroke));
     }
     painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::new(font_size, fam_sb()), fg);
+    if resp.has_focus() && enabled {
+        ui.painter().rect_stroke(
+            rect.expand(2.5),
+            Rounding::same(12.0_f32),
+            Stroke::new(1.5_f32, p.accent),
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -202,6 +226,12 @@ pub fn segmented(ui: &mut Ui, p: &Palette, options: &[&str], selected: usize, mi
             FontId::new(font_size, fam_sb()),
             if sel { p.strong } else { p.muted },
         );
+        if resp.has_focus() {
+            painter.rect_stroke(r, Rounding::same(8.0_f32), Stroke::new(1.5_f32, p.accent));
+        }
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, sel, *o)
+        });
         if resp.clicked() {
             clicked = Some(i);
         }
@@ -222,6 +252,21 @@ pub fn icon_btn(ui: &mut Ui, p: &Palette, kind: IconKind, size: f32) -> Response
     painter.rect_stroke(rect, Rounding::same(10.0_f32), Stroke::new(1.0_f32, p.stroke));
     let inner = Rect::from_center_size(rect.center(), Vec2::splat(size * 0.46));
     draw_icon(painter, inner, kind, if resp.hovered() { p.text } else { p.muted }, 1.8);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            Rounding::same(12.0_f32),
+            Stroke::new(1.5_f32, p.accent),
+        );
+    }
+    let label = match kind {
+        IconKind::Sun | IconKind::Moon => crate::i18n::t("Переключить тему"),
+        IconKind::XMark => crate::i18n::t("Закрыть"),
+        IconKind::Search => crate::i18n::t("Поиск"),
+        IconKind::Sliders => crate::i18n::t("Настройки"),
+        _ => crate::i18n::t("Кнопка"),
+    };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

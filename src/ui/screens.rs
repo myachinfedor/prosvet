@@ -192,6 +192,136 @@ fn setting_row(
     hline(ui, p);
 }
 
+/// Поле поиска с иконкой (как на вкладке «Сервисы»).
+fn search_field(ui: &mut Ui, p: &Palette, value: &mut String, hint: &str, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(11.0_f32), p.w04);
+    ui.painter().rect_stroke(rect, Rounding::same(11.0_f32), Stroke::new(1.0_f32, p.stroke));
+    draw_icon(
+        ui.painter(),
+        egui::Rect::from_center_size(egui::pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(15.0)),
+        IconKind::Search,
+        p.dim,
+        2.0,
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 38.0, rect.top() + 5.0),
+                egui::pos2(rect.right() - 10.0, rect.bottom() - 5.0),
+            ))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child.add(
+        egui::TextEdit::singleline(value)
+            .hint_text(RichText::new(hint).color(p.dim))
+            .frame(false)
+            .desired_width((width - 50.0).max(40.0))
+            .text_color(p.text)
+            .font(FontId::new(13.0, FontFamily::Proportional)),
+    );
+}
+
+/// Заголовок аккордеона: стрелка, название, необязательный тег справа.
+/// Возвращает true, если состояние изменилось.
+fn accordion_header(ui: &mut Ui, p: &Palette, title: &str, tag: Option<&str>, open: &mut bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+    let painter = ui.painter();
+    // Треугольник рисуем фигурой: символы ▾/▸ есть не во всех шрифтах.
+    let cx = rect.left() + 8.0;
+    let cy = rect.center().y;
+    let tri = if *open {
+        vec![
+            egui::pos2(cx - 4.5, cy - 2.5),
+            egui::pos2(cx + 4.5, cy - 2.5),
+            egui::pos2(cx, cy + 3.0),
+        ]
+    } else {
+        vec![
+            egui::pos2(cx - 2.5, cy - 4.5),
+            egui::pos2(cx + 3.0, cy),
+            egui::pos2(cx - 2.5, cy + 4.5),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(tri, p.muted, Stroke::NONE));
+    painter.text(
+        egui::pos2(rect.left() + 22.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::new(14.0, fam_sb()),
+        p.text,
+    );
+    if let Some(t) = tag {
+        painter.text(
+            egui::pos2(rect.right() - 2.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            t,
+            FontId::new(12.0, fam_sb()),
+            p.muted,
+        );
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(8.0_f32),
+            Stroke::new(1.5_f32, p.accent),
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        *open = !*open;
+        return true;
+    }
+    false
+}
+
+/// Карточка-аккордеон: заголовок всегда виден, содержимое — только в раскрытом виде.
+fn accordion_card(
+    ui: &mut Ui,
+    p: &Palette,
+    pad: f32,
+    title: &str,
+    tag: Option<&str>,
+    open: &mut bool,
+    add: impl FnOnce(&mut Ui),
+) {
+    card(ui, p, pad, |ui| {
+        accordion_header(ui, p, title, tag, open);
+        if *open {
+            ui.add_space(4.0);
+            add(ui);
+        }
+    });
+}
+
+/// Понятная причина ошибки Telegram-прокси вместо сырого текста из лога.
+fn friendly_tg_error(err: &str) -> String {
+    let low = err.to_ascii_lowercase();
+    if low.contains("timed out") || low.contains("timeout") || low.contains("таймаут") {
+        crate::i18n::t(
+            "Не удалось подключиться к Cloudflare: сеть не отвечает. Проверьте интернет или нажмите «Повторить подбор».",
+        )
+        .to_string()
+    } else if low.contains("address already in use") || low.contains("10048") {
+        crate::i18n::t(
+            "Нужный порт уже занят другим приложением. Закройте лишнюю программу или укажите другой порт.",
+        )
+        .to_string()
+    } else if low.contains("dns") || low.contains("lookup") || low.contains("resolve") {
+        crate::i18n::t(
+            "Не удалось найти домены Cloudflare (проверьте DNS или включите DoH).",
+        )
+        .to_string()
+    } else if low.contains("refused") || low.contains("10061") {
+        crate::i18n::t("Cloudflare отклонил подключение. Попробуйте «Повторить подбор».").to_string()
+    } else {
+        util::truncate_chars(err, 140)
+    }
+}
+
 impl App {
     pub fn screen(&mut self, ui: &mut Ui, pad: f32) {
         if self.snap.legacy_zapret && self.tab == Tab::Dashboard {
@@ -242,8 +372,8 @@ impl App {
         row2(ui, &p, 0.60, 14.0, |ui| {
             card_fill(ui, &p, pad + 2.0, if active { p.hero } else { p.hero_off }, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 20.0;
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(92.0), Sense::click());
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(66.0), Sense::click());
                     let painter = ui.painter();
                     power_orb(painter, rect.center(), active, resp.hovered(), &p);
                     if resp.hovered() {
@@ -253,13 +383,13 @@ impl App {
                         power_clicked = true;
                     }
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         let (eyebrow, ecolor, title, sub, sub_color) = match &snap.status {
-                            Status::Running { pid, strategy } => (
+                            Status::Running { strategy, .. } => (
                                 crate::i18n::t("ЗАЩИТА АКТИВНА"),
                                 p.accent2,
                                 crate::i18n::t("Обход включён"),
-                                crate::i18n::fmt_t("Стратегия {} · движок работает (pid {})", &[format!("{}", strategy), format!("{}", pid)]),
+                                crate::i18n::fmt_t("Стратегия {} · движок работает", &[format!("{}", strategy)]),
                                 p.muted,
                             ),
                             Status::PausedByShield { apps, .. } => (
@@ -293,26 +423,38 @@ impl App {
                             dot(ui, ecolor, 7.0);
                             sb(ui, eyebrow, 10.5, ecolor);
                         });
-                        ui.add_space(2.0);
-                        bold(ui, title, 26.0, p.text);
+                        bold(ui, title, 21.0, p.text);
                         ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(sub_color)).wrap());
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                            let mode = if cfg.engine_mode == "native" { "native" } else { "compat" };
+                            pill(ui, &p, mode, p.tint_a, p.blue_txt);
+                            let strat = match &snap.status {
+                                Status::Running { strategy, .. } => strategy.clone(),
+                                _ => cfg.strategy.clone(),
+                            };
+                            if !strat.is_empty() {
+                                pill(ui, &p, &strat, p.w05, p.text);
+                            }
+                            if let Status::Running { pid, .. } = &snap.status {
+                                pill(ui, &p, &crate::i18n::fmt_t("pid {}", &[format!("{}", pid)]), p.w05, p.muted);
+                            }
+                            if let Some(t) = snap.started_at {
+                                pill(ui, &p, &util::fmt_duration(t.elapsed()), p.w05, p.muted);
+                            }
+                        });
                     });
                 });
-                ui.add_space(14.0);
+                ui.add_space(8.0);
                 hline(ui, &p);
-                ui.add_space(10.0);
-                let stats: [(&str, String); 4] = [
-                    (
-                        crate::i18n::t("Время работы"),
-                        snap.started_at
-                            .map(|t| util::fmt_duration(t.elapsed()))
-                            .unwrap_or_else(|| "—".into()),
-                    ),
+                ui.add_space(6.0);
+                let stats: [(&str, String); 3] = [
                     (crate::i18n::t("Запусков обхода"), snap.runs.to_string()),
                     (crate::i18n::t("Пауз из-за игр"), snap.pauses.to_string()),
                     (crate::i18n::t("Приложений под защитой"), shield::protected_total(&cfg).to_string()),
                 ];
-                ui.columns(4, |cols| {
+                ui.columns(3, |cols| {
                     for (i, (label, value)) in stats.iter().enumerate() {
                         stat_block(&mut cols[i], &p, label, value);
                     }
@@ -320,9 +462,30 @@ impl App {
             });
         }, |ui| {
             card(ui, &p, pad, |ui| {
-                card_head(ui, &p, crate::i18n::t("Скорость доступа"), Some(crate::i18n::t("TLS-рукопожатие")));
+                card_head(ui, &p, crate::i18n::t("Последняя проверка"), Some(crate::i18n::t("TLS-рукопожатие")));
+                let busy = snap.busy.is_some();
                 match &snap.report {
                     Some(rep) if !rep.results.is_empty() => {
+                        let (ok, total, avg) = crate::backend::report_summary(rep);
+                        ui.horizontal(|ui| {
+                            bold(ui, format!("{}/{}", ok, total), 19.0, if ok == total { p.green_txt } else { p.warn });
+                            dim_label(
+                                ui,
+                                &crate::i18n::fmt_t("· {} мс · {}", &[format!("{}", avg), format!("{}", rep.when)]),
+                                12.0,
+                                p.muted,
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if btn(ui, &p, crate::i18n::t("Обновить"), false, true, !busy) {
+                                    self.backend.run_check();
+                                }
+                            });
+                        });
+                        if ok < total {
+                            let failed: Vec<String> = rep.results.iter().filter(|r| !r.ok).map(|r| r.name.clone()).collect();
+                            dim_label(ui, &crate::i18n::fmt_t("Недоступны: {}", &[failed.join(", ")]), 12.0, p.bad);
+                        }
+                        ui.add_space(2.0);
                         let mut shown = 0;
                         let via_proxy = rep.results.iter().find(|r| r.ok && r.via_proxy);
                         for r in rep.results.iter().filter(|r| r.ok && !r.via_proxy).take(4) {
@@ -359,15 +522,42 @@ impl App {
                         );
                     }
                     _ => {
-                        dim_label(
-                            ui,
-                            crate::i18n::t("Данных пока нет. Запустите проверку — здесь появятся задержки рукопожатия по сервисам."),
-                            12.0,
-                            p.muted,
-                        );
-                        ui.add_space(6.0);
-                        if btn(ui, &p, crate::i18n::t("Проверить всё"), false, true, snap.busy.is_none()) {
-                            self.backend.run_check();
+                        if let Some(h) = &snap.health {
+                            ui.horizontal(|ui| {
+                                bold(ui, format!("{}/{}", h.ok, h.total), 19.0, if h.total > 0 && h.ok == h.total { p.green_txt } else { p.warn });
+                                dim_label(
+                                    ui,
+                                    &crate::i18n::fmt_t("· {} мс · {}", &[format!("{}", h.avg_ms), format!("{}", h.when)]),
+                                    12.0,
+                                    p.muted,
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if btn(ui, &p, crate::i18n::t("Проверить всё"), false, true, !busy) {
+                                        self.backend.run_check();
+                                    }
+                                });
+                            });
+                            if !h.failed.is_empty() {
+                                dim_label(ui, &crate::i18n::fmt_t("Недоступны: {}", &[h.failed.join(", ")]), 12.0, p.bad);
+                            }
+                            ui.add_space(2.0);
+                            dim_label(
+                                ui,
+                                crate::i18n::t("Последняя диагностика доступности. Полная проверка сервисов покажет задержки по каждому."),
+                                12.0,
+                                p.muted,
+                            );
+                        } else {
+                            dim_label(
+                                ui,
+                                crate::i18n::t("Данных пока нет. Запустите проверку — здесь появятся задержки рукопожатия по сервисам."),
+                                12.0,
+                                p.muted,
+                            );
+                            ui.add_space(6.0);
+                            if btn(ui, &p, crate::i18n::t("Проверить всё"), false, true, snap.busy.is_none()) {
+                                self.backend.run_check();
+                            }
                         }
                     }
                 }
@@ -383,6 +573,53 @@ impl App {
             });
         });
 
+        // Уведомления об ошибках с действиями (DoH / WARP) — вместо только тостов/логов.
+        if let Some(err) = snap.doh_start_error.clone() {
+            ui.add_space(14.0);
+            card_fill(ui, &p, pad, p.tint_w, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    dot(ui, p.warn, 7.0);
+                    sb(ui, crate::i18n::t("DoH не применён при старте"), 13.5, p.warn);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if btn(ui, &p, crate::i18n::t("Скрыть"), false, true, true) {
+                            self.backend.set_doh_start_error(None);
+                        }
+                        if btn(
+                            ui,
+                            &p,
+                            if self.doh_retry_busy { crate::i18n::t("Применяю…") } else { crate::i18n::t("Повторить") },
+                            true,
+                            true,
+                            !self.doh_retry_busy,
+                        ) {
+                            self.retry_doh(ui.ctx());
+                        }
+                    });
+                });
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(p.muted)).wrap());
+            });
+        }
+        if let Some(err) = snap.warp_error.clone() {
+            ui.add_space(14.0);
+            card_fill(ui, &p, pad, p.tint_w, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    dot(ui, p.warn, 7.0);
+                    sb(ui, crate::i18n::t("Встроенный WARP недоступен — Apex идёт напрямую"), 13.5, p.warn);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if btn(ui, &p, crate::i18n::t("Пропустить"), false, true, true) {
+                            self.backend.dismiss_warp();
+                        }
+                        if btn(ui, &p, crate::i18n::t("Повторить подбор"), true, true, true) {
+                            self.backend.retry_warp();
+                        }
+                    });
+                });
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(p.muted)).wrap());
+            });
+        }
+
         ui.add_space(16.0);
         if section_head(ui, &p, crate::i18n::t("Сервисы"), Some(crate::i18n::t("Все сервисы →"))) {
             self.tab = Tab::Services;
@@ -393,12 +630,61 @@ impl App {
         ui.add_space(16.0);
         row2(ui, &p, 0.60, 14.0, |ui| {
             card(ui, &p, pad, |ui| {
-                card_head(ui, &p, crate::i18n::t("Активность"), Some(crate::i18n::t("журнал")));
-                if snap.events.is_empty() {
-                    dim_label(ui, crate::i18n::t("Событий пока нет. Включите обход или запустите проверку."), 12.5, p.muted);
+                ui.horizontal(|ui| {
+                    sb(ui, crate::i18n::t("Активность"), 15.0, p.text);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let labels = [crate::i18n::t("Всё"), crate::i18n::t("Ошибки"), crate::i18n::t("Важное")];
+                        let sel = (self.ui_state.activity_filter as usize).min(2);
+                        if let Some(i) = segmented(ui, &p, &labels, sel, 44.0) {
+                            self.ui_state.activity_filter = i as u8;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                let filter = self.ui_state.activity_filter;
+                let filtered: Vec<&crate::backend::Event> = snap
+                    .events
+                    .iter()
+                    .filter(|ev| match filter {
+                        1 => ev.kind == 3,
+                        2 => ev.kind == 0 || ev.kind == 3,
+                        _ => true,
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    dim_label(
+                        ui,
+                        if snap.events.is_empty() {
+                            crate::i18n::t("Событий пока нет. Включите обход или запустите проверку.")
+                        } else {
+                            crate::i18n::t("Нет событий по выбранному фильтру.")
+                        },
+                        12.5,
+                        p.muted,
+                    );
                     return;
                 }
-                for ev in snap.events.iter().take(6) {
+                // Группируем соседние одинаковые события: Telegram-прокси запущен ×2.
+                let mut groups: Vec<Vec<&crate::backend::Event>> = Vec::new();
+                for ev in filtered {
+                    let same = groups
+                        .last()
+                        .and_then(|g| g.first())
+                        .is_some_and(|first| first.title == ev.title && first.kind == ev.kind);
+                    if same {
+                        if let Some(g) = groups.last_mut() {
+                            g.push(ev);
+                        }
+                    } else {
+                        groups.push(vec![ev]);
+                    }
+                }
+                let mut toggle_key: Option<String> = None;
+                for group in groups.iter().take(6) {
+                    let ev = group[0];
+                    let count = group.len();
+                    let key = format!("{}|{}", ev.title, ev.time);
+                    let expanded = self.expanded_events.contains(&key);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 11.0;
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
@@ -412,14 +698,39 @@ impl App {
                         draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(16.0)), icon, fg, 1.8);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            sb(ui, ev.title.clone(), 12.5, p.text);
-                            ui.add(egui::Label::new(RichText::new(ev.detail.clone()).size(11.5).color(p.muted)).wrap());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let title = ui.add(
+                                    egui::Label::new(RichText::new(ev.title.clone()).font(FontId::new(12.5, fam_sb())).color(p.text))
+                                        .sense(Sense::click()),
+                                );
+                                if title.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if title.clicked() {
+                                    toggle_key = Some(key.clone());
+                                }
+                                if count > 1 {
+                                    pill(ui, &p, &crate::i18n::fmt_t("×{}", &[format!("{}", count)]), p.tint_a, p.blue_txt);
+                                }
+                            });
+                            if expanded {
+                                ui.add(egui::Label::new(RichText::new(ev.detail.clone()).size(12.0).color(p.muted)).wrap());
+                            } else {
+                                let short = util::truncate_chars(&ev.detail, 64);
+                                ui.add(egui::Label::new(RichText::new(short).size(12.0).color(p.muted)).truncate());
+                            }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                             dim_label(ui, ev.time.clone(), 11.0, p.dim);
                         });
                     });
                     ui.add_space(2.0);
+                }
+                if let Some(k) = toggle_key {
+                    if !self.expanded_events.remove(&k) {
+                        self.expanded_events.insert(k);
+                    }
                 }
             });
         }, |ui| {
@@ -444,15 +755,32 @@ impl App {
                     });
                 });
                 ui.add_space(4.0);
-                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::hover());
-                sparkline(ui.painter(), r, p.link, p.tint_a);
-                ui.add_space(4.0);
                 dim_label(
                     ui,
-                    crate::i18n::fmt_t("{} источников · конфликтов с щитом: {}", &[format!("{}", st.files), format!("{}", st.conflicts)]),
-                    11.5,
+                    &crate::i18n::fmt_t(
+                        "обновлено {} · {} источников · {} доменов · {} IP · конфликтов {}",
+                        &[
+                            snap.lists.updated.map(util::format_unix).unwrap_or_else(|| "—".into()),
+                            format!("{}", st.files),
+                            format!("{}", st.domains),
+                            format!("{}", st.ips),
+                            format!("{}", st.conflicts),
+                        ],
+                    ),
+                    12.0,
                     p.muted,
                 );
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let busy = snap.lists_updating;
+                    if btn(ui, &p, if busy { crate::i18n::t("Обновляется…") } else { crate::i18n::t("Обновить сейчас") }, true, true, !busy) {
+                        self.backend.update_lists();
+                    }
+                });
+                if let Some(msg) = &snap.lists_message {
+                    let err = msg.starts_with(crate::i18n::t("Ошибка")) || msg.starts_with("Error");
+                    dim_label(ui, msg.clone(), 12.0, if err { p.warn } else { p.green_txt });
+                }
             });
         });
 
@@ -545,31 +873,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 8.0;
             let btn_w = 196.0;
             let search_w = (avail - btn_w - 8.0).max(160.0);
-            // search field with icon
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(search_w, 38.0), Sense::hover());
-            ui.painter().rect_filled(rect, Rounding::same(11.0_f32), p.w04);
-            ui.painter().rect_stroke(rect, Rounding::same(11.0_f32), Stroke::new(1.0_f32, p.stroke));
-            draw_icon(
-                ui.painter(),
-                egui::Rect::from_center_size(egui::pos2(rect.left() + 24.0, rect.center().y), Vec2::splat(16.0)),
-                IconKind::Search,
-                p.dim,
-                2.0,
-            );
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(egui::Rect::from_min_max(egui::pos2(rect.left() + 40.0, rect.top() + 6.0), egui::pos2(rect.right() - 10.0, rect.bottom() - 6.0)))
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            child.add(
-                egui::TextEdit::singleline(&mut self.svc_search)
-                    .hint_text(RichText::new(crate::i18n::t("Поиск сервиса или домена…")).color(p.dim))
-                    .frame(false)
-                    .desired_width(search_w - 56.0)
-                    .text_color(p.text)
-                    .font(FontId::new(13.0, FontFamily::Proportional)),
-            );
-            ui.add_space(2.0);
+            search_field(ui, &p, &mut self.svc_search, crate::i18n::t("Поиск сервиса или домена…"), search_w);
             if btn(ui, &p, crate::i18n::t("+ Добавить домен или IP"), true, false, true) {
                 self.add_domain.clear();
                 self.add_domain_msg = None;
@@ -595,6 +899,21 @@ impl App {
         // ---- Встроенный Telegram-прокси (tg-ws-proxy-rs): обход IP-блока Telegram
         {
             let tg = snap.tg_proxy.clone();
+            let own_domains = cfg.tg_proxy_cf_domains.trim().to_string();
+            let worker_domains = cfg.tg_proxy_worker_domains.trim().to_string();
+            let tg_domains = if !own_domains.is_empty() {
+                own_domains.clone()
+            } else if !worker_domains.is_empty() {
+                worker_domains.clone()
+            } else {
+                crate::i18n::t("публичный пул CF").to_string()
+            };
+            let tg_transport = if tg.transport.is_empty() {
+                "—".to_string()
+            } else {
+                tg.transport.clone()
+            };
+            let mut adv_open = self.ui_state.tg_advanced_open;
             card(ui, &p, pad, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
@@ -632,103 +951,115 @@ impl App {
                     if switch(ui, &p, &mut on) {
                         self.set_cfg(|c| c.tg_proxy = on);
                     }
-                    dim_label(
+                    let (summary, scol) = if tg.running {
+                        (
+                            crate::i18n::fmt_t(
+                                "Работает · порт {} · транспорт {} · {}",
+                                &[format!("{}", tg.port), tg_transport.clone(), tg_domains.clone()],
+                            ),
+                            p.green_txt,
+                        )
+                    } else if tg.starting {
+                        (
+                            crate::i18n::fmt_t(
+                                "Запуск… · порт {} · транспорт {}",
+                                &[format!("{}", tg.port), tg_transport.clone()],
+                            ),
+                            p.warn,
+                        )
+                    } else if tg.error.is_some() {
+                        (
+                            crate::i18n::fmt_t(
+                                "Остановлен · порт {} · транспорт {} · причина ниже",
+                                &[format!("{}", tg.port), tg_transport.clone()],
+                            ),
+                            p.bad,
+                        )
+                    } else if on {
+                        (
+                            crate::i18n::t("Запуск прокси… загружаю список Cloudflare-доменов").to_string(),
+                            p.muted,
+                        )
+                    } else {
+                        (crate::i18n::t("Прокси выключен").to_string(), p.muted)
+                    };
+                    ui.add(egui::Label::new(RichText::new(summary).size(12.5).color(scol)).wrap());
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    let can_link = tg.running && !tg.link.is_empty();
+                    if btn(ui, &p, crate::i18n::t("Подключить Telegram"), true, true, can_link) {
+                        match crate::tg_proxy::open_link(&tg.link) {
+                            Ok(()) => self.toast(Some(crate::i18n::t(
+                                "Открываю Telegram — подтвердите подключение прокси",
+                            )
+                            .into())),
+                            Err(e) => self.toast(Some(crate::i18n::fmt_t(
+                                "Не удалось открыть Telegram: {}",
+                                &[util::truncate_chars(&e, 80)],
+                            ))),
+                        }
+                    }
+                    if btn(
                         ui,
-                        if on {
-                            crate::i18n::t("Прокси включён — слушает 127.0.0.1 и туннелирует Telegram")
+                        &p,
+                        if snap.tg_check_busy {
+                            crate::i18n::t("Проверка прокси…")
                         } else {
-                            crate::i18n::t("Прокси выключен")
+                            crate::i18n::t("Проверить прокси")
                         },
-                        12.5,
-                        if on { p.text } else { p.muted },
-                    );
-                    if tg.running && !tg.link.is_empty() {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if btn(ui, &p, crate::i18n::t("Подключить Telegram"), true, true, true) {
-                                match crate::tg_proxy::open_link(&tg.link) {
-                                    Ok(()) => self.toast(Some(crate::i18n::t(
-                                        "Открываю Telegram — подтвердите подключение прокси",
-                                    )
-                                    .into())),
-                                    Err(e) => self.toast(Some(crate::i18n::fmt_t(
-                                        "Не удалось открыть Telegram: {}",
-                                        &[util::truncate_chars(&e, 80)],
-                                    ))),
-                                }
-                            }
-                            if btn(ui, &p, crate::i18n::t("Скопировать ссылку"), false, true, true) {
-                                ui.ctx().copy_text(tg.link.clone());
-                                self.toast(Some(crate::i18n::t("Ссылка прокси скопирована").into()));
-                            }
-                            if btn(
-                                ui,
-                                &p,
-                                if snap.tg_check_busy {
-                                    crate::i18n::t("Проверка прокси…")
-                                } else {
-                                    crate::i18n::t("Проверить прокси")
-                                },
-                                false,
-                                true,
-                                !snap.tg_check_busy,
-                            ) {
-                                self.backend.run_tg_check();
-                            }
-                        });
+                        false,
+                        true,
+                        tg.running && !snap.tg_check_busy,
+                    ) {
+                        self.backend.run_tg_check();
+                    }
+                    if btn(ui, &p, crate::i18n::t("Скопировать ссылку"), false, true, can_link) {
+                        ui.ctx().copy_text(tg.link.clone());
+                        self.toast(Some(crate::i18n::t("Ссылка прокси скопирована").into()));
+                    }
+                    if btn(ui, &p, crate::i18n::t("Повторить подбор"), false, true, true) {
+                        self.backend.tg_reprobe();
+                        self.toast(Some(crate::i18n::t("Повторяю подбор транспорта Telegram-прокси…").into()));
                     }
                 });
                 ui.add_space(4.0);
-                if tg.running {
-                    dim_label(
-                        ui,
-                        &crate::i18n::fmt_t(
-                            "Локальный MTProto-прокси: 127.0.0.1:{} · ссылка подключения готова",
-                            &[format!("{}", tg.port)],
-                        ),
-                        11.5,
-                        p.dim,
-                    );
-                } else if let Some(err) = tg.error.as_ref() {
-                    ui.add(
+                if let Some(err) = tg.error.as_ref() {
+                    let friendly = friendly_tg_error(err);
+                    let resp = ui.add(
                         egui::Label::new(
-                            RichText::new(crate::i18n::fmt_t("Ошибка прокси: {}", &[err.clone()]))
-                                .size(11.5)
+                            RichText::new(crate::i18n::fmt_t("Ошибка прокси: {}", &[friendly]))
+                                .size(12.0)
                                 .color(p.bad),
                         )
                         .wrap(),
                     );
-                } else if tg.enabled {
-                    dim_label(
-                        ui,
-                        crate::i18n::t("Запуск прокси… загружаю список Cloudflare-доменов"),
-                        11.5,
-                        p.dim,
-                    );
-                } else {
+                    resp.on_hover_text(err.clone());
+                } else if !tg.enabled {
                     dim_label(
                         ui,
                         crate::i18n::t("Включите прокси и нажмите «Подключить Telegram» — Telegram Desktop начнёт ходить через Cloudflare."),
-                        11.5,
+                        12.0,
                         p.dim,
                     );
+                } else if !tg.running && !tg.starting {
+                    dim_label(ui, crate::i18n::t("Запуск прокси… загружаю список Cloudflare-доменов"), 12.0, p.dim);
                 }
                 if let Some((ok, detail)) = snap.tg_check.as_ref() {
                     if *ok {
                         dim_label(
                             ui,
                             crate::i18n::t("Прокси отвечает: Telegram доступен через Cloudflare"),
-                            11.5,
+                            12.0,
                             p.green_txt,
                         );
                     } else {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(crate::i18n::fmt_t(
-                                    "Прокси не ответил: {}",
-                                    &[detail.clone()],
-                                ))
-                                .size(11.5)
-                                .color(p.bad),
+                                RichText::new(crate::i18n::fmt_t("Прокси не ответил: {}", &[detail.clone()]))
+                                    .size(12.0)
+                                    .color(p.bad),
                             )
                             .wrap(),
                         );
@@ -736,97 +1067,120 @@ impl App {
                 }
                 ui.add_space(4.0);
                 hline(ui, &p);
-                ui.add_space(4.0);
-                setting_row_w(
+                ui.add_space(2.0);
+                accordion_header(
                     ui,
                     &p,
-                    crate::i18n::t("Свой домен Cloudflare (kws1…kws5)"),
-                    crate::i18n::t("Необязательно. Свой домен в Cloudflare с A-записями kws1–kws5 на IP Telegram и SSL/TLS = Flexible — надёжнее публичного пула."),
-                    300.0,
-                    |ui| {
-                        let resp = text_edit(
-                            ui,
-                            &p,
-                            &mut self.tg_cf_edit,
-                            crate::i18n::t("например, mydomain.com"),
-                            280.0,
-                        );
-                        if resp.lost_focus() {
-                            let v = self.tg_cf_edit.trim().to_string();
-                            if v != self.cfg.tg_proxy_cf_domains {
-                                self.set_cfg(|c| c.tg_proxy_cf_domains = v);
+                    crate::i18n::t("Прокси и домены (расширенное)"),
+                    Some(&crate::i18n::fmt_t("порт {}", &[format!("{}", tg.port)])),
+                    &mut adv_open,
+                );
+                if adv_open {
+                    ui.add_space(4.0);
+                    let mut auto_tr = cfg.tg_proxy_auto_transport;
+                    setting_row(
+                        ui,
+                        &p,
+                        crate::i18n::t("Автоподбор транспорта (TLS/443 ↔ plain/80)"),
+                        crate::i18n::t("Проверять доступность Cloudflare-доменов по TLS и plain WebSocket и выбирать рабочий транспорт автоматически. Ручной переключатель ниже действует только при выключенном автоподборе."),
+                        |ui| {
+                            if switch(ui, &p, &mut auto_tr) {
+                                self.set_cfg(|c| c.tg_proxy_auto_transport = auto_tr);
                             }
-                        }
-                    },
-                );
-                setting_row_w(
-                    ui,
-                    &p,
-                    crate::i18n::t("Cloudflare Worker (необязательно)"),
-                    crate::i18n::t("Домен своего Worker (*.workers.dev): туннелирует TCP до DC Telegram. Не требует своего домена; код Worker — в docs/CfWorker.md репозитория tg-ws-proxy."),
-                    300.0,
-                    |ui| {
-                        let resp = text_edit(
-                            ui,
-                            &p,
-                            &mut self.tg_worker_edit,
-                            crate::i18n::t("например, my-proxy.workers.dev"),
-                            280.0,
-                        );
-                        if resp.lost_focus() {
-                            let v = self.tg_worker_edit.trim().to_string();
-                            if v != self.cfg.tg_proxy_worker_domains {
-                                self.set_cfg(|c| c.tg_proxy_worker_domains = v);
+                        },
+                    );
+                    let mut plain_ws = cfg.tg_proxy_cf_plain;
+                    setting_row(
+                        ui,
+                        &p,
+                        crate::i18n::t("Cloudflare без TLS (ws:// порт 80)"),
+                        crate::i18n::t("Ручной режим (при выключенном автоподборе): обычный WebSocket на порт 80 вместо TLS/443. MTProto остаётся зашифрован, но метаданные соединения видны."),
+                        |ui| {
+                            if switch(ui, &p, &mut plain_ws) {
+                                self.set_cfg(|c| c.tg_proxy_cf_plain = plain_ws);
                             }
-                        }
-                    },
-                );
-                let mut pub_domains = cfg.tg_proxy_default_domains;
-                setting_row(
-                    ui,
-                    &p,
-                    crate::i18n::t("Публичный пул доменов Cloudflare"),
-                    crate::i18n::t("Брать список рабочих CF-доменов Flowseal с GitHub (20 доменов, резервные 5 — встроены). Выключите, если указали свой домен или Worker."),
-                    |ui| {
-                        if switch(ui, &p, &mut pub_domains) {
-                            self.set_cfg(|c| c.tg_proxy_default_domains = pub_domains);
-                        }
-                    },
-                );
-                let mut h2 = cfg.tg_proxy_h2;
-                setting_row(
-                    ui,
-                    &p,
-                    crate::i18n::t("HTTP/2 для медиа"),
-                    crate::i18n::t("Мультиплексировать фото/видео через Cloudflare /api (HTTP/2). Если медиа не грузится — попробуйте выключить."),
-                    |ui| {
-                        if switch(ui, &p, &mut h2) {
-                            self.set_cfg(|c| c.tg_proxy_h2 = h2);
-                        }
-                    },
-                );
-                let mut plain_ws = cfg.tg_proxy_cf_plain;
-                setting_row(
-                    ui,
-                    &p,
-                    crate::i18n::t("Cloudflare без TLS (ws:// порт 80)"),
-                    crate::i18n::t("Аналог no_secure в TG WS Proxy: обычный WebSocket на порт 80 вместо TLS/443. Нужен, если провайдер режет TLS к CF-доменам (kws*.co.uk), — как в вашей сети. MTProto остаётся зашифрован, но метаданные соединения видны."),
-                    |ui| {
-                        if switch(ui, &p, &mut plain_ws) {
-                            self.set_cfg(|c| c.tg_proxy_cf_plain = plain_ws);
-                        }
-                    },
-                );
-                dim_label(
-                    ui,
-                    &crate::i18n::fmt_t(
-                        "Ядро: tg-ws-proxy-rs (MIT) · порт {} · лог: logs\\tg_proxy.log",
-                        &[format!("{}", tg.port)],
-                    ),
-                    11.0,
-                    p.dim,
-                );
+                        },
+                    );
+                    setting_row_w(
+                        ui,
+                        &p,
+                        crate::i18n::t("Свой домен Cloudflare (kws1…kws5)"),
+                        crate::i18n::t("Необязательно. Свой домен в Cloudflare с A-записями kws1–kws5 на IP Telegram и SSL/TLS = Flexible — надёжнее публичного пула."),
+                        300.0,
+                        |ui| {
+                            let resp = text_edit(
+                                ui,
+                                &p,
+                                &mut self.tg_cf_edit,
+                                crate::i18n::t("например, mydomain.com"),
+                                280.0,
+                            );
+                            if resp.lost_focus() {
+                                let v = self.tg_cf_edit.trim().to_string();
+                                if v != self.cfg.tg_proxy_cf_domains {
+                                    self.set_cfg(|c| c.tg_proxy_cf_domains = v);
+                                }
+                            }
+                        },
+                    );
+                    setting_row_w(
+                        ui,
+                        &p,
+                        crate::i18n::t("Cloudflare Worker (необязательно)"),
+                        crate::i18n::t("Домен своего Worker (*.workers.dev): туннелирует TCP до DC Telegram. Не требует своего домена; код Worker — в docs/CfWorker.md репозитория tg-ws-proxy."),
+                        300.0,
+                        |ui| {
+                            let resp = text_edit(
+                                ui,
+                                &p,
+                                &mut self.tg_worker_edit,
+                                crate::i18n::t("например, my-proxy.workers.dev"),
+                                280.0,
+                            );
+                            if resp.lost_focus() {
+                                let v = self.tg_worker_edit.trim().to_string();
+                                if v != self.cfg.tg_proxy_worker_domains {
+                                    self.set_cfg(|c| c.tg_proxy_worker_domains = v);
+                                }
+                            }
+                        },
+                    );
+                    let mut pub_domains = cfg.tg_proxy_default_domains;
+                    setting_row(
+                        ui,
+                        &p,
+                        crate::i18n::t("Публичный пул доменов Cloudflare"),
+                        crate::i18n::t("Брать список рабочих CF-доменов Flowseal с GitHub (20 доменов, резервные 5 — встроены). Выключите, если указали свой домен или Worker."),
+                        |ui| {
+                            if switch(ui, &p, &mut pub_domains) {
+                                self.set_cfg(|c| c.tg_proxy_default_domains = pub_domains);
+                            }
+                        },
+                    );
+                    let mut h2 = cfg.tg_proxy_h2;
+                    setting_row(
+                        ui,
+                        &p,
+                        crate::i18n::t("HTTP/2 для медиа"),
+                        crate::i18n::t("Мультиплексировать фото/видео через Cloudflare /api (HTTP/2). Если медиа не грузится — попробуйте выключить."),
+                        |ui| {
+                            if switch(ui, &p, &mut h2) {
+                                self.set_cfg(|c| c.tg_proxy_h2 = h2);
+                            }
+                        },
+                    );
+                    dim_label(
+                        ui,
+                        &crate::i18n::fmt_t(
+                            "Ядро: tg-ws-proxy-rs (MIT) · порт {} · лог: logs\\tg_proxy.log",
+                            &[format!("{}", tg.port)],
+                        ),
+                        12.0,
+                        p.dim,
+                    );
+                }
             });
+            self.ui_state.tg_advanced_open = adv_open;
             ui.add_space(14.0);
         }
 
@@ -1013,15 +1367,42 @@ impl App {
 
         ui.add_space(14.0);
         let mut pending_unprotect: Option<String> = None;
+        let mut compat_q = std::mem::take(&mut self.compat_search);
         row2(ui, &p, 0.58, 14.0, |ui| {
             card(ui, &p, pad, |ui| {
                 card_head(ui, &p, crate::i18n::t("Лаунчеры и защищённые приложения"), Some(&crate::i18n::fmt_t("под защитой: {}", &[format!("{}", shield::protected_total(&cfg))])));
+                search_field(
+                    ui,
+                    &p,
+                    &mut compat_q,
+                    crate::i18n::t("Поиск по названию или exe…"),
+                    ui.available_width(),
+                );
+                ui.add_space(4.0);
+                dim_label(
+                    ui,
+                    crate::i18n::t("Лаунчеры просто идут напрямую — обход на них не влияет. Игры из списка при запуске ставят обход на паузу (в compat) или исключаются из обхода по процессу (в native)."),
+                    12.0,
+                    p.muted,
+                );
+                ui.add_space(4.0);
+                let q = compat_q.trim().to_ascii_lowercase();
+                let matches = |title: &str, exe: &str| {
+                    q.is_empty()
+                        || title.to_ascii_lowercase().contains(&q)
+                        || exe.to_ascii_lowercase().contains(&q)
+                };
+                let mut shown_any = false;
                 // running protected processes
                 if snap.shield_running.is_empty() {
                     dim_label(ui, crate::i18n::t("Сейчас защищённые лаунчеры и приложения не запущены."), 12.0, p.dim);
                     ui.add_space(4.0);
                 } else {
                     for hit in &snap.shield_running {
+                        if !matches(&hit.title, &hit.exe) {
+                            continue;
+                        }
+                        shown_any = true;
                         let initials = hit.title.chars().filter(|c| c.is_alphanumeric()).take(2).collect::<String>().to_uppercase();
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
@@ -1066,6 +1447,10 @@ impl App {
                 // manually added apps
                 if !cfg.protected_apps.is_empty() {
                     for exe in &cfg.protected_apps {
+                        if !matches("", exe) {
+                            continue;
+                        }
+                        shown_any = true;
                         let running = snap.shield_running.iter().any(|h| h.exe.eq_ignore_ascii_case(exe));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
@@ -1095,6 +1480,10 @@ impl App {
                     if snap.shield_running.iter().any(|h| h.title == app.title) {
                         continue;
                     }
+                    if !matches(app.title, &app.exes.join(" ")) {
+                        continue;
+                    }
+                    shown_any = true;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
@@ -1108,16 +1497,21 @@ impl App {
                     });
                     hline(ui, &p);
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                    ui.painter().rect_filled(r, Rounding::same(8.0_f32), p.w06);
-                    draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(14.0)), IconKind::Help, p.muted, 1.8);
-                    sb(ui, crate::i18n::t("Любое неизвестное приложение"), 12.5, p.text);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        dim_label(ui, crate::i18n::t("не трогаем"), 11.5, p.muted);
+                if q.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                        ui.painter().rect_filled(r, Rounding::same(8.0_f32), p.w06);
+                        draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(14.0)), IconKind::Help, p.muted, 1.8);
+                        sb(ui, crate::i18n::t("Любое неизвестное приложение"), 12.5, p.text);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            dim_label(ui, crate::i18n::t("не трогаем"), 11.5, p.muted);
+                        });
                     });
-                });
+                }
+                if !q.is_empty() && !shown_any {
+                    dim_label(ui, crate::i18n::t("Ничего не найдено по запросу."), 12.0, p.muted);
+                }
                 ui.add_space(2.0);
                 if !pause_hits.is_empty() && !cfg.auto_pause && active {
                     ui.add_space(4.0);
@@ -1136,7 +1530,7 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
                     ui.painter().rect_filled(r, Rounding::same(12.0_f32), p.accent);
                     draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(20.0)), IconKind::Help, Color32::from_rgb(7, 17, 26), 2.0);
-                    sb(ui, crate::i18n::t("Что-то перестало работать?"), 15.0, p.text);
+                    sb(ui, crate::i18n::t("Проверить приложение"), 15.0, p.text);
                 });
                 ui.add_space(4.0);
                 ui.add(
@@ -1148,7 +1542,7 @@ impl App {
                     .wrap(),
                 );
                 ui.add_space(6.0);
-                if btn_sized(ui, &p, crate::i18n::t("Не работает приложение?"), true, false, true, Some(ui.available_width())) {
+                if btn_sized(ui, &p, crate::i18n::t("Проверить приложение"), true, false, true, Some(ui.available_width())) {
                     self.open_protect_modal();
                 }
                 ui.add_space(6.0);
@@ -1187,6 +1581,7 @@ impl App {
                 dim_label(ui, crate::i18n::t("Лаунчеры (Steam, Epic…) обход не останавливают. Игры и другие приложения добавляются вручную — по процессу или имени exe. В native-режиме их трафик исключается по процессу, а Discord и YouTube продолжают работать."), 11.0, p.dim);
             });
         });
+        self.compat_search = compat_q;
         if let Some(exe) = pending_unprotect {
             self.unprotect_exe(&exe);
         }
@@ -1198,6 +1593,50 @@ impl App {
         let snap = self.snap.clone();
         let cfg = self.cfg.clone();
         let busy = snap.busy.is_some();
+
+        // Текущий выбор и почему он выбран — одной строкой сверху.
+        {
+            let test = snap.test.clone().unwrap_or_default();
+            let row = test.rows.iter().find(|r| r.strategy == cfg.strategy);
+            let when = snap.health.as_ref().map(|h| h.when.clone()).unwrap_or_else(|| "—".into());
+            let detail = match row {
+                Some(r) if r.total > 0 && r.note.is_empty() => crate::i18n::fmt_t(
+                    "{} · {}/{} · {} мс · тест {}",
+                    &[cfg.strategy.clone(), format!("{}", r.ok), format!("{}", r.total), format!("{}", r.avg_ms), when],
+                ),
+                Some(r) => crate::i18n::fmt_t(
+                    "{} · {}",
+                    &[cfg.strategy.clone(), util::truncate_chars(&r.note, 80)],
+                ),
+                None => crate::i18n::fmt_t("{} · тест ещё не проводился", &[cfg.strategy.clone()]),
+            };
+            card(ui, &p, pad, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                    ui.painter().rect_filled(r, Rounding::same(12.0_f32), p.accent);
+                    draw_icon(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(19.0)), IconKind::Bolt, Color32::from_rgb(7, 17, 26), 0.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            dim_label(ui, crate::i18n::t("Текущая стратегия"), 12.0, p.muted);
+                            bold(ui, cfg.strategy.clone(), 17.0, p.text);
+                            pill(ui, &p, crate::i18n::t("выбрана"), p.tint_a2, p.sel_txt);
+                        });
+                        dim_label(ui, detail, 12.0, p.muted);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if cfg.autopilot {
+                            pill(ui, &p, crate::i18n::t("автопилот включён"), p.tint_g, p.green_txt);
+                        } else {
+                            pill(ui, &p, crate::i18n::t("автопилот выключен"), p.w05, p.muted);
+                        }
+                    });
+                });
+            });
+            ui.add_space(14.0);
+        }
 
         card(ui, &p, pad, |ui| {
             ui.horizontal(|ui| {
@@ -1346,50 +1785,91 @@ impl App {
 
         let native_mode = cfg.engine_mode == "native";
 
-        // Живая статистика native-движка (если запущен native).
-        if let Some(st) = &snap.native_stats {
+        // Технические детали (статистика native, TTLS/autottl) — в раскрытии.
+        {
             ui.add_space(14.0);
-            card(ui, &p, pad, |ui| {
-                card_head(ui, &p, crate::i18n::t("Статистика native"), Some("live"));
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                    let ok_bg = if st.errors > 0 { p.tint_w } else { p.tint_g };
-                    let ok_fg = if st.errors > 0 { p.warn } else { p.green_txt };
-                    pill(ui, &p, &crate::i18n::fmt_t("Пакеты: {}", &[format!("{}", st.packets)]), p.w04, p.muted);
-                    pill(ui, &p, &crate::i18n::fmt_t("Обработано: {}", &[format!("{}", st.bypassed)]), p.tint_a, p.blue_txt);
-                    pill(ui, &p, &crate::i18n::fmt_t("desync: {}", &[format!("{}", st.desync_packets)]), p.tint_t, p.green_txt);
-                    pill(ui, &p, &crate::i18n::fmt_t("Ошибки: {}", &[format!("{}", st.errors)]), ok_bg, ok_fg);
-                    pill(ui, &p, &crate::i18n::fmt_t("щит: {}", &[format!("{}", st.skip_shield)]), p.w04, p.muted);
-                    if st.autottl > 0 || st.ttl > 0 {
-                        pill(ui, &p, &crate::i18n::fmt_t("autottl: {} · TTL {}", &[format!("{}", st.autottl), format!("{}", st.ttl)]), p.w04, p.muted);
+            let mut tech_open = self.ui_state.tech_open;
+            let native_tag = if native_mode { Some("native") } else { None };
+            accordion_card(
+                ui,
+                &p,
+                pad,
+                crate::i18n::t("Технические детали"),
+                native_tag,
+                &mut tech_open,
+                |ui| {
+                    dim_label(
+                        ui,
+                        &crate::i18n::fmt_t(
+                            "Пресет native: {} · TTL/autottl и профили TLS подбираются пресетом и автопилотом.",
+                            &[format!("{}", cfg.native_preset)],
+                        ),
+                        12.0,
+                        p.muted,
+                    );
+                    if let Some(st) = &snap.native_stats {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            let ok_bg = if st.errors > 0 { p.tint_w } else { p.tint_g };
+                            let ok_fg = if st.errors > 0 { p.warn } else { p.green_txt };
+                            pill(ui, &p, &crate::i18n::fmt_t("Пакеты: {}", &[format!("{}", st.packets)]), p.w04, p.muted);
+                            pill(ui, &p, &crate::i18n::fmt_t("Обработано: {}", &[format!("{}", st.bypassed)]), p.tint_a, p.blue_txt);
+                            pill(ui, &p, &crate::i18n::fmt_t("desync: {}", &[format!("{}", st.desync_packets)]), p.tint_t, p.green_txt);
+                            pill(ui, &p, &crate::i18n::fmt_t("Ошибки: {}", &[format!("{}", st.errors)]), ok_bg, ok_fg);
+                            pill(ui, &p, &crate::i18n::fmt_t("щит: {}", &[format!("{}", st.skip_shield)]), p.w04, p.muted);
+                            if st.autottl > 0 || st.ttl > 0 {
+                                pill(ui, &p, &crate::i18n::fmt_t("autottl: {} · TTL {}", &[format!("{}", st.autottl), format!("{}", st.ttl)]), p.w04, p.muted);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        dim_label(
+                            ui,
+                            format!(
+                                "TLS {} · IP TLS {} · Telegram {} · DoT {} · Googlevideo {} · YouTube {} · QUIC {} · Discord {}",
+                                st.tls,
+                                st.ip_tls,
+                                st.telegram,
+                                st.dot,
+                                st.googlevideo,
+                                st.youtube,
+                                st.domain_quic + st.ip_quic,
+                                st.discord
+                            ),
+                            12.0,
+                            p.muted,
+                        );
+                    } else {
+                        ui.add_space(2.0);
+                        dim_label(ui, crate::i18n::t("Статистика native появится, когда движок запущен в native-режиме."), 12.0, p.dim);
                     }
-                });
-                ui.add_space(6.0);
-                dim_label(
-                    ui,
-                    format!(
-                        "TLS {} · IP TLS {} · Telegram {} · DoT {} · Googlevideo {} · YouTube {} · QUIC {} · Discord {}",
-                        st.tls,
-                        st.ip_tls,
-                        st.telegram,
-                        st.dot,
-                        st.googlevideo,
-                        st.youtube,
-                        st.domain_quic + st.ip_quic,
-                        st.discord
-                    ),
-                    11.5,
-                    p.muted,
-                );
-            });
+                },
+            );
+            self.ui_state.tech_open = tech_open;
         }
 
         // Профили по сервисам (compat-мультистратегия и native-стратегии Flowseal).
         ui.add_space(14.0);
-        ui.add_space(14.0);
-        card(ui, &p, pad, |ui| {
-            card_head(ui, &p, crate::i18n::t("Профили по сервисам"), Some(crate::i18n::t("мультистратегия")));
+        let mut profiles_open = self.ui_state.profiles_open;
+        {
+            let active_n = cfg
+                .service_strategies
+                .values()
+                .filter(|v| !v.trim().is_empty())
+                .count();
+            let tag = if active_n == 0 {
+                crate::i18n::t("как основная").to_string()
+            } else {
+                crate::i18n::fmt_t("переопределено: {}", &[format!("{}", active_n)])
+            };
+            accordion_card(
+                ui,
+                &p,
+                pad,
+                crate::i18n::t("Профили по сервисам"),
+                Some(&tag),
+                &mut profiles_open,
+                |ui| {
             dim_label(
                 ui,
                 crate::i18n::t("Гибридный конфиг: для выбранных сервисов берутся их профили (Youtube/Googlevideo, Discord Voice/Media, Domain/IP TLS/QUIC) из другой стратегии, остальное — из основной. В native-режиме те же стратегии применяются через нативный парсер Flowseal."),
@@ -1515,7 +1995,10 @@ impl App {
             } else {
                 dim_label(ui, crate::i18n::fmt_t("Активные переопределения: {}", &[format!("{}", active.join(" · "))]), 11.0, p.muted);
             }
-        });
+                },
+            );
+        }
+        self.ui_state.profiles_open = profiles_open;
 
         ui.add_space(14.0);
         let count = snap.library.len();
@@ -1691,20 +2174,48 @@ impl App {
                             );
                         }
                         None => {
-                            ring(ui, &p, 128.0, 7.0, 0.0, p.accent2, Some(("—", crate::i18n::t("нет данных"))), None);
-                            ui.add_space(8.0);
-                            bold(ui, crate::i18n::t("Проверка ещё не запускалась"), 16.5, p.text);
-                            ui.add_space(2.0);
-                            dim_label(
-                                ui,
-                                if matches!(snap.status, Status::Running { .. }) {
-                                    crate::i18n::t("Проверка выполнит TLS-рукопожатия через текущий обход.")
-                                } else {
-                                    crate::i18n::t("Обход выключен — проверка пойдёт напрямую и покажет, что блокирует провайдер.")
-                                },
-                                12.0,
-                                p.muted,
-                            );
+                            if let Some(h) = &snap.health {
+                                let frac = if h.total > 0 { h.ok as f32 / h.total as f32 } else { 0.0 };
+                                ring(ui, &p, 128.0, 7.0, frac, p.accent2, Some((&format!("{}/{}", h.ok, h.total), crate::i18n::t("целей"))), None);
+                                ui.add_space(8.0);
+                                bold(ui, crate::i18n::t("Последняя диагностика доступности"), 16.5, p.text);
+                                ui.add_space(2.0);
+                                dim_label(
+                                    ui,
+                                    &crate::i18n::fmt_t(
+                                        "{} мс · {} · {}",
+                                        &[format!("{}", h.avg_ms), format!("{}", h.when), if h.failed.is_empty() {
+                                            crate::i18n::t("все цели доступны").to_string()
+                                        } else {
+                                            crate::i18n::fmt_t("недоступны: {}", &[h.failed.join(", ")])
+                                        }],
+                                    ),
+                                    12.0,
+                                    if h.failed.is_empty() { p.muted } else { p.bad },
+                                );
+                                ui.add_space(2.0);
+                                dim_label(
+                                    ui,
+                                    crate::i18n::t("Полная проверка сервисов ещё не запускалась — нажмите «Проверить всё»."),
+                                    12.0,
+                                    p.muted,
+                                );
+                            } else {
+                                ring(ui, &p, 128.0, 7.0, 0.0, p.accent2, Some(("—", crate::i18n::t("нет данных"))), None);
+                                ui.add_space(8.0);
+                                bold(ui, crate::i18n::t("Проверка ещё не запускалась"), 16.5, p.text);
+                                ui.add_space(2.0);
+                                dim_label(
+                                    ui,
+                                    if matches!(snap.status, Status::Running { .. }) {
+                                        crate::i18n::t("Проверка выполнит TLS-рукопожатия через текущий обход.")
+                                    } else {
+                                        crate::i18n::t("Обход выключен — проверка пойдёт напрямую и покажет, что блокирует провайдер.")
+                                    },
+                                    12.0,
+                                    p.muted,
+                                );
+                            }
                         }
                     }
                     ui.add_space(12.0);
@@ -1784,6 +2295,40 @@ impl App {
                 }
             });
         });
+
+        if !snap.check_history.is_empty() {
+            ui.add_space(14.0);
+            card(ui, &p, pad, |ui| {
+                card_head(
+                    ui,
+                    &p,
+                    crate::i18n::t("История проверок"),
+                    Some(&crate::i18n::fmt_t("последних {}", &[format!("{}", snap.check_history.len())])),
+                );
+                for (i, rep) in snap.check_history.iter().take(5).enumerate() {
+                    let (ok, total, avg) = crate::backend::report_summary(rep);
+                    let all_ok = total > 0 && ok == total;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        dot(ui, if all_ok { p.good } else { p.warn }, 7.0);
+                        if i == 0 {
+                            sb(ui, crate::i18n::t("текущая"), 12.5, p.text);
+                        }
+                        dim_label(ui, rep.when.clone(), 12.0, p.muted);
+                        sb(ui, format!("{}/{}", ok, total), 12.5, if all_ok { p.green_txt } else { p.warn });
+                        dim_label(ui, &crate::i18n::fmt_t("среднее {} мс", &[format!("{}", avg)]), 12.0, p.muted);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            dim_label(
+                                ui,
+                                if rep.via_bypass { crate::i18n::t("через обход") } else { crate::i18n::t("напрямую") },
+                                12.0,
+                                p.dim,
+                            );
+                        });
+                    });
+                }
+            });
+        }
 
         ui.add_space(14.0);
         card(ui, &p, pad, |ui| {
@@ -1872,17 +2417,46 @@ impl App {
         let snap = self.snap.clone();
         let cfg = self.cfg.clone();
         let st = &snap.lists;
-        chips_row(
-            ui,
-            &p,
-            pad - 4.0,
-            &[
-                (&st.domains.to_string(), crate::i18n::t("доменов в списках")),
-                (&st.ips.to_string(), crate::i18n::t("IP-адресов в списках")),
-                (&st.files.to_string(), crate::i18n::t("файлов списков")),
-                (&st.updated.map(util::format_unix).unwrap_or_else(|| "—".into()), crate::i18n::t("последнее обновление")),
-            ],
-        );
+        card(ui, &p, pad, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    dim_label(ui, crate::i18n::t("Списки доменов и IP"), 12.0, p.muted);
+                    let summary = crate::i18n::fmt_t(
+                        "обновлено {} · {} источников · {} доменов · {} IP · конфликтов {}",
+                        &[
+                            st.updated.map(util::format_unix).unwrap_or_else(|| "—".into()),
+                            format!("{}", st.files),
+                            format!("{}", st.domains),
+                            format!("{}", st.ips),
+                            format!("{}", st.conflicts),
+                        ],
+                    );
+                    ui.add(egui::Label::new(RichText::new(summary).font(FontId::new(14.0, fam_sb())).color(p.text)).wrap());
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let busy = snap.lists_updating;
+                    if btn(ui, &p, if busy { crate::i18n::t("Обновляется…") } else { crate::i18n::t("Обновить сейчас") }, true, true, !busy) {
+                        self.backend.update_lists();
+                    }
+                    if btn(ui, &p, crate::i18n::t("Показать файлы"), false, true, true) {
+                        let _ = std::process::Command::new("explorer").arg(self.backend.paths.lists()).spawn();
+                    }
+                });
+            });
+            if let Some(msg) = &snap.lists_message {
+                ui.add_space(4.0);
+                let err = msg.starts_with(crate::i18n::t("Ошибка")) || msg.starts_with("Error");
+                ui.horizontal(|ui| {
+                    dim_label(ui, msg.clone(), 12.0, if err { p.warn } else { p.green_txt });
+                    if !err {
+                        if btn(ui, &p, crate::i18n::t("Показать обновлённые файлы"), false, true, true) {
+                            let _ = std::process::Command::new("explorer").arg(self.backend.paths.lists()).spawn();
+                        }
+                    }
+                });
+            }
+        });
         ui.add_space(14.0);
         card(ui, &p, pad, |ui| {
             card_head(ui, &p, crate::i18n::t("Файлы списков"), Some("runtime/lists"));
@@ -1946,6 +2520,12 @@ impl App {
                     dim_label(ui, crate::i18n::t("Домены, добавленные вручную (list-general-user.txt)"), 11.5, p.muted);
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if btn(ui, &p, crate::i18n::t("+ Добавить домен или IP"), false, true, true) {
+                        self.add_domain.clear();
+                        self.add_domain_msg = None;
+                        self.modal = Some(Modal::AddDomain);
+                    }
+                    ui.add_space(4.0);
                     sb(ui, crate::i18n::fmt_t("{} доменов", &[format!("{}", user_lines)]), 12.0, p.text);
                 });
             });
@@ -1975,25 +2555,11 @@ impl App {
                 });
                 let mut auto = cfg.lists_auto_update;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let busy = snap.lists_updating;
-                    if btn(ui, &p, if busy { crate::i18n::t("Обновляется…") } else { crate::i18n::t("Обновить сейчас") }, true, true, !busy) {
-                        self.backend.update_lists();
-                    }
-                    ui.add_space(6.0);
                     if switch(ui, &p, &mut auto) {
                         self.set_cfg(|c| c.lists_auto_update = auto);
                     }
                 });
             });
-            if let Some(msg) = &snap.lists_message {
-                ui.add_space(6.0);
-                dim_label(
-                    ui,
-                    msg.clone(),
-                    12.0,
-                    if msg.starts_with(crate::i18n::t("Ошибка")) || msg.starts_with("Error") { p.warn } else { p.green_txt },
-                );
-            }
             if !snap.library_errors.is_empty() {
                 ui.add_space(6.0);
                 dim_label(ui, crate::i18n::fmt_t("Ошибки разбора стратегий: {}", &[format!("{}", snap.library_errors.join("; "))]), 11.5, p.warn);
@@ -2008,489 +2574,550 @@ impl App {
         let elevated = self.snap.elevated;
         let diag_busy = self.snap.diag_busy;
         let diag_result = self.snap.diag_result.clone();
-        let max_w = ui.available_width();
+        let mut open = self.ui_state.settings_open;
 
-        // ---- General
-        card(ui, &p, pad, |ui| {
-            sb(ui, crate::i18n::t("ОБЩИЕ"), 11.0, p.muted);
-            ui.add_space(2.0);
-            let mut v = cfg.autostart;
-            setting_row(ui, &p, crate::i18n::t("Автозапуск с Windows"), crate::i18n::t("Задача планировщика «Prosvet» с наивысшими правами при входе в систему"), |ui| {
-                let mut x = v;
-                if switch(ui, &p, &mut x) {
-                    v = x;
-                }
-            });
-            if v != cfg.autostart {
-                if v && !elevated {
-                    self.toast(Some(crate::i18n::t("Для автозапуска запустите приложение от имени администратора").into()));
-                } else {
-                    match util::set_autostart(v, cfg.start_minimized) {
-                        Ok(()) => {
-                            self.set_cfg(|c| c.autostart = v);
-                            self.toast(Some(if v { crate::i18n::t("Автозапуск включён").into() } else { crate::i18n::t("Автозапуск выключен").into() }));
-                        }
-                        Err(e) => self.toast(Some(crate::i18n::fmt_t("Автозапуск: {}", &[format!("{}", util::truncate_chars(&e, 120))]))),
-                    }
-                }
-            }
-            let mut sm = cfg.start_minimized;
-            setting_row(ui, &p, crate::i18n::t("Запускать свёрнутым"), crate::i18n::t("При автозапуске окно сразу сворачивается, обход работает в фоне"), |ui| {
-                let mut x = sm;
-                if switch(ui, &p, &mut x) {
-                    sm = x;
-                }
-            });
-            if sm != cfg.start_minimized {
-                if cfg.autostart && elevated {
-                    let _ = util::set_autostart(true, sm);
-                }
-                self.set_cfg(|c| c.start_minimized = sm);
-            }
-            let mut ctt = cfg.close_to_tray;
-            setting_row(
-                ui,
-                &p,
-                crate::i18n::t("Закрытие окна → в трей"),
-                crate::i18n::t("Кнопка X сворачивает окно в трей и не выключает обход; выход — через меню иконки в трее"),
-                |ui| {
-                    let mut x = ctt;
+        // ---- 1. Базовое: автозапуск, трей, тема, масштаб, язык, автопилот
+        accordion_card(
+            ui,
+            &p,
+            pad,
+            crate::i18n::t("Базовое"),
+            Some(crate::i18n::t("автозапуск · трей · тема")),
+            &mut open[0],
+            |ui| {
+                let mut v = cfg.autostart;
+                setting_row(ui, &p, crate::i18n::t("Автозапуск с Windows"), crate::i18n::t("Задача планировщика «Prosvet» с наивысшими правами при входе в систему"), |ui| {
+                    let mut x = v;
                     if switch(ui, &p, &mut x) {
-                        ctt = x;
+                        v = x;
                     }
-                },
-            );
-            if ctt != cfg.close_to_tray {
-                self.set_cfg(|c| c.close_to_tray = ctt);
-            }
-            dim_label(
-                ui,
-                crate::i18n::t("Глобальная горячая клавиша: Ctrl+Alt+P — вкл/выкл обход. В трее: «Пауза на 1 час»."),
-                11.0,
-                p.dim,
-            );
-            let hosts_on = crate::lists::hosts_applied();
-            let mut hosts_action: Option<bool> = None;
-            let hosts_desc = if hosts_on {
-                crate::i18n::t("Блок Prosvet активен в hosts: Telegram (web/API) и Discord CDN")
-            } else {
-                crate::i18n::t("Прописать IP Telegram (web/API) и Discord (cdn/media) в системный hosts — помогает, когда провайдер блокирует эти домены по DNS")
-            };
-            setting_row(ui, &p, crate::i18n::t("Hosts для Telegram и Discord"), hosts_desc, |ui| {
-                if btn(ui, &p, if hosts_on { crate::i18n::t("Убрать") } else { crate::i18n::t("Применить") }, false, true, true) {
-                    hosts_action = Some(!hosts_on);
-                }
-            });
-            if let Some(apply) = hosts_action {
-                if !elevated {
-                    self.toast(Some(crate::i18n::t("Для изменения hosts запустите приложение от имени администратора").into()));
-                } else if apply {
-                    match crate::lists::apply_hosts(&self.backend.paths) {
-                        Ok(n) => {
-                            self.backend.push_event(
-                                1,
-                                crate::i18n::t("Hosts обновлён"),
-                                &crate::i18n::fmt_t("Добавлено записей: {} (Telegram, Discord)", &[format!("{}", n)]),
-                            );
-                            self.toast(Some(crate::i18n::fmt_t("Hosts обновлён: {} записей", &[format!("{}", n)])));
-                        }
-                        Err(e) => self.toast(Some(util::truncate_chars(&e, 130))),
-                    }
-                } else {
-                    match crate::lists::remove_hosts() {
-                        Ok(()) => {
-                            self.backend
-                                .push_event(2, crate::i18n::t("Hosts очищен"), crate::i18n::t("Блок Prosvet удалён из hosts"));
-                            self.toast(Some(crate::i18n::t("Блок Prosvet удалён из hosts").into()));
-                        }
-                        Err(e) => self.toast(Some(util::truncate_chars(&e, 130))),
-                    }
-                }
-            }
-            let doh_on = cfg.doh_enabled;
-            let mut doh_action: Option<bool> = None;
-            setting_row(
-                ui,
-                &p,
-                crate::i18n::t("DNS через HTTPS (встроенный DoH)"),
-                if doh_on {
-                    crate::i18n::t("Системный DNS Windows переключён на DoH: doh.sb + NextDNS. Лечит DNS-блокировки Instagram/Facebook/WhatsApp")
-                } else {
-                    crate::i18n::t("Настроить системный DNS Windows на DoH (doh.sb + NextDNS) — обходит DNS-блокировки. Требуются права администратора")
-                },
-                |ui| {
-                    if btn(ui, &p, if doh_on { crate::i18n::t("Выключить") } else { crate::i18n::t("Включить") }, false, true, true) {
-                        doh_action = Some(!doh_on);
-                    }
-                },
-            );
-            let mut proxy_on = cfg.doh_proxy;
-            let mut proxy_changed = false;
-            setting_row(
-                ui,
-                &p,
-                crate::i18n::t("Локальный DNS-прокси (DoH-шлюз)"),
-                crate::i18n::t("Слушать DNS на 127.0.0.1:53 и пересылать по HTTPS (doh.sb/NextDNS/dns.google/cloudflare); для WhatsApp/Instagram/Facebook выбирает только доступные IP (Meta чередует рабочие и заблокированные). Системный DNS переключается на 127.0.0.1"),
-                |ui| {
-                    if switch(ui, &p, &mut proxy_on) {
-                        proxy_changed = true;
-                    }
-                },
-            );
-            if proxy_changed {
-                self.set_cfg(|c| c.doh_proxy = proxy_on);
-                if doh_on && elevated {
-                    let data_dir = self.backend.paths.data_dir.clone();
-                    let ctx = ui.ctx().clone();
-                    if proxy_on {
-                        self.spawn_bg(&ctx, move || {
-                            let res = match crate::dns_proxy::start() {
-                                Ok(()) => crate::doh::apply_system_local(&data_dir),
-                                Err(e) => Err(crate::i18n::fmt_t(
-                                    "Локальный DNS-прокси не запущен: {} (порт 53 занят другим приложением?)",
-                                    &[e],
-                                )),
-                            };
-                            Box::new(move |app: &mut crate::ui::App| match res {
-                                Ok(msg) => {
-                                    app.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
-                                    app.toast(Some(msg));
-                                }
-                                Err(e) => app.toast(Some(util::truncate_chars(&e, 140))),
-                            })
-                        });
+                });
+                if v != cfg.autostart {
+                    if v && !elevated {
+                        self.toast(Some(crate::i18n::t("Для автозапуска запустите приложение от имени администратора").into()));
                     } else {
-                        self.spawn_bg(&ctx, move || {
-                            let ok = crate::doh::apply_system(&data_dir).is_ok();
-                            Box::new(move |_app: &mut crate::ui::App| {
-                                if ok {
-                                    crate::dns_proxy::stop();
-                                }
-                            })
-                        });
+                        match util::set_autostart(v, cfg.start_minimized) {
+                            Ok(()) => {
+                                self.set_cfg(|c| c.autostart = v);
+                                self.toast(Some(if v { crate::i18n::t("Автозапуск включён").into() } else { crate::i18n::t("Автозапуск выключен").into() }));
+                            }
+                            Err(e) => self.toast(Some(crate::i18n::fmt_t("Автозапуск: {}", &[format!("{}", util::truncate_chars(&e, 120))]))),
+                        }
                     }
                 }
-            }
-            if let Some(apply) = doh_action {
-                if !elevated {
-                    self.toast(Some(crate::i18n::t("Для настройки DoH запустите приложение от имени администратора").into()));
+                let mut sm = cfg.start_minimized;
+                setting_row(ui, &p, crate::i18n::t("Запускать свёрнутым"), crate::i18n::t("При автозапуске окно сразу сворачивается, обход работает в фоне"), |ui| {
+                    let mut x = sm;
+                    if switch(ui, &p, &mut x) {
+                        sm = x;
+                    }
+                });
+                if sm != cfg.start_minimized {
+                    if cfg.autostart && elevated {
+                        let _ = util::set_autostart(true, sm);
+                    }
+                    self.set_cfg(|c| c.start_minimized = sm);
+                }
+                let mut ctt = cfg.close_to_tray;
+                setting_row(
+                    ui,
+                    &p,
+                    crate::i18n::t("Закрытие окна → в трей"),
+                    crate::i18n::t("Кнопка X сворачивает окно в трей и не выключает обход; выход — через меню иконки в трее"),
+                    |ui| {
+                        let mut x = ctt;
+                        if switch(ui, &p, &mut x) {
+                            ctt = x;
+                        }
+                    },
+                );
+                if ctt != cfg.close_to_tray {
+                    self.set_cfg(|c| c.close_to_tray = ctt);
+                }
+                let themes = ["dark", "light", "system"];
+                let tlabels = [crate::i18n::t("Тёмная"), crate::i18n::t("Светлая"), crate::i18n::t("Системная")];
+                let tsel = themes.iter().position(|t| *t == cfg.theme).unwrap_or(0);
+                let mut tnew: Option<&str> = None;
+                setting_row(ui, &p, crate::i18n::t("Тема"), crate::i18n::t("Тёмная, светлая или как в системе"), |ui| {
+                    if let Some(i) = segmented(ui, &p, &tlabels, tsel, 64.0) {
+                        tnew = Some(themes[i]);
+                    }
+                });
+                if let Some(t) = tnew {
+                    self.set_cfg(|c| c.theme = t.to_string());
+                }
+                let scales = [100u32, 125, 150];
+                let slabels = ["100%", "125%", "150%"];
+                let ssel = scales.iter().position(|x| *x == cfg.ui_scale).unwrap_or(0);
+                let mut snew: Option<u32> = None;
+                setting_row(
+                    ui,
+                    &p,
+                    crate::i18n::t("Масштаб интерфейса"),
+                    crate::i18n::t("Размер шрифтов и элементов для HiDPI-экранов: 100%, 125% или 150%"),
+                    |ui| {
+                        if let Some(i) = segmented(ui, &p, &slabels, ssel, 56.0) {
+                            snew = Some(scales[i]);
+                        }
+                    },
+                );
+                if let Some(s) = snew {
+                    if s != cfg.ui_scale {
+                        self.set_cfg(|c| c.ui_scale = s);
+                    }
+                }
+                let mut cm = cfg.compact;
+                setting_row(ui, &p, crate::i18n::t("Компактный режим"), crate::i18n::t("Меньше отступов, больше данных на экране"), |ui| {
+                    let mut x = cm;
+                    if switch(ui, &p, &mut x) {
+                        cm = x;
+                    }
+                });
+                if cm != cfg.compact {
+                    self.set_cfg(|c| c.compact = cm);
+                }
+                let mut mi = cfg.mica;
+                setting_row(
+                    ui,
+                    &p,
+                    crate::i18n::t("Mica-фон окна"),
+                    crate::i18n::t("Полупрозрачный фон Windows 11 (на Windows 10 игнорируется)"),
+                    |ui| {
+                        let mut x = mi;
+                        if switch(ui, &p, &mut x) {
+                            mi = x;
+                        }
+                    },
+                );
+                if mi != cfg.mica {
+                    self.set_cfg(|c| c.mica = mi);
+                }
+                let langs = ["ru", "en"];
+                let llabels = ["Русский", "English"];
+                let lsel = if cfg.lang == "en" { 1 } else { 0 };
+                let mut lnew: Option<&str> = None;
+                setting_row(
+                    ui,
+                    &p,
+                    "Язык / Language",
+                    "Язык интерфейса · Interface language",
+                    |ui| {
+                        if let Some(i) = segmented(ui, &p, &llabels, lsel, 70.0) {
+                            lnew = Some(langs[i]);
+                        }
+                    },
+                );
+                if let Some(l) = lnew {
+                    if l != cfg.lang {
+                        let is_en = l == "en";
+                        self.set_cfg(|c| c.lang = l.to_string());
+                        self.toast(Some(if is_en { "Language: English".into() } else { "Язык: русский".into() }));
+                    }
+                }
+                let mut auto = cfg.autopilot;
+                setting_row(
+                    ui,
+                    &p,
+                    crate::i18n::t("Автопилот стратегий"),
+                    crate::i18n::t("При перетестировании автоматически выбирать лучшую стратегию"),
+                    |ui| {
+                        let mut x = auto;
+                        if switch(ui, &p, &mut x) {
+                            auto = x;
+                        }
+                    },
+                );
+                if auto != cfg.autopilot {
+                    self.set_cfg(|c| c.autopilot = auto);
+                }
+                dim_label(
+                    ui,
+                    crate::i18n::t("Глобальная горячая клавиша: Ctrl+Alt+P — вкл/выкл обход. В трее: «Пауза на 1 час»."),
+                    12.0,
+                    p.dim,
+                );
+            },
+        );
+        ui.add_space(14.0);
+
+        // ---- 2. Сеть: hosts, DoH, локальный DNS-прокси
+        accordion_card(
+            ui,
+            &p,
+            pad,
+            crate::i18n::t("Сеть"),
+            Some(crate::i18n::t("DNS · DoH · hosts")),
+            &mut open[1],
+            |ui| {
+                let hosts_on = crate::lists::hosts_applied();
+                let mut hosts_action: Option<bool> = None;
+                let hosts_desc = if hosts_on {
+                    crate::i18n::t("Блок Prosvet активен в hosts: Telegram (web/API) и Discord CDN")
                 } else {
-                    // PowerShell/netsh — в фоне, чтобы UI не замирал на несколько секунд.
-                    let data_dir = self.backend.paths.data_dir.clone();
-                    let proxy = cfg.doh_proxy;
-                    let ctx = ui.ctx().clone();
-                    self.spawn_bg(&ctx, move || {
-                        let res = if apply {
-                            if proxy {
-                                match crate::dns_proxy::start() {
+                    crate::i18n::t("Прописать IP Telegram (web/API) и Discord (cdn/media) в системный hosts — помогает, когда провайдер блокирует эти домены по DNS")
+                };
+                setting_row(ui, &p, crate::i18n::t("Hosts для Telegram и Discord"), hosts_desc, |ui| {
+                    if btn(ui, &p, if hosts_on { crate::i18n::t("Убрать") } else { crate::i18n::t("Применить") }, false, true, true) {
+                        hosts_action = Some(!hosts_on);
+                    }
+                });
+                if let Some(apply) = hosts_action {
+                    if !elevated {
+                        self.toast(Some(crate::i18n::t("Для изменения hosts запустите приложение от имени администратора").into()));
+                    } else if apply {
+                        match crate::lists::apply_hosts(&self.backend.paths) {
+                            Ok(n) => {
+                                self.backend.push_event(
+                                    1,
+                                    crate::i18n::t("Hosts обновлён"),
+                                    &crate::i18n::fmt_t("Добавлено записей: {} (Telegram, Discord)", &[format!("{}", n)]),
+                                );
+                                self.toast(Some(crate::i18n::fmt_t("Hosts обновлён: {} записей", &[format!("{}", n)])));
+                            }
+                            Err(e) => self.toast(Some(util::truncate_chars(&e, 130))),
+                        }
+                    } else {
+                        match crate::lists::remove_hosts() {
+                            Ok(()) => {
+                                self.backend
+                                    .push_event(2, crate::i18n::t("Hosts очищен"), crate::i18n::t("Блок Prosvet удалён из hosts"));
+                                self.toast(Some(crate::i18n::t("Блок Prosvet удалён из hosts").into()));
+                            }
+                            Err(e) => self.toast(Some(util::truncate_chars(&e, 130))),
+                        }
+                    }
+                }
+                let doh_on = cfg.doh_enabled;
+                let mut doh_action: Option<bool> = None;
+                setting_row(
+                    ui,
+                    &p,
+                    crate::i18n::t("DNS через HTTPS (встроенный DoH)"),
+                    if doh_on {
+                        crate::i18n::t("Системный DNS Windows переключён на DoH: doh.sb + NextDNS. Лечит DNS-блокировки Instagram/Facebook/WhatsApp")
+                    } else {
+                        crate::i18n::t("Настроить системный DNS Windows на DoH (doh.sb + NextDNS) — обходит DNS-блокировки. Требуются права администратора")
+                    },
+                    |ui| {
+                        if btn(ui, &p, if doh_on { crate::i18n::t("Выключить") } else { crate::i18n::t("Включить") }, false, true, true) {
+                            doh_action = Some(!doh_on);
+                        }
+                    },
+                );
+                let mut proxy_on = cfg.doh_proxy;
+                let mut proxy_changed = false;
+                setting_row(
+                    ui,
+                    &p,
+                    crate::i18n::t("Локальный DNS-прокси (DoH-шлюз)"),
+                    crate::i18n::t("Слушать DNS на 127.0.0.1:53 и пересылать по HTTPS (doh.sb/NextDNS/dns.google/cloudflare); для WhatsApp/Instagram/Facebook выбирает только доступные IP (Meta чередует рабочие и заблокированные). Системный DNS переключается на 127.0.0.1"),
+                    |ui| {
+                        if switch(ui, &p, &mut proxy_on) {
+                            proxy_changed = true;
+                        }
+                    },
+                );
+                if proxy_changed {
+                    self.set_cfg(|c| c.doh_proxy = proxy_on);
+                    if doh_on && elevated {
+                        let data_dir = self.backend.paths.data_dir.clone();
+                        let ctx = ui.ctx().clone();
+                        if proxy_on {
+                            self.spawn_bg(&ctx, move || {
+                                let res = match crate::dns_proxy::start() {
                                     Ok(()) => crate::doh::apply_system_local(&data_dir),
                                     Err(e) => Err(crate::i18n::fmt_t(
                                         "Локальный DNS-прокси не запущен: {} (порт 53 занят другим приложением?)",
                                         &[e],
                                     )),
-                                }
-                            } else {
-                                crate::doh::apply_system(&data_dir)
-                            }
+                                };
+                                Box::new(move |app: &mut crate::ui::App| match res {
+                                    Ok(msg) => {
+                                        app.backend.set_doh_start_error(None);
+                                        app.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
+                                        app.toast(Some(msg));
+                                    }
+                                    Err(e) => {
+                                        app.backend.set_doh_start_error(Some(e.clone()));
+                                        app.toast(Some(util::truncate_chars(&e, 140)));
+                                    }
+                                })
+                            });
                         } else {
-                            crate::doh::revert_system(&data_dir)
-                        };
-                        Box::new(move |app: &mut crate::ui::App| match res {
-                            Ok(msg) => {
-                                if apply {
-                                    app.set_cfg(|c| c.doh_enabled = true);
-                                    app.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
-                                } else {
-                                    app.set_cfg(|c| c.doh_enabled = false);
-                                    if proxy {
+                            self.spawn_bg(&ctx, move || {
+                                let ok = crate::doh::apply_system(&data_dir).is_ok();
+                                Box::new(move |_app: &mut crate::ui::App| {
+                                    if ok {
                                         crate::dns_proxy::stop();
                                     }
-                                    crate::dns_proxy::stop();
-                                    app.backend.push_event(2, crate::i18n::t("DoH выключен"), &msg);
-                                }
-                                app.toast(Some(msg));
-                            }
-                            Err(e) => app.toast(Some(util::truncate_chars(&e, 140))),
-                        })
-                    });
+                                })
+                            });
+                        }
+                    }
                 }
-            }
-            dim_label(ui, crate::i18n::fmt_t("Конфигурация: {}", &[format!("{}", self.backend.paths.config_file().display())]), 11.0, p.dim);
-        });
+                if let Some(apply) = doh_action {
+                    if !elevated {
+                        self.toast(Some(crate::i18n::t("Для настройки DoH запустите приложение от имени администратора").into()));
+                    } else {
+                        let data_dir = self.backend.paths.data_dir.clone();
+                        let proxy = cfg.doh_proxy;
+                        let ctx = ui.ctx().clone();
+                        self.spawn_bg(&ctx, move || {
+                            let res = if apply {
+                                if proxy {
+                                    match crate::dns_proxy::start() {
+                                        Ok(()) => crate::doh::apply_system_local(&data_dir),
+                                        Err(e) => Err(crate::i18n::fmt_t(
+                                            "Локальный DNS-прокси не запущен: {} (порт 53 занят другим приложением?)",
+                                            &[e],
+                                        )),
+                                    }
+                                } else {
+                                    crate::doh::apply_system(&data_dir)
+                                }
+                            } else {
+                                crate::doh::revert_system(&data_dir)
+                            };
+                            Box::new(move |app: &mut crate::ui::App| match res {
+                                Ok(msg) => {
+                                    if apply {
+                                        app.set_cfg(|c| c.doh_enabled = true);
+                                        app.backend.set_doh_start_error(None);
+                                        app.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
+                                    } else {
+                                        app.set_cfg(|c| c.doh_enabled = false);
+                                        app.backend.set_doh_start_error(None);
+                                        crate::dns_proxy::stop();
+                                        app.backend.push_event(2, crate::i18n::t("DoH выключен"), &msg);
+                                    }
+                                    app.toast(Some(msg));
+                                }
+                                Err(e) => {
+                                    if apply {
+                                        let m = crate::i18n::fmt_t("DoH не применён при старте: {}", &[format!("{}", e)]);
+                                        app.backend.set_doh_start_error(Some(m));
+                                    }
+                                    app.toast(Some(util::truncate_chars(&format!("{}", e), 140)));
+                                }
+                            })
+                        });
+                    }
+                }
+            },
+        );
         ui.add_space(14.0);
 
-        // ---- Bypass
-        card(ui, &p, pad, |ui| {
-            sb(ui, crate::i18n::t("ОБХОД"), 11.0, p.muted);
-            ui.add_space(2.0);
-            let mut v = cfg.autopilot;
-            setting_row(ui, &p, crate::i18n::t("Автопилот стратегий"), crate::i18n::t("При перетестировании автоматически выбирать лучшую стратегию"), |ui| {
-                let mut x = v;
-                if switch(ui, &p, &mut x) {
-                    v = x;
-                }
-            });
-            if v != cfg.autopilot {
-                self.set_cfg(|c| c.autopilot = v);
-            }
-            let mut ap = cfg.auto_pause;
-            setting_row(ui, &p, crate::i18n::t("Автопауза при запуске игр · compat"), crate::i18n::t("Останавливать winws2, пока запущена защищённая игра, и возобновлять после выхода"), |ui| {
-                let mut x = ap;
-                if switch(ui, &p, &mut x) {
-                    ap = x;
-                }
-            });
-            if ap != cfg.auto_pause {
-                self.set_cfg(|c| c.auto_pause = ap);
-            }
-            let mut gf = cfg.game_filter;
-            setting_row(ui, &p, "Game Filter", crate::i18n::t("Расширить обход на все TCP/UDP-порты 1024–65535. Может мешать играм — держите щит включённым"), |ui| {
-                let mut x = gf;
-                if switch(ui, &p, &mut x) {
-                    gf = x;
-                }
-            });
-            if gf != cfg.game_filter {
-                self.set_cfg(|c| c.game_filter = gf);
-                self.toast(Some(crate::i18n::t("Game Filter применён — обход перезапущен при необходимости").into()));
-            }
-            let mut aw = cfg.apex_warp;
-            setting_row(
-                ui,
-                &p,
-                crate::i18n::t("Встроенный WARP для Apex Legends"),
-                crate::i18n::t("При запуске Apex Legends поднимать встроенный WireGuard-туннель Cloudflare WARP только для трафика Apex/EA; остальные приложения не затрагиваются. При недоступности WARP туннель сам отключается (fail-open)."),
-                |ui| {
-                    if switch(ui, &p, &mut aw) {}
-                },
-            );
-            if aw != cfg.apex_warp {
-                self.set_cfg(|c| c.apex_warp = aw);
-            }
-            let mut awa = cfg.apex_warp_all;
-            setting_row(
-                ui,
-                &p,
-                crate::i18n::t("Весь трафик через WARP во время Apex"),
-                crate::i18n::t("Туннелировать весь исходящий IPv4, пока запущен Apex Legends (как приложение 1.1.1.1). По умолчанию через WARP идёт только трафик Apex/EA. При недоступности WARP туннель отключается (fail-open)."),
-                |ui| {
-                    if switch(ui, &p, &mut awa) {}
-                },
-            );
-            if awa != cfg.apex_warp_all {
-                self.set_cfg(|c| c.apex_warp_all = awa);
-            }
-            let modes = ["compat", "native"];
-            let mode_sel = if cfg.engine_mode == "native" { 1 } else { 0 };
-            let mut mode_new: Option<&str> = None;
-            setting_row(
-                ui,
-                &p,
-                crate::i18n::t("Режим движка"),
-                crate::i18n::t("compat — winws2.exe + Lua Flowseal (стабильный). native — основной Rust-движок: WinDivert + профили ALT13 (IPv4/IPv6, Domain TLS/HTTP, IP TLS, Googlevideo, Youtube, QUIC, Telegram, DoT/DoQ, Discord Voice); при сбое автоматически включается compat"),
-                |ui| {
-                    if let Some(i) = segmented(ui, &p, &["compat", "native"], mode_sel, 76.0) {
-                        mode_new = Some(modes[i]);
+        // ---- 3. Игры и WARP: движок, Game Filter, автопауза, WARP
+        accordion_card(
+            ui,
+            &p,
+            pad,
+            crate::i18n::t("Игры и WARP"),
+            Some(crate::i18n::t("движок · Apex · WARP")),
+            &mut open[2],
+            |ui| {
+                let mut ap = cfg.auto_pause;
+                setting_row(ui, &p, crate::i18n::t("Автопауза при запуске игр · compat"), crate::i18n::t("Останавливать winws2, пока запущена защищённая игра, и возобновлять после выхода"), |ui| {
+                    let mut x = ap;
+                    if switch(ui, &p, &mut x) {
+                        ap = x;
                     }
-                },
-            );
-            if let Some(m) = mode_new {
-                self.set_cfg(|c| c.engine_mode = m.to_string());
-                self.backend.push_event(
-                    0,
-                    if m == "native" { crate::i18n::t("Движок: native") } else { crate::i18n::t("Движок: compat") },
-                    if m == "native" {
-                        crate::i18n::t("WinDivert + профили ALT13 (IPv4/IPv6, Domain TLS/HTTP, IP TLS, Googlevideo, Youtube, QUIC, Telegram, DoT/DoQ, Discord Voice); при ошибке native автоматически откатывается на compat")
-                    } else {
-                        crate::i18n::t("winws2.exe + стратегии Flowseal")
+                });
+                if ap != cfg.auto_pause {
+                    self.set_cfg(|c| c.auto_pause = ap);
+                }
+                let mut gf = cfg.game_filter;
+                setting_row(ui, &p, "Game Filter", crate::i18n::t("Расширить обход на все TCP/UDP-порты 1024–65535. Может мешать играм — держите щит включённым"), |ui| {
+                    let mut x = gf;
+                    if switch(ui, &p, &mut x) {
+                        gf = x;
+                    }
+                });
+                if gf != cfg.game_filter {
+                    self.set_cfg(|c| c.game_filter = gf);
+                    self.toast(Some(crate::i18n::t("Game Filter применён — обход перезапущен при необходимости").into()));
+                }
+                let modes = ["compat", "native"];
+                let mode_sel = if cfg.engine_mode == "native" { 1 } else { 0 };
+                let mut mode_new: Option<&str> = None;
+                setting_row(
+                    ui,
+                    &p,
+                    crate::i18n::t("Режим движка"),
+                    crate::i18n::t("compat — winws2.exe + Lua Flowseal (стабильный). native — основной Rust-движок: WinDivert + профили ALT13 (IPv4/IPv6, Domain TLS/HTTP, IP TLS, Googlevideo, Youtube, QUIC, Telegram, DoT/DoQ, Discord Voice); при сбое автоматически включается compat"),
+                    |ui| {
+                        if let Some(i) = segmented(ui, &p, &["compat", "native"], mode_sel, 76.0) {
+                            mode_new = Some(modes[i]);
+                        }
                     },
                 );
-                self.toast(Some(if m == "native" { crate::i18n::t("Native-режим включён").into() } else { crate::i18n::t("Compat-режим включён").into() }));
-            }
-            dim_label(ui, crate::i18n::fmt_t("Стратегия: {} · библиотека: {} шт.", &[format!("{}", cfg.strategy), format!("{}", self.snap.library.len())]), 11.5, p.dim);
-        });
+                if let Some(m) = mode_new {
+                    self.set_cfg(|c| c.engine_mode = m.to_string());
+                    self.backend.push_event(
+                        0,
+                        if m == "native" { crate::i18n::t("Движок: native") } else { crate::i18n::t("Движок: compat") },
+                        if m == "native" {
+                            crate::i18n::t("WinDivert + профили ALT13 (IPv4/IPv6, Domain TLS/HTTP, IP TLS, Googlevideo, Youtube, QUIC, Telegram, DoT/DoQ, Discord Voice); при ошибке native автоматически откатывается на compat")
+                        } else {
+                            crate::i18n::t("winws2.exe + стратегии Flowseal")
+                        },
+                    );
+                    self.toast(Some(if m == "native" { crate::i18n::t("Native-режим включён").into() } else { crate::i18n::t("Compat-режим включён").into() }));
+                }
+                let mut aw = cfg.apex_warp;
+                setting_row(
+                    ui,
+                    &p,
+                    crate::i18n::t("Встроенный WARP для Apex Legends"),
+                    crate::i18n::t("При запуске Apex Legends поднимать встроенный WireGuard-туннель Cloudflare WARP только для трафика Apex/EA; остальные приложения не затрагиваются. При недоступности WARP туннель сам отключается (fail-open)."),
+                    |ui| {
+                        if switch(ui, &p, &mut aw) {}
+                    },
+                );
+                if aw != cfg.apex_warp {
+                    self.set_cfg(|c| c.apex_warp = aw);
+                }
+                let mut awa = cfg.apex_warp_all;
+                setting_row(
+                    ui,
+                    &p,
+                    crate::i18n::t("Весь трафик через WARP во время Apex"),
+                    crate::i18n::t("Туннелировать весь исходящий IPv4, пока запущен Apex Legends (как приложение 1.1.1.1). По умолчанию через WARP идёт только трафик Apex/EA. При недоступности WARP туннель отключается (fail-open)."),
+                    |ui| {
+                        if switch(ui, &p, &mut awa) {}
+                    },
+                );
+                if awa != cfg.apex_warp_all {
+                    self.set_cfg(|c| c.apex_warp_all = awa);
+                }
+                dim_label(ui, crate::i18n::fmt_t("Стратегия: {} · библиотека: {} шт.", &[format!("{}", cfg.strategy), format!("{}", self.snap.library.len())]), 12.0, p.dim);
+            },
+        );
         ui.add_space(14.0);
 
-        // ---- Appearance
-        card(ui, &p, pad, |ui| {
-            sb(ui, crate::i18n::t("ВНЕШНИЙ ВИД"), 11.0, p.muted);
-            ui.add_space(2.0);
-            let themes = ["dark", "light", "system"];
-            let labels = [crate::i18n::t("Тёмная"), crate::i18n::t("Светлая"), crate::i18n::t("Системная")];
-            let sel = themes.iter().position(|t| *t == cfg.theme).unwrap_or(0);
-            let mut sel_new: Option<&str> = None;
-            setting_row(ui, &p, crate::i18n::t("Тема"), crate::i18n::t("Тёмная, светлая или как в системе"), |ui| {
-                if let Some(i) = segmented(ui, &p, &labels, sel, 64.0) {
-                    sel_new = Some(themes[i]);
-                }
-            });
-            if let Some(t) = sel_new {
-                self.set_cfg(|c| c.theme = t.to_string());
-            }
-            let mut cm = cfg.compact;
-            setting_row(ui, &p, crate::i18n::t("Компактный режим"), crate::i18n::t("Меньше отступов, больше данных на экране"), |ui| {
-                let mut x = cm;
-                if switch(ui, &p, &mut x) {
-                    cm = x;
-                }
-            });
-            if cm != cfg.compact {
-                self.set_cfg(|c| c.compact = cm);
-            }
-            let mut mi = cfg.mica;
-            setting_row(
-                ui,
-                &p,
-                crate::i18n::t("Mica-фон окна"),
-                crate::i18n::t("Полупрозрачный фон Windows 11 (на Windows 10 игнорируется)"),
-                |ui| {
-                    let mut x = mi;
-                    if switch(ui, &p, &mut x) {
-                        mi = x;
-                    }
-                },
-            );
-            if mi != cfg.mica {
-                self.set_cfg(|c| c.mica = mi);
-            }
-            let langs = ["ru", "en"];
-            let llabels = ["Русский", "English"];
-            let lsel = if cfg.lang == "en" { 1 } else { 0 };
-            let mut lnew: Option<&str> = None;
-            setting_row(
-                ui,
-                &p,
-                "Язык / Language",
-                "Язык интерфейса · Interface language",
-                |ui| {
-                    if let Some(i) = segmented(ui, &p, &llabels, lsel, 70.0) {
-                        lnew = Some(langs[i]);
-                    }
-                },
-            );
-            if let Some(l) = lnew {
-                if l != cfg.lang {
-                    let is_en = l == "en";
-                    self.set_cfg(|c| c.lang = l.to_string());
-                    self.toast(Some(if is_en { "Language: English".into() } else { "Язык: русский".into() }));
-                }
-            }
-            dim_label(ui, crate::i18n::t("Иконка в трее и меню — включены всегда."), 11.0, p.dim);
-        });
-        ui.add_space(14.0);
-
-        // ---- About
-        card(ui, &p, pad, |ui| {
-            sb(ui, crate::i18n::t("О ПРОГРАММЕ"), 11.0, p.muted);
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    bold(ui, crate::i18n::fmt_t("Просвет {}", &[format!("{}", crate::VERSION)]), 15.0, p.text);
-                    dim_label(ui, crate::i18n::t("Rust · egui · Windows 10/11 · MIT · без телеметрии и рекламы"), 12.0, p.muted);
-                    dim_label(ui, crate::i18n::t("Движок: zapret2 (bol-van) · стратегии и списки: Flowseal · драйвер: WinDivert"), 11.5, p.dim);
+        // ---- 4. Обновление и диагностика
+        accordion_card(
+            ui,
+            &p,
+            pad,
+            crate::i18n::t("Обновление и диагностика"),
+            Some(&format!("v{}", crate::VERSION)),
+            &mut open[3],
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        bold(ui, crate::i18n::fmt_t("Просвет {}", &[format!("{}", crate::VERSION)]), 15.0, p.text);
+                        dim_label(ui, crate::i18n::t("Rust · egui · Windows 10/11 · MIT · без телеметрии и рекламы"), 12.0, p.muted);
+                        dim_label(ui, crate::i18n::t("Движок: zapret2 (bol-van) · стратегии и списки: Flowseal · драйвер: WinDivert"), 12.0, p.dim);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if btn(ui, &p, crate::i18n::t("Папка данных"), false, true, true) {
+                            let _ = std::process::Command::new("explorer").arg(&self.backend.paths.data_dir).spawn();
+                        }
+                        if btn(ui, &p, crate::i18n::t("Папка runtime"), false, true, true) {
+                            let _ = std::process::Command::new("explorer").arg(&self.backend.paths.runtime).spawn();
+                        }
+                    });
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if btn(ui, &p, crate::i18n::t("Папка данных"), false, true, true) {
-                        let _ = std::process::Command::new("explorer").arg(&self.backend.paths.data_dir).spawn();
-                    }
-                    if btn(ui, &p, crate::i18n::t("Папка runtime"), false, true, true) {
-                        let _ = std::process::Command::new("explorer").arg(&self.backend.paths.runtime).spawn();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    dim_label(
+                        ui,
+                        &crate::i18n::fmt_t(
+                            "Автообновление: {}",
+                            &["GitHub · myachinfedor/prosvet".to_string()],
+                        ),
+                        12.0,
+                        p.dim,
+                    );
+                    let upd_busy = self.update_rx.is_some();
+                    if btn(
+                        ui,
+                        &p,
+                        if upd_busy {
+                            crate::i18n::t("Проверка обновлений…")
+                        } else {
+                            crate::i18n::t("Проверить обновления")
+                        },
+                        false,
+                        true,
+                        !upd_busy,
+                    ) {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.update_rx = Some(rx);
+                        let data_dir = self.backend.paths.data_dir.clone();
+                        let exe_dir = self.backend.paths.exe_dir.clone();
+                        let ctx = ui.ctx().clone();
+                        std::thread::spawn(move || {
+                            let res = (|| -> Result<(bool, String, String), String> {
+                                let m = crate::update::fetch_manifest(crate::update::DEFAULT_UPDATE_URL)?;
+                                if !crate::update::is_newer(&m.version, crate::VERSION) {
+                                    return Ok((false, m.version, String::new()));
+                                }
+                                let msg = crate::update::download_and_stage(&m, &data_dir, &exe_dir)?;
+                                Ok((true, m.version, msg))
+                            })();
+                            let _ = tx.send(res);
+                            ctx.request_repaint();
+                        });
                     }
                 });
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if btn(
+                        ui,
+                        &p,
+                        if diag_busy {
+                            crate::i18n::t("Сбор диагностики…")
+                        } else {
+                            crate::i18n::t("Собрать диагностику")
+                        },
+                        false,
+                        true,
+                        !diag_busy,
+                    ) {
+                        self.backend.collect_diagnostics();
+                    }
+                    if let Some((ok, path)) = diag_result.as_ref() {
+                        if *ok {
+                            dim_label(
+                                ui,
+                                &crate::i18n::fmt_t("Диагностика: {}", &[path.clone()]),
+                                12.0,
+                                p.dim,
+                            );
+                            if btn(ui, &p, crate::i18n::t("Открыть папку"), false, true, true) {
+                                use std::os::windows::process::CommandExt as _;
+                                let _ = std::process::Command::new("explorer")
+                                    .raw_arg(format!("/select,\"{}\"", path))
+                                    .spawn();
+                            }
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(crate::i18n::fmt_t(
+                                        "Ошибка диагностики: {}",
+                                        &[util::truncate_chars(path, 140)],
+                                    ))
+                                    .size(12.0)
+                                    .color(p.bad),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                });
+                ui.add_space(4.0);
                 dim_label(
                     ui,
-                    &crate::i18n::fmt_t(
-                        "Автообновление: {}",
-                        &["GitHub · myachinfedor/prosvet".to_string()],
-                    ),
-                    11.5,
+                    &crate::i18n::fmt_t("Конфигурация: {}", &[format!("{}", self.backend.paths.config_file().display())]),
+                    12.0,
                     p.dim,
                 );
-                let upd_busy = self.update_rx.is_some();
-                if btn(
-                    ui,
-                    &p,
-                    if upd_busy {
-                        crate::i18n::t("Проверка обновлений…")
-                    } else {
-                        crate::i18n::t("Проверить обновления")
-                    },
-                    false,
-                    true,
-                    !upd_busy,
-                ) {
-                    // Проверка и скачивание — в фоновом потоке, чтобы окно не
-                    // зависало на время сетевых запросов (до минут на медленном канале).
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    self.update_rx = Some(rx);
-                    let data_dir = self.backend.paths.data_dir.clone();
-                    let exe_dir = self.backend.paths.exe_dir.clone();
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        let res = (|| -> Result<(bool, String, String), String> {
-                            let m = crate::update::fetch_manifest(crate::update::DEFAULT_UPDATE_URL)?;
-                            if !crate::update::is_newer(&m.version, crate::VERSION) {
-                                return Ok((false, m.version, String::new()));
-                            }
-                            let msg = crate::update::download_and_stage(&m, &data_dir, &exe_dir)?;
-                            Ok((true, m.version, msg))
-                        })();
-                        let _ = tx.send(res);
-                        ctx.request_repaint();
-                    });
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if btn(
-                    ui,
-                    &p,
-                    if diag_busy {
-                        crate::i18n::t("Сбор диагностики…")
-                    } else {
-                        crate::i18n::t("Собрать диагностику")
-                    },
-                    false,
-                    true,
-                    !diag_busy,
-                ) {
-                    self.backend.collect_diagnostics();
-                }
-                if let Some((ok, path)) = diag_result.as_ref() {
-                    if *ok {
-                        dim_label(
-                            ui,
-                            &crate::i18n::fmt_t("Диагностика: {}", &[path.clone()]),
-                            11.0,
-                            p.dim,
-                        );
-                        if btn(ui, &p, crate::i18n::t("Открыть папку"), false, true, true) {
-                            use std::os::windows::process::CommandExt as _;
-                            let _ = std::process::Command::new("explorer")
-                                .raw_arg(format!("/select,\"{}\"", path))
-                                .spawn();
-                        }
-                    } else {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(crate::i18n::fmt_t(
-                                    "Ошибка диагностики: {}",
-                                    &[util::truncate_chars(path, 140)],
-                                ))
-                                .size(11.0)
-                                .color(p.bad),
-                            )
-                            .wrap(),
-                        );
-                    }
-                }
-            });
-        });
-        let _ = max_w;
+            },
+        );
+        self.ui_state.settings_open = open;
     }
 }

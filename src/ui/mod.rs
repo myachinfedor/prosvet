@@ -9,6 +9,8 @@ use crate::theme::Palette;
 use crate::util;
 use crate::VERSION;
 use eframe::egui::{self, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Pos2, Rect, Rounding, ScrollArea, Sense, Stroke, Ui, Vec2};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use widgets::*;
 
@@ -24,6 +26,29 @@ pub enum Tab {
 }
 
 impl Tab {
+    pub fn key(&self) -> &'static str {
+        match self {
+            Tab::Dashboard => "dashboard",
+            Tab::Services => "services",
+            Tab::Compat => "compat",
+            Tab::Strategies => "strategies",
+            Tab::Check => "check",
+            Tab::Lists => "lists",
+            Tab::Settings => "settings",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<Tab> {
+        Some(match s {
+            "dashboard" => Tab::Dashboard,
+            "services" => Tab::Services,
+            "compat" => Tab::Compat,
+            "strategies" => Tab::Strategies,
+            "check" => Tab::Check,
+            "lists" => Tab::Lists,
+            "settings" => Tab::Settings,
+            _ => return None,
+        })
+    }
     pub fn title(&self) -> &'static str {
         match self {
             Tab::Dashboard => crate::i18n::t("Обзор"),
@@ -45,6 +70,55 @@ pub enum Modal {
 pub struct LaunchOpts {
     pub start: bool,
     pub minimized: bool,
+}
+
+fn default_settings_open() -> [bool; 4] {
+    [true, false, false, false]
+}
+
+/// Сохраняемое состояние интерфейса (ui_state.json в папке данных).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiState {
+    pub tab: String,
+    /// Аккордеоны настроек: базовое, сеть, игры и WARP, обновление/диагностика.
+    pub settings_open: [bool; 4],
+    /// «Прокси и домены (расширенное)» на вкладке «Сервисы».
+    pub tg_advanced_open: bool,
+    /// «Профили по сервисам» и «Технические детали» на вкладке «Стратегии».
+    pub profiles_open: bool,
+    pub tech_open: bool,
+    /// Фильтр ленты активности: 0 всё, 1 ошибки, 2 важное.
+    pub activity_filter: u8,
+}
+impl Default for UiState {
+    fn default() -> Self {
+        UiState {
+            tab: "dashboard".into(),
+            settings_open: default_settings_open(),
+            tg_advanced_open: false,
+            profiles_open: false,
+            tech_open: false,
+            activity_filter: 0,
+        }
+    }
+}
+impl UiState {
+    fn path(data_dir: &std::path::Path) -> std::path::PathBuf {
+        data_dir.join("ui_state.json")
+    }
+    fn load(data_dir: &std::path::Path) -> UiState {
+        std::fs::read_to_string(Self::path(data_dir))
+            .ok()
+            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+            .unwrap_or_default()
+    }
+    fn save(&self, data_dir: &std::path::Path) -> bool {
+        let Ok(data) = serde_json::to_string_pretty(self) else {
+            return false;
+        };
+        std::fs::write(Self::path(data_dir), data).is_ok()
+    }
 }
 
 pub struct App {
@@ -81,6 +155,15 @@ pub struct App {
     pub update_rx: Option<std::sync::mpsc::Receiver<Result<(bool, String, String), String>>>,
     /// Колбэки завершения фоновых задач (DoH/PowerShell и т.п.), выполняются в UI-потоке.
     pub bg_rx: Vec<std::sync::mpsc::Receiver<Box<dyn FnOnce(&mut App) + Send>>>,
+    /// Сохраняемое состояние интерфейса (вкладка, аккордеоны, фильтр ленты).
+    pub ui_state: UiState,
+    ui_state_saved: String,
+    /// Раскрытые группы в ленте активности.
+    pub expanded_events: HashSet<String>,
+    pub compat_search: String,
+    ui_scale_used: u32,
+    tray_tg_error: bool,
+    doh_retry_busy: bool,
 }
 
 pub fn resolve_light(pref: &str) -> bool {
@@ -168,14 +251,19 @@ impl App {
         let light = resolve_light(&cfg.theme);
         let p = Palette::for_mode(light);
         p.apply(&cc.egui_ctx);
+        cc.egui_ctx.set_zoom_factor(cfg.ui_scale as f32 / 100.0);
+        let ui_scale_used = cfg.ui_scale;
         let compact = cfg.compact;
         let theme_pref_used = cfg.theme.clone();
         let lang_used = cfg.lang.clone();
         let tg_cf_edit = cfg.tg_proxy_cf_domains.clone();
         let tg_worker_edit = cfg.tg_proxy_worker_domains.clone();
+        let ui_state = UiState::load(&backend.paths.data_dir);
+        let ui_state_saved = serde_json::to_string(&ui_state).unwrap_or_default();
+        let start_tab = Tab::from_key(&ui_state.tab).unwrap_or(Tab::Dashboard);
         let mut app = App {
             backend,
-            tab: Tab::Dashboard,
+            tab: start_tab,
             cfg,
             snap,
             p,
@@ -212,6 +300,13 @@ impl App {
             tray_retry_at: None,
             update_rx: None,
             bg_rx: Vec::new(),
+            ui_state,
+            ui_state_saved,
+            expanded_events: HashSet::new(),
+            compat_search: String::new(),
+            ui_scale_used,
+            tray_tg_error: false,
+            doh_retry_busy: false,
         };
         let hwnd = main_window_hwnd(cc);
         tray::init_service(
@@ -279,9 +374,13 @@ impl App {
                     crate::doh::apply_system(&data_dir)
                 };
                 match res {
-                    Ok(msg) => ctrl.push_event(1, crate::i18n::t("DoH применён при старте"), &msg),
+                    Ok(msg) => {
+                        ctrl.set_doh_start_error(None);
+                        ctrl.push_event(1, crate::i18n::t("DoH применён при старте"), &msg);
+                    }
                     Err(e) => {
                         let m = crate::i18n::fmt_t("DoH не применён при старте: {}", &[format!("{}", e)]);
+                        ctrl.set_doh_start_error(Some(m.clone()));
                         ctrl.push_event(3, crate::i18n::t("DoH не применён при старте"), &m);
                     }
                 }
@@ -402,6 +501,47 @@ impl App {
         let exe_l = exe.to_ascii_lowercase();
         self.set_cfg(|c| c.protected_apps.retain(|x| !x.eq_ignore_ascii_case(&exe_l)));
         self.toast(Some(crate::i18n::fmt_t("«{}» убран из ручного списка", &[format!("{}", exe)])));
+    }
+
+    /// Повторить применение DoH из уведомления об ошибке (кнопка «Повторить»).
+    pub fn retry_doh(&mut self, ctx: &egui::Context) {
+        if self.doh_retry_busy {
+            return;
+        }
+        self.doh_retry_busy = true;
+        let data_dir = self.backend.paths.data_dir.clone();
+        let proxy = self.cfg.doh_proxy;
+        let ctx = ctx.clone();
+        self.spawn_bg(&ctx, move || {
+            let res = if proxy {
+                match crate::dns_proxy::start() {
+                    Ok(()) => crate::doh::apply_system_local(&data_dir),
+                    Err(e) => Err(crate::i18n::fmt_t(
+                        "Локальный DNS-прокси не запущен: {} (порт 53 занят другим приложением?)",
+                        &[e],
+                    )),
+                }
+            } else {
+                crate::doh::apply_system(&data_dir)
+            };
+            Box::new(move |app: &mut App| {
+                app.doh_retry_busy = false;
+                match res {
+                    Ok(msg) => {
+                        app.set_cfg(|c| c.doh_enabled = true);
+                        app.backend.set_doh_start_error(None);
+                        app.backend.push_event(1, crate::i18n::t("DoH включён"), &msg);
+                        app.toast(Some(msg));
+                    }
+                    Err(e) => {
+                        let m = crate::i18n::fmt_t("DoH не применён при старте: {}", &[format!("{}", e)]);
+                        app.backend.set_doh_start_error(Some(m.clone()));
+                        app.backend.push_event(3, crate::i18n::t("DoH не применён при старте"), &m);
+                        app.toast(Some(util::truncate_chars(&m, 140)));
+                    }
+                }
+            })
+        });
     }
 
     fn render(&mut self, ctx: &egui::Context) {
@@ -920,16 +1060,23 @@ impl eframe::App for App {
                 }
             }
         }
+        let tg_has_error = self.snap.tg_proxy.error.is_some();
         if self.cfg.lang != self.lang_used {
             self.lang_used = self.cfg.lang.clone();
             crate::i18n::set_english(self.cfg.lang == "en");
-            self.tray = tray::Tray::new();
+            self.tray = tray::Tray::new_with(tg_has_error);
+            self.tray_tg_error = tg_has_error;
             if self.tray.is_some() {
                 self.tray_retry_at = None;
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                 crate::i18n::t("Просвет").to_string(),
             ));
+        }
+        // Ошибка Telegram-прокси → в меню трея появляется пункт «Повторить подбор».
+        if self.tray.is_some() && tg_has_error != self.tray_tg_error {
+            self.tray = tray::Tray::new_with(tg_has_error);
+            self.tray_tg_error = tg_has_error;
         }
         // Если трей не создался при старте (например, Explorer ещё не готов
         // после входа в Windows) — периодически пробуем снова.
@@ -939,7 +1086,8 @@ impl eframe::App for App {
                 .map(|t| Instant::now() >= t)
                 .unwrap_or(true);
             if due {
-                self.tray = tray::Tray::new();
+                self.tray = tray::Tray::new_with(tg_has_error);
+                self.tray_tg_error = tg_has_error;
                 if self.tray.is_some() {
                     self.tray_retry_at = None;
                 } else {
@@ -972,6 +1120,10 @@ impl eframe::App for App {
                     self.show_main_window(ctx);
                     self.tab = Tab::Compat;
                 }
+                tray::TrayAction::TgReprobe => {
+                    // Сам запрос уже отправлен фоновым обработчиком меню трея.
+                    self.toast(Some(crate::i18n::t("Повторяю подбор транспорта Telegram-прокси…").into()));
+                }
                 tray::TrayAction::Quit => {
                     self.closing = true;
                     self.backend.stop();
@@ -990,7 +1142,26 @@ impl eframe::App for App {
                     Status::Stopped => crate::i18n::t("обход выключен").to_string(),
                 }
             };
-            t.set_tooltip(&crate::i18n::fmt_t("Просвет · {}", &[format!("{}", st)]));
+            let mut tip = crate::i18n::fmt_t("Просвет · {}", &[format!("{}", st)]);
+            if let Status::Running { strategy, .. } = &self.snap.status {
+                let em = if self.cfg.engine_mode == "native" { "native" } else { "compat" };
+                tip.push_str(&format!(" · {} {}", em, strategy));
+            }
+            let tg = &self.snap.tg_proxy;
+            if tg.error.is_some() {
+                tip.push_str(&format!(" · {}", crate::i18n::t("Telegram-прокси: ошибка")));
+            } else if tg.running {
+                tip.push_str(&format!(
+                    " · {} ({})",
+                    crate::i18n::t("Telegram-прокси: работает"),
+                    tg.transport
+                ));
+            } else if tg.enabled {
+                tip.push_str(&format!(" · {}", crate::i18n::t("Telegram-прокси: запуск")));
+            } else {
+                tip.push_str(&format!(" · {}", crate::i18n::t("Telegram-прокси: выключен")));
+            }
+            t.set_tooltip(&tip);
         }
         if self.cfg.theme != self.theme_pref_used {
             self.theme_pref_used = self.cfg.theme.clone();
@@ -1000,6 +1171,10 @@ impl eframe::App for App {
                 self.p = Palette::for_mode(light);
                 self.p.apply(ctx);
             }
+        }
+        if self.cfg.ui_scale != self.ui_scale_used {
+            self.ui_scale_used = self.cfg.ui_scale;
+            ctx.set_zoom_factor(self.cfg.ui_scale as f32 / 100.0);
         }
         self.compact = self.cfg.compact;
 
@@ -1031,6 +1206,17 @@ impl eframe::App for App {
             } else {
                 self.closing = true;
                 self.backend.stop();
+            }
+        }
+
+        // Сохраняем состояние интерфейса (вкладка, аккордеоны, фильтр ленты)
+        // при любом изменении — переживает перезапуск и обновление.
+        self.ui_state.tab = self.tab.key().to_string();
+        if let Ok(now) = serde_json::to_string(&self.ui_state) {
+            if now != self.ui_state_saved {
+                if self.ui_state.save(&self.backend.paths.data_dir) {
+                    self.ui_state_saved = now;
+                }
             }
         }
 

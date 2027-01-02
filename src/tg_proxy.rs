@@ -42,6 +42,8 @@ pub struct Info {
     /// `tg://proxy?server=127.0.0.1&port=...&secret=dd...`
     pub link: String,
     pub error: Option<String>,
+    /// Выбранный транспорт для UI: `auto → tls`, `manual → plain-http` и т.п.
+    pub transport: String,
 }
 
 impl Default for Info {
@@ -53,6 +55,7 @@ impl Default for Info {
             port: DEFAULT_PORT,
             link: String::new(),
             error: None,
+            transport: String::new(),
         }
     }
 }
@@ -64,6 +67,7 @@ struct Shared {
     port: u16,
     link: String,
     error: Option<String>,
+    transport: String,
 }
 
 struct RunHandle {
@@ -223,13 +227,14 @@ impl TgProxy {
         }
     }
 
-    /// Принудительный перезапуск (смена сети, выход из сна).
+    /// Принудительный перезапуск (смена сети, выход из сна, «Повторить подбор»).
     pub fn force_restart(&mut self) {
         self.stop();
         self.key.clear();
         self.transport = None;
         self.probe_rx = None;
         self.reprobe_at = None;
+        invalidate_transport_cache();
         let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         *sh = Shared::default();
     }
@@ -271,6 +276,7 @@ impl TgProxy {
             port: if sh.port != 0 { sh.port } else { DEFAULT_PORT },
             link: sh.link.clone(),
             error: sh.error.clone(),
+            transport: sh.transport.clone(),
         }
     }
 
@@ -281,6 +287,7 @@ impl TgProxy {
             cfg.tg_proxy_port
         };
         let port = pick_port(preferred);
+        let mode = if cfg.tg_proxy_auto_transport { "auto" } else { "manual" };
         {
             let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             *sh = Shared {
@@ -289,6 +296,7 @@ impl TgProxy {
                 port,
                 link: String::new(),
                 error: None,
+                transport: format!("{} → {}", mode, transport.label()),
             };
         }
         let args = build_args(cfg, port, &cfg.tg_proxy_secret, transport);
@@ -563,6 +571,14 @@ fn transport_probe_hosts(cfg: &Config) -> Vec<String> {
 
 type TransportCache = Mutex<Option<(String, Instant, CfTransport, bool)>>;
 static TRANSPORT_CACHE: std::sync::OnceLock<TransportCache> = std::sync::OnceLock::new();
+
+/// Сбросить кэш автоподбора (ручной «Повторить подбор»).
+pub fn invalidate_transport_cache() {
+    let cache = TRANSPORT_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cache.lock() {
+        *g = None;
+    }
+}
 
 fn transport_cache_key(cfg: &Config) -> String {
     format!(

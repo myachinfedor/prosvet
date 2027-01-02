@@ -98,7 +98,7 @@ pub struct TestReport {
 }
 
 /// Результат проверки здоровья (health-check): доступность через текущий обход.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthReport {
     pub when: String,
     pub ok: usize,
@@ -127,6 +127,64 @@ fn load_history(paths: &Paths) -> Vec<HistoryEntry> {
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<HistoryEntry>>(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_default()
+}
+
+/// Кэш последних проверок сервисов (полные отчёты, до 5 штук).
+fn check_history_file(paths: &Paths) -> PathBuf {
+    paths.data_dir.join("check_history.json")
+}
+
+fn load_check_history(paths: &Paths) -> Vec<CheckReport> {
+    let mut h: Vec<CheckReport> = std::fs::read_to_string(check_history_file(paths))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<CheckReport>>(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default();
+    h.truncate(5);
+    h
+}
+
+fn save_check_history(paths: &Paths, history: &[CheckReport]) {
+    if let Ok(data) = serde_json::to_string(history) {
+        let path = check_history_file(paths);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, data).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Последний health-check (кэш между запусками).
+fn health_file(paths: &Paths) -> PathBuf {
+    paths.data_dir.join("last_health.json")
+}
+
+fn load_last_health(paths: &Paths) -> Option<HealthReport> {
+    std::fs::read_to_string(health_file(paths))
+        .ok()
+        .and_then(|s| serde_json::from_str::<HealthReport>(s.trim_start_matches('\u{feff}')).ok())
+}
+
+fn save_last_health(paths: &Paths, report: &HealthReport) {
+    if let Ok(data) = serde_json::to_string(report) {
+        let _ = std::fs::write(health_file(paths), data);
+    }
+}
+
+/// Запрос на повторный подбор WARP (кнопка «Повторить подбор» в уведомлении).
+static WARP_RETRY: AtomicBool = AtomicBool::new(false);
+/// Ошибка WARP, которую пользователь попросил больше не показывать.
+static WARP_DISMISSED: Mutex<Option<String>> = Mutex::new(None);
+
+/// Единая сводка по проверке сервисов: (ok, total, средняя задержка успешных, мс).
+pub fn report_summary(rep: &CheckReport) -> (usize, usize, u64) {
+    let total = rep.results.len();
+    let ok_ms: Vec<u64> = rep.results.iter().filter(|r| r.ok).map(|r| r.ms).collect();
+    let avg = if ok_ms.is_empty() {
+        0
+    } else {
+        ok_ms.iter().sum::<u64>() / ok_ms.len() as u64
+    };
+    (rep.ok_count, total, avg)
 }
 
 fn record_history(
@@ -245,6 +303,8 @@ pub struct Snapshot {
     pub checks_done: u32,
     pub shield_running: Vec<ProtectedHit>,
     pub report: Option<CheckReport>,
+    /// История последних проверок сервисов (новые сверху, до 5) — из кэша на диске.
+    pub check_history: Vec<CheckReport>,
     pub test: Option<TestReport>,
     pub test_progress: Option<(usize, usize, String)>,
     /// Живые счётчики native-движка (пакеты/профили/ошибки), пока он запущен.
@@ -276,6 +336,10 @@ pub struct Snapshot {
     pub diag_busy: bool,
     /// результат сбора диагностики: (ok, путь к zip или текст ошибки)
     pub diag_result: Option<(bool, String)>,
+    /// последняя ошибка применения DoH при старте (для кнопки «Повторить»)
+    pub doh_start_error: Option<String>,
+    /// последняя ошибка встроенного WARP для Apex (для кнопок «Повторить»/«Пропустить»)
+    pub warp_error: Option<String>,
 }
 
 enum Cmd {
@@ -294,6 +358,13 @@ enum Cmd {
     /// End-to-end проверка встроенного Telegram-прокси (Prosvet-cli tg-check).
     RunTgCheck,
     TgCheckDone { ok: bool, detail: String },
+    /// Повторить автоподбор транспорта Telegram-прокси (сброс кэша + перезапуск).
+    TgReprobe,
+    /// Повторить подбор WARP / скрыть уведомление о его недоступности.
+    WarpRetry,
+    WarpDismiss,
+    /// Результат применения DoH при старте: Some(ошибка) | None (успех/сброс).
+    DohStartResult(Option<String>),
     CollectDiagnostics,
     DiagDone { ok: bool, path: String },
     RunAutopilot,
@@ -2348,10 +2419,18 @@ fn controller_loop(
                     };
                     let ok = report.ok_count;
                     let total = report.results.len();
+                    let mut hist = {
+                        let s = snap.lock().unwrap();
+                        s.check_history.clone()
+                    };
+                    hist.insert(0, report.clone());
+                    hist.truncate(5);
+                    save_check_history(&paths, &hist);
                     upd_snap(&snap, |s| {
                         s.busy = None;
                         s.checks_done += 1;
                         s.report = Some(report.clone());
+                        s.check_history = hist;
                     });
                     push_event(
                         &snap,
@@ -2377,15 +2456,17 @@ fn controller_loop(
                     health_busy = false;
                     last_health = Instant::now();
                     let c = lock_cfg(&cfg);
+                    let hr = HealthReport {
+                        when: util::now_hm(),
+                        ok,
+                        total,
+                        avg_ms,
+                        failed: failed.clone(),
+                        confirmed: false,
+                    };
+                    save_last_health(&paths, &hr);
                     upd_snap(&snap, |s| {
-                        s.health = Some(HealthReport {
-                            when: util::now_hm(),
-                            ok,
-                            total,
-                            avg_ms,
-                            failed: failed.clone(),
-                            confirmed: false,
-                        });
+                        s.health = Some(hr);
                         if manual {
                             s.busy = None;
                         }
@@ -2450,15 +2531,17 @@ fn controller_loop(
                     last_health = Instant::now();
                     let c = lock_cfg(&cfg);
                     let still_degraded = total > 0 && ok < total;
+                    let hr = HealthReport {
+                        when: util::now_hm(),
+                        ok,
+                        total,
+                        avg_ms,
+                        failed: failed.clone(),
+                        confirmed: still_degraded,
+                    };
+                    save_last_health(&paths, &hr);
                     upd_snap(&snap, |s| {
-                        s.health = Some(HealthReport {
-                            when: util::now_hm(),
-                            ok,
-                            total,
-                            avg_ms,
-                            failed: failed.clone(),
-                            confirmed: still_degraded,
-                        });
+                        s.health = Some(hr);
                     });
                     if still_degraded
                         && c.auto_switch
@@ -2595,6 +2678,32 @@ fn controller_loop(
                         );
                         push_event(&snap, 3, "Telegram-прокси не отвечает", &d);
                     }
+                }
+                Cmd::TgReprobe => {
+                    tg.force_restart();
+                    push_event(
+                        &snap,
+                        0,
+                        "Telegram-прокси: повторный подбор транспорта",
+                        crate::i18n::t("Проверяю TLS (443) и plain WebSocket (80) заново"),
+                    );
+                }
+                Cmd::WarpRetry => {
+                    WARP_RETRY.store(true, Ordering::SeqCst);
+                    if let Ok(mut d) = WARP_DISMISSED.lock() {
+                        *d = None;
+                    }
+                    upd_snap(&snap, |s| s.warp_error = None);
+                }
+                Cmd::WarpDismiss => {
+                    let err = snap.lock().ok().and_then(|s| s.warp_error.clone());
+                    if let Ok(mut d) = WARP_DISMISSED.lock() {
+                        *d = err;
+                    }
+                    upd_snap(&snap, |s| s.warp_error = None);
+                }
+                Cmd::DohStartResult(err) => {
+                    upd_snap(&snap, |s| s.doh_start_error = err);
                 }
                 Cmd::CollectDiagnostics => {
                     let busy = snap.lock().map(|s| s.diag_busy).unwrap_or(false);
@@ -2786,6 +2895,12 @@ impl BackendControl {
             .tx
             .send(Cmd::PushEvent(kind, title.to_string(), detail.to_string()));
     }
+    pub fn tg_reprobe(&self) {
+        let _ = self.tx.send(Cmd::TgReprobe);
+    }
+    pub fn set_doh_start_error(&self, err: Option<String>) {
+        let _ = self.tx.send(Cmd::DohStartResult(err));
+    }
     /// Остановить движок/Telegram-прокси и дождаться завершения контроллера.
     pub fn shutdown_and_wait(&self, timeout: Duration) {
         AUTOPILOT_CANCEL.store(true, Ordering::Relaxed);
@@ -2838,6 +2953,9 @@ impl Backend {
             }
         }
         let elevated = procs::is_elevated();
+        let check_history = load_check_history(&paths);
+        let report = check_history.first().cloned();
+        let health = load_last_health(&paths);
         let initial = Snapshot {
             status: Status::Stopped,
             started_at: None,
@@ -2846,11 +2964,12 @@ impl Backend {
             pauses: 0,
             checks_done: 0,
             shield_running: Vec::new(),
-            report: None,
+            report,
+            check_history,
             test: None,
             test_progress: None,
             native_stats: None,
-            health: None,
+            health,
             history: load_history(&paths),
             busy: None,
             paused_until: None,
@@ -2868,6 +2987,8 @@ impl Backend {
             tg_check: None,
             diag_busy: false,
             diag_result: None,
+            doh_start_error: None,
+            warp_error: None,
         };
         let cfg = Arc::new(Mutex::new(cfg));
         let snap = Arc::new(Mutex::new(initial));
@@ -2929,6 +3050,14 @@ impl Backend {
                             written = desired.to_string();
                         }
                     }
+                    // Кнопка «Повторить подбор» в уведомлении о недоступности WARP.
+                    if WARP_RETRY.swap(false, Ordering::SeqCst) {
+                        fail_reported.clear();
+                        written.clear();
+                        if let Ok(mut s) = s2.lock() {
+                            s.warp_error = None;
+                        }
+                    }
                     // Статус из движка: off | starting | on | failed: ...
                     let status = std::fs::read_to_string(&status_path)
                         .unwrap_or_default()
@@ -2944,20 +3073,48 @@ impl Backend {
                             ));
                             was_active = true;
                             fail_reported.clear();
+                            if let Ok(mut s) = s2.lock() {
+                                s.warp_error = None;
+                            }
+                            if let Ok(mut d) = WARP_DISMISSED.lock() {
+                                *d = None;
+                            }
                         } else if let Some(err) = status.strip_prefix("failed:") {
                             let err = err.trim();
-                            if want && !err.is_empty() && fail_reported != err {
-                                fail_reported = err.to_string();
-                                let _ = tx2.send(Cmd::PushEvent(
-                                    3,
-                                    crate::i18n::t("Встроенный WARP недоступен — Apex идёт напрямую").into(),
-                                    err.to_string(),
-                                ));
+                            if want && !err.is_empty() {
+                                let dismissed = WARP_DISMISSED
+                                    .lock()
+                                    .ok()
+                                    .and_then(|d| d.clone())
+                                    .is_some_and(|d| d == err);
+                                if !dismissed {
+                                    if let Ok(mut s) = s2.lock() {
+                                        s.warp_error = Some(err.to_string());
+                                    }
+                                }
+                                if fail_reported != err {
+                                    fail_reported = err.to_string();
+                                    let _ = tx2.send(Cmd::PushEvent(
+                                        3,
+                                        crate::i18n::t("Встроенный WARP недоступен — Apex идёт напрямую").into(),
+                                        err.to_string(),
+                                    ));
+                                }
+                            }
+                        } else if status == "starting" || status == "off" {
+                            if let Ok(mut s) = s2.lock() {
+                                s.warp_error = None;
                             }
                         }
                     }
                     if !want {
                         fail_reported.clear();
+                        if let Ok(mut s) = s2.lock() {
+                            s.warp_error = None;
+                        }
+                        if let Ok(mut d) = WARP_DISMISSED.lock() {
+                            *d = None;
+                        }
                         if was_active {
                             was_active = false;
                             let _ = tx2.send(Cmd::PushEvent(
@@ -3095,6 +3252,18 @@ impl Backend {
         let _ = self
             .tx
             .send(Cmd::PushEvent(kind, title.to_string(), detail.to_string()));
+    }
+    pub fn tg_reprobe(&self) {
+        let _ = self.tx.send(Cmd::TgReprobe);
+    }
+    pub fn retry_warp(&self) {
+        let _ = self.tx.send(Cmd::WarpRetry);
+    }
+    pub fn dismiss_warp(&self) {
+        let _ = self.tx.send(Cmd::WarpDismiss);
+    }
+    pub fn set_doh_start_error(&self, err: Option<String>) {
+        let _ = self.tx.send(Cmd::DohStartResult(err));
     }
 }
 

@@ -17,6 +17,7 @@ pub enum TrayAction {
     Check,
     Autopilot,
     Compat,
+    TgReprobe,
     Quit,
 }
 
@@ -29,6 +30,7 @@ impl TrayAction {
             "check" => Some(TrayAction::Check),
             "autopilot" => Some(TrayAction::Autopilot),
             "compat" => Some(TrayAction::Compat),
+            "tg_reprobe" => Some(TrayAction::TgReprobe),
             "quit" => Some(TrayAction::Quit),
             _ => None,
         }
@@ -295,6 +297,11 @@ pub fn init_service(ctrl: BackendControl, ctx: eframe::egui::Context, hwnd: isiz
                     queue_ui(TrayAction::Compat);
                     ctx.request_repaint();
                 }
+                TrayAction::TgReprobe => {
+                    ctrl.tg_reprobe();
+                    queue_ui(TrayAction::TgReprobe);
+                    ctx.request_repaint();
+                }
                 TrayAction::Quit => quit_now(&ctrl, &data_dir),
             }
         }
@@ -375,6 +382,11 @@ fn make_icon() -> Option<Icon> {
 
 impl Tray {
     pub fn new() -> Option<Tray> {
+        Tray::new_with(false)
+    }
+
+    /// `tg_error = true` добавляет в меню пункт «Ошибка прокси — повторить подбор».
+    pub fn new_with(tg_error: bool) -> Option<Tray> {
         let menu = Menu::new();
         let show = MenuItem::with_id("show", crate::i18n::t("Открыть Просвет"), true, None);
         let toggle = MenuItem::with_id("toggle", crate::i18n::t("Вкл / выкл обход"), true, None);
@@ -382,13 +394,26 @@ impl Tray {
         let check = MenuItem::with_id("check", crate::i18n::t("Проверить сервисы"), true, None);
         let autopilot = MenuItem::with_id("autopilot", crate::i18n::t("Автопилот стратегий"), true, None);
         let compat = MenuItem::with_id("compat", crate::i18n::t("Совместимость"), true, None);
+        let tg_retry = MenuItem::with_id(
+            "tg_reprobe",
+            crate::i18n::t("Ошибка прокси — повторить подбор"),
+            true,
+            None,
+        );
         let quit = MenuItem::with_id("quit", crate::i18n::t("Выход"), true, None);
         let sep1 = PredefinedMenuItem::separator();
         let sep2 = PredefinedMenuItem::separator();
-        menu.append_items(&[
-            &show, &sep1, &toggle, &pause, &check, &autopilot, &compat, &sep2, &quit,
-        ])
-        .ok()?;
+        if tg_error {
+            menu.append_items(&[
+                &show, &sep1, &toggle, &pause, &check, &tg_retry, &autopilot, &compat, &sep2, &quit,
+            ])
+            .ok()?;
+        } else {
+            menu.append_items(&[
+                &show, &sep1, &toggle, &pause, &check, &autopilot, &compat, &sep2, &quit,
+            ])
+            .ok()?;
+        }
         let icon = make_icon()?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
