@@ -3573,6 +3573,7 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         bold(ui, crate::i18n::fmt_t("Просвет {}", &[format!("{}", crate::VERSION)]), 15.0, p.text);
                         dim_label(ui, crate::i18n::t("Разработано компанией Flow Labs Team"), 12.0, p.muted);
+                        dim_label(ui, crate::i18n::t("Flow Labs — поток, который меняет привычное."), 12.0, p.dim);
                         dim_label(ui, crate::i18n::t("Rust · egui · Windows 10/11 · MIT · без телеметрии и рекламы"), 12.0, p.muted);
                         dim_label(ui, crate::i18n::t("Движок: zapret2 (bol-van) · стратегии и списки: Flowseal · драйвер: WinDivert"), 12.0, p.dim);
                     });

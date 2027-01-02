@@ -566,6 +566,7 @@ pub fn t(s: &'static str) -> &'static str {
         "Список хранится в настройках (config.json) и применяется без перезапуска движка." => "The list is stored in settings (config.json) and applied without restarting the engine.",
         "Дождитесь завершения операции DoH" => "Wait for the DoH operation to finish",
         "Разработано компанией Flow Labs Team" => "Developed by Flow Labs Team",
+        "Flow Labs — поток, который меняет привычное." => "Flow Labs — we create the flow that changes the familiar.",
         "МБ" => "MB",
         "КБ" => "KB",
         "Б" => "B",
