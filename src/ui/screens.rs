@@ -3325,12 +3325,12 @@ impl App {
                 ui.add_space(4.0);
                 hline(ui, &p);
                 ui.add_space(6.0);
-                sb(ui, crate::i18n::t("Встроенный WARP (Cloudflare WireGuard)"), 13.5, p.text);
+                sb(ui, crate::i18n::t("Встроенный WARP (WireGuard / MASQUE)"), 13.5, p.text);
                 ui.add_space(2.0);
                 ui.add(
                     egui::Label::new(
                         RichText::new(crate::i18n::t(
-                            "Туннель Cloudflare WARP для обхода IP-геоблокировок. Работает только в native-режиме при включённом обходе; при недоступности WARP трафик идёт напрямую (fail-open).",
+                            "Туннель Cloudflare WARP для обхода IP-геоблокировок (WireGuard, а если провайдер режет его данные — MASQUE поверх HTTP/2/TLS 443). Работает только в native-режиме при включённом обходе; при недоступности WARP трафик идёт напрямую (fail-open).",
                         ))
                         .size(12.0)
                         .color(p.muted),

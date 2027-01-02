@@ -660,16 +660,7 @@ pub fn run_intercept(
                         let res = if cancelled() {
                             Err("preflight cancelled".to_string())
                         } else {
-                            crate::warp_tunnel::load_or_register(&dir).and_then(|_| {
-                                if cancelled() {
-                                    Err("preflight cancelled".to_string())
-                                } else {
-                                    crate::warp_tunnel::WarpTunnel::start_cancellable(
-                                        &dir,
-                                        cancel.clone(),
-                                    )
-                                }
-                            })
+                            crate::warp_tunnel::WarpTunnel::start_cancellable(&dir, cancel.clone())
                         };
                         if let Err(e) = &res {
                             if let Some(d) = log_dir.as_ref() {

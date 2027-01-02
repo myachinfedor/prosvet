@@ -20,6 +20,7 @@ pub mod theme;
 pub mod ui;
 pub mod update;
 pub mod util;
+pub mod warp_masque;
 pub mod warp_tunnel;
 pub mod windivert;
 

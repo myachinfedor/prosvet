@@ -949,6 +949,9 @@ pub struct WarpTunnel {
     tcp_seen: HashMap<u32, Instant>,
     wg_buf: Vec<u8>,
     udp_buf: Vec<u8>,
+    /// Если Some — транспорт MASQUE (HTTP/2 CONNECT-IP, TCP 443); поля
+    /// WireGuard выше в этом случае не используются.
+    masque: Option<crate::warp_masque::MasqueTunnel>,
     ready: bool,
     ready_logged: bool,
     fail_open: bool,
@@ -1017,7 +1020,20 @@ impl WarpTunnel {
                 .map(|c| c.load(Ordering::Relaxed))
                 .unwrap_or(false)
         };
-        let mut cfg = load_config(data_dir).ok_or_else(|| "нет warp_config.json".to_string())?;
+        // Сначала пробуем MASQUE (HTTP/2 CONNECT-IP поверх TCP 443): он
+        // проходит там, где DPI режет WireGuard-данные. Если MASQUE не
+        // поднялся — откатываемся на обычный WireGuard.
+        let masque_error: Option<String> = match Self::try_start_masque(data_dir, cancel.as_ref()) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                append_log(data_dir, &format!("preflight MASQUE failed: {}", e));
+                if cancelled() {
+                    return Err("preflight cancelled".into());
+                }
+                Some(e)
+            }
+        };
+        let mut cfg = load_or_register(data_dir)?;
         let priv_bytes = decode_key32(&cfg.private_key, "private_key")?;
         let peer_bytes = decode_key32(&cfg.peer_public_key, "peer_public_key")?;
         let own_public = *PublicKey::from(&StaticSecret::from(priv_bytes)).as_bytes();
@@ -1340,10 +1356,16 @@ impl WarpTunnel {
                     &[format!("{}", replies_total), format!("{}", reply_errors)],
                 )
             };
-            let msg = format!(
-                "preflight failed: no working WARP tunnel (tried {} endpoints): {}",
-                tried, reason
-            );
+            let msg = match &masque_error {
+                Some(me) => format!(
+                    "preflight failed: no working WARP tunnel (tried {} endpoints): {}; MASQUE: {}",
+                    tried, reason, me
+                ),
+                None => format!(
+                    "preflight failed: no working WARP tunnel (tried {} endpoints): {}",
+                    tried, reason
+                ),
+            };
             append_log(data_dir, &msg);
             println!("warp-tunnel: {}", msg);
             return Err(msg);
@@ -1383,6 +1405,7 @@ impl WarpTunnel {
             tcp_seen: HashMap::new(),
             wg_buf,
             udp_buf,
+            masque: None,
             ready: true,
             ready_logged: true,
             fail_open: false,
@@ -1406,6 +1429,160 @@ impl WarpTunnel {
             tcp_reset: 0,
         };
         Ok((wt, filter))
+    }
+
+    fn try_start_masque(
+        data_dir: &Path,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(WarpTunnel, String), String> {
+        // Ограничиваем весь MASQUE-preflight по времени: если API/443
+        // недоступны, не ждём минутами, а откатываемся на WireGuard.
+        let dir = data_dir.to_path_buf();
+        let cancel_owned = cancel.cloned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("warp-masque-pre".into())
+            .spawn(move || {
+                let _ = tx.send(Self::try_start_masque_inner(&dir, cancel_owned.as_ref()));
+            })
+            .map_err(|e| format!("masque preflight thread: {}", e))?;
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(r) => r,
+            Err(_) => Err("таймаут 10 с (API или TCP 443 недоступны)".into()),
+        }
+    }
+
+    fn try_start_masque_inner(
+        data_dir: &Path,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(WarpTunnel, String), String> {
+        let cfg = crate::warp_masque::load_or_register(data_dir)?;
+        let endpoint: SocketAddr = cfg
+            .endpoint
+            .trim()
+            .parse()
+            .map_err(|e| format!("endpoint '{}': {}", cfg.endpoint, e))?;
+        // Cloudflare за одним anycast IP иногда отдаёт разные сертификаты
+        // (ключ не совпадает с запиненным в конфиге) — как и usque, пробуем
+        // переподключиться, пока не попадём на нужный backend.
+        let mut tun_opt: Option<crate::warp_masque::MasqueTunnel> = None;
+        let mut last_err = String::new();
+        for attempt in 0..8 {
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                return Err("preflight cancelled".into());
+            }
+            match crate::warp_masque::connect(data_dir, &cfg) {
+                Ok(t) => {
+                    tun_opt = Some(t);
+                    break;
+                }
+                Err(e) => {
+                    append_log(
+                        data_dir,
+                        &format!("masque connect attempt {} failed: {}", attempt + 1, e),
+                    );
+                    let retryable =
+                        e.contains("UnknownIssuer") || e.contains("certificate") || e.contains("BadEncoding");
+                    last_err = e;
+                    if !retryable {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+        let tun = tun_opt.ok_or(last_err)?;
+        let warp_ip: Ipv4Addr = cfg
+            .address_v4
+            .trim()
+            .parse()
+            .map_err(|e| format!("address_v4 '{}': {}", cfg.address_v4, e))?;
+        let probe = build_udp_probe(warp_ip);
+        if probe.is_empty() || !tun.send(probe) {
+            return Err("не удалось отправить проверочный пакет".into());
+        }
+        let deadline = Instant::now() + DATA_PROBE_TIMEOUT;
+        let mut got = false;
+        while Instant::now() < deadline {
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                return Err("preflight cancelled".into());
+            }
+            if !tun.is_alive() {
+                return Err(format!(
+                    "соединение закрыто ({})",
+                    tun.close_reason().unwrap_or_else(|| "нет данных".into())
+                ));
+            }
+            if tun.try_recv().is_some() {
+                got = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !got {
+            return Err("handshake есть, но данные через WARP не идут".into());
+        }
+        append_log(
+            data_dir,
+            &format!(
+                "preflight ok: MASQUE (HTTP/2 CONNECT-IP) endpoint={} warp_ip={}",
+                endpoint, warp_ip
+            ),
+        );
+        let filter = format!(
+            "outbound and (tcp.DstPort != 0 or udp.DstPort != 0) and (ip.DstAddr != {} or tcp.DstPort != 443)",
+            endpoint.ip()
+        );
+        let outer = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind: {}", e))?;
+        let now = Instant::now();
+        let log_path = data_dir.join("logs").join("warp_tunnel.log");
+        let dummy_priv = StaticSecret::from([7u8; 32]);
+        let dummy_peer = PublicKey::from(&StaticSecret::from([9u8; 32]));
+        let tunn = Tunn::new(dummy_priv, dummy_peer, None, None, 1, None);
+        let wt = WarpTunnel {
+            tunn,
+            outer,
+            endpoint,
+            endpoint_ip: endpoint.ip(),
+            reserved: [0; 3],
+            reserved_mode: WgReservedMode::Standard,
+            peer_public: [0; 32],
+            own_public: [0; 32],
+            cookie: None,
+            last_mac1: None,
+            warp_ip,
+            nat: HashMap::new(),
+            tcp_seen: HashMap::new(),
+            wg_buf: vec![0u8; 65535 + 64],
+            udp_buf: vec![0u8; 65535],
+            masque: Some(tun),
+            ready: true,
+            ready_logged: true,
+            fail_open: false,
+            fail_logged: false,
+            last_stats: now,
+            first_tx: None,
+            last_tx: None,
+            last_rx: Some(now),
+            no_reply_since: None,
+            cookie_at: None,
+            last_timer: now,
+            last_prune: now,
+            log_path,
+            tunneled_packets: 0,
+            inbound_packets: 0,
+            tcp_out: 0,
+            udp_out: 0,
+            tcp_in: 0,
+            udp_in: 0,
+            in_dropped: 0,
+            tcp_reset: 0,
+        };
+        Ok((wt, filter))
+    }
+
+    pub fn is_masque(&self) -> bool {
+        self.masque.is_some()
     }
 
     pub fn fail_open(&self) -> bool {
@@ -1556,6 +1733,30 @@ impl WarpTunnel {
         if self.ready && self.no_reply_since.is_none() {
             self.no_reply_since = Some(now);
         }
+        if let Some(m) = &self.masque {
+            if !m.send(pkt.to_vec()) {
+                self.nat.remove(&nk);
+                self.fail_open = true;
+                if !self.fail_logged {
+                    self.fail_logged = true;
+                    self.log(&format!(
+                        "MASQUE send failed ({}), fail-open",
+                        m.close_reason().unwrap_or_else(|| "поток закрыт".into())
+                    ));
+                }
+                return true;
+            }
+            self.tunneled_packets += 1;
+            if proto == 6 {
+                self.tcp_out += 1;
+            } else {
+                self.udp_out += 1;
+            }
+            if let Some(k) = tcp_close_key {
+                self.tcp_seen.remove(&k);
+            }
+            return true;
+        }
         let cookie = self
             .cookie
             .as_ref()
@@ -1604,6 +1805,40 @@ impl WarpTunnel {
     /// Прочитать ответы WARP, расшифровать и вернуть входящие пакеты в стек.
     pub fn poll_inbound(&mut self, handle: &Handle) {
         if self.fail_open {
+            return;
+        }
+        if let Some(m) = &self.masque {
+            let now = Instant::now();
+            let mut any = false;
+            while let Some(mut inner) = m.try_recv() {
+                any = true;
+                self.ready = true;
+                self.inbound_packets += 1;
+                let proto = inner.get(9).copied().unwrap_or(0);
+                if inject_inbound(&mut inner, handle, &mut self.nat, self.warp_ip) {
+                    if proto == 6 {
+                        self.tcp_in += 1;
+                    } else {
+                        self.udp_in += 1;
+                    }
+                } else {
+                    self.in_dropped += 1;
+                }
+            }
+            if any {
+                self.last_rx = Some(now);
+                self.no_reply_since = None;
+            }
+            if !m.is_alive() {
+                self.fail_open = true;
+                if !self.fail_logged {
+                    self.fail_logged = true;
+                    self.log(&format!(
+                        "MASQUE closed ({}), fail-open",
+                        m.close_reason().unwrap_or_else(|| "поток закрыт".into())
+                    ));
+                }
+            }
             return;
         }
         loop {
@@ -1741,7 +1976,7 @@ impl WarpTunnel {
     /// Таймеры/keepalive/fail-open/сторож родителя. false — движку пора выйти.
     pub fn tick(&mut self) -> bool {
         let now = Instant::now();
-        if !self.fail_open && self.last_timer.elapsed() >= Duration::from_millis(100) {
+        if !self.fail_open && self.masque.is_none() && self.last_timer.elapsed() >= Duration::from_millis(100) {
             self.last_timer = now;
             match self.tunn.update_timers(&mut self.wg_buf) {
                 TunnResult::WriteToNetwork(data) => {
@@ -1927,11 +2162,15 @@ fn inject_inbound(
 /// выполнить реальный preflight-handshake с перебором endpoint'ов, не меняя
 /// маршрутизацию и не открывая WinDivert. Возвращает описание подключения.
 pub fn check_connection(data_dir: &Path) -> Result<String, String> {
-    load_or_register(data_dir)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let (tunnel, _filter) = WarpTunnel::start_cancellable(data_dir, cancel)?;
     Ok(format!(
-        "endpoint {} · WARP IP {}",
+        "{} · endpoint {} · WARP IP {}",
+        if tunnel.is_masque() {
+            "MASQUE (HTTP/2)"
+        } else {
+            "WireGuard"
+        },
         tunnel.endpoint(),
         tunnel.warp_ip()
     ))
