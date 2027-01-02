@@ -1,8 +1,8 @@
 {
-    "version":  "1.2.6",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.6/Prosvet.exe",
-    "sha256":  "349c6204af000c4ed434e07404f7575e16d8845005a5254d1697761a4d607497",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.6/Prosvet-cli.exe",
-    "sha256_cli":  "0af77dae60a8f514c1a24d3c1bb11442cc6c8cc5a2a52db73df1015bb2cab0af",
-    "notes":  "Prosvet 1.2.6: added Flow Labs Company developer credit line in About section"
+    "version":  "1.2.7",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.7/Prosvet.exe",
+    "sha256":  "3843c0676b77023b7d95738b24632845ed2d043eeb4334e27b2615e2e7ec182e",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.7/Prosvet-cli.exe",
+    "sha256_cli":  "b806bc853a9ff4739236b0fc5b0c3b81cd3fae2a203b7544fb5454b6c9c79513",
+    "notes":  "Prosvet 1.2.7: developer credit line changed to Flow Labs Team"
 }
