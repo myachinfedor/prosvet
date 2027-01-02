@@ -3330,7 +3330,7 @@ impl App {
                 ui.add(
                     egui::Label::new(
                         RichText::new(crate::i18n::t(
-                            "Туннель Cloudflare WARP для обхода IP-геоблокировок (WireGuard, а если провайдер режет его данные — MASQUE поверх HTTP/2/TLS 443). Работает только в native-режиме при включённом обходе; при недоступности WARP трафик идёт напрямую (fail-open).",
+                            "Туннель Cloudflare WARP для обхода IP-геоблокировок (WireGuard, а если провайдер режет его данные — MASQUE поверх HTTP/2/TLS 443 или HTTP/3 QUIC/UDP 443; при сбоях WARP-идентичность и endpoint'ы ротируются автоматически). Работает только в native-режиме при включённом обходе; при недоступности WARP трафик идёт напрямую (fail-open).",
                         ))
                         .size(12.0)
                         .color(p.muted),

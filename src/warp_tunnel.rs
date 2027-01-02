@@ -61,6 +61,10 @@ pub struct WarpConfig {
     /// перебираются при preflight, если основной endpoint не отвечает.
     #[serde(default)]
     pub alt_endpoints: Vec<String>,
+    /// Сколько подряд preflight-попыток не удалось (для ротации идентичности
+    /// и сдвига порядка endpoint'ов).
+    #[serde(default)]
+    pub fail_count: u32,
 }
 
 pub fn config_path(data_dir: &Path) -> PathBuf {
@@ -289,9 +293,26 @@ pub fn register(data_dir: &Path) -> Result<WarpConfig, String> {
         token,
         created: util::now_unix(),
         alt_endpoints,
+        fail_count: 0,
     };
     save_config_atomic(data_dir, &cfg)?;
     Ok(cfg)
+}
+
+/// Ротация WARP-идентичности WireGuard: текущий конфиг в backup, затем
+/// регистрация нового устройства (новый ключ/reserved).
+pub fn rotate_identity(data_dir: &Path) -> Result<WarpConfig, String> {
+    let _g = WARP_CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cur) = load_config(data_dir) {
+        if let Ok(json) = serde_json::to_string_pretty(&cur) {
+            let path = data_dir.join("warp_config.backup.json");
+            let tmp = data_dir.join(format!("warp_config.backup.json.tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+    register(data_dir)
 }
 
 fn save_config_atomic(data_dir: &Path, cfg: &WarpConfig) -> Result<(), String> {
@@ -968,9 +989,11 @@ pub struct WarpTunnel {
     tcp_seen: HashMap<u32, Instant>,
     wg_buf: Vec<u8>,
     udp_buf: Vec<u8>,
-    /// Если Some — транспорт MASQUE (HTTP/2 CONNECT-IP, TCP 443); поля
-    /// WireGuard выше в этом случае не используются.
+    /// Если Some — транспорт MASQUE (CONNECT-IP); поля WireGuard выше в этом
+    /// случае не используются.
     masque: Option<crate::warp_masque::MasqueTunnel>,
+    /// Название активного транспорта для логов/проверки WARP.
+    proto_label: &'static str,
     ready: bool,
     ready_logged: bool,
     fail_open: bool,
@@ -1083,7 +1106,13 @@ impl WarpTunnel {
         let _ = std::fs::create_dir_all(data_dir.join("logs"));
         let mut wg_buf = vec![0u8; 65535 + 64];
         let mut udp_buf = vec![0u8; 65535];
-        let candidates = endpoint_candidates(&cfg);
+        let mut candidates = endpoint_candidates(&cfg);
+        // Ротация endpoint'ов: после неудач начинаем перебор с других адресов,
+        // а не с того же самого.
+        if cfg.fail_count > 0 && !candidates.is_empty() {
+            let n = candidates.len();
+            candidates.rotate_left((cfg.fail_count as usize) % n);
+        }
         append_log(
             data_dir,
             &format!(
@@ -1385,12 +1414,23 @@ impl WarpTunnel {
                     tried, reason
                 ),
             };
+            cfg.fail_count = cfg.fail_count.saturating_add(1);
+            let _ = save_config_atomic(data_dir, &cfg);
+            let mut rot = String::new();
+            if cfg.fail_count >= 2 {
+                match rotate_identity(data_dir) {
+                    Ok(_) => rot = "; WARP-идентичность WireGuard повёрнута".to_string(),
+                    Err(e) => rot = format!("; ротация идентичности WireGuard не удалась: {}", e),
+                }
+            }
+            let msg = format!("{} (fail #{}){}", msg, cfg.fail_count, rot);
             append_log(data_dir, &msg);
             println!("warp-tunnel: {}", msg);
             return Err(msg);
         };
         // Запомнить рабочий endpoint первым, чтобы в следующий раз не перебирать.
         cfg.endpoint = winner_cand;
+        cfg.fail_count = 0;
         cfg.alt_endpoints.retain(|e| e != &cfg.endpoint);
         let _ = save_config_atomic(data_dir, &cfg);
         append_log(
@@ -1425,6 +1465,7 @@ impl WarpTunnel {
             wg_buf,
             udp_buf,
             masque: None,
+            proto_label: "WireGuard",
             ready: true,
             ready_logged: true,
             fail_open: false,
@@ -1465,9 +1506,9 @@ impl WarpTunnel {
                 let _ = tx.send(Self::try_start_masque_inner(&dir, cancel_owned.as_ref()));
             })
             .map_err(|e| format!("masque preflight thread: {}", e))?;
-        match rx.recv_timeout(Duration::from_secs(10)) {
+        match rx.recv_timeout(Duration::from_secs(16)) {
             Ok(r) => r,
-            Err(_) => Err("таймаут 10 с (API или TCP 443 недоступны)".into()),
+            Err(_) => Err("таймаут 16 с (API/TCP 443/UDP 443 недоступны)".into()),
         }
     }
 
@@ -1475,7 +1516,7 @@ impl WarpTunnel {
         data_dir: &Path,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<(WarpTunnel, String), String> {
-        let cfg = crate::warp_masque::load_or_register(data_dir)?;
+        let mut cfg = crate::warp_masque::load_or_register(data_dir)?;
         let endpoint: SocketAddr = cfg
             .endpoint
             .trim()
@@ -1484,72 +1525,65 @@ impl WarpTunnel {
         // Cloudflare за одним anycast IP иногда отдаёт разные сертификаты
         // (ключ не совпадает с запиненным в конфиге) — как и usque, пробуем
         // переподключиться, пока не попадём на нужный backend.
-        let mut tun_opt: Option<crate::warp_masque::MasqueTunnel> = None;
-        let mut last_err = String::new();
-        for attempt in 0..8 {
-            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
-                return Err("preflight cancelled".into());
-            }
-            match crate::warp_masque::connect(data_dir, &cfg) {
-                Ok(t) => {
-                    tun_opt = Some(t);
-                    break;
-                }
-                Err(e) => {
-                    append_log(
-                        data_dir,
-                        &format!("masque connect attempt {} failed: {}", attempt + 1, e),
-                    );
-                    let retryable =
-                        e.contains("UnknownIssuer") || e.contains("certificate") || e.contains("BadEncoding");
-                    last_err = e;
-                    if !retryable {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-            }
-        }
-        let tun = tun_opt.ok_or(last_err)?;
         let warp_ip: Ipv4Addr = cfg
             .address_v4
             .trim()
             .parse()
             .map_err(|e| format!("address_v4 '{}': {}", cfg.address_v4, e))?;
         let probe = build_udp_probe(warp_ip);
-        if probe.is_empty() || !tun.send(probe) {
-            return Err("не удалось отправить проверочный пакет".into());
+        if probe.is_empty() {
+            return Err("не удалось собрать проверочный пакет".into());
         }
-        let deadline = Instant::now() + DATA_PROBE_TIMEOUT;
-        let mut got = false;
-        while Instant::now() < deadline {
+        let mut result: Option<(crate::warp_masque::MasqueTunnel, &'static str)> = None;
+        let mut errors: Vec<String> = Vec::new();
+        // MASQUE HTTP/2 (TCP 443), затем MASQUE HTTP/3 (QUIC/UDP 443).
+        for h3 in [false, true] {
             if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
                 return Err("preflight cancelled".into());
             }
-            if !tun.is_alive() {
-                return Err(format!(
-                    "соединение закрыто ({})",
-                    tun.close_reason().unwrap_or_else(|| "нет данных".into())
-                ));
+            let label = if h3 { "HTTP/3 (QUIC)" } else { "HTTP/2 (TLS)" };
+            match Self::connect_masque_transport(data_dir, cancel, &cfg, &probe, h3) {
+                Ok(t) => {
+                    result = Some((t, label));
+                    break;
+                }
+                Err(e) => {
+                    append_log(
+                        data_dir,
+                        &format!("preflight MASQUE {} failed: {}", label, e),
+                    );
+                    errors.push(format!("{}: {}", label, e));
+                }
             }
-            if tun.try_recv().is_some() {
-                got = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
         }
-        if !got {
-            return Err("handshake есть, но данные через WARP не идут".into());
+        let Some((tun, transport)) = result else {
+            let all_err = errors.join("; ");
+            cfg.fail_count = cfg.fail_count.saturating_add(1);
+            let _ = crate::warp_masque::save_config(data_dir, &cfg);
+            let mut rot = String::new();
+            if cfg.fail_count >= 2 {
+                match crate::warp_masque::rotate_identity(data_dir) {
+                    Ok(_) => {
+                        rot = "; WARP-идентичность MASQUE повёрнута (новая регистрация)".into()
+                    }
+                    Err(e) => rot = format!("; ротация идентичности MASQUE не удалась: {}", e),
+                }
+            }
+            return Err(format!("{} (fail #{}){}", all_err, cfg.fail_count, rot));
+        };
+        if cfg.fail_count != 0 {
+            cfg.fail_count = 0;
+            let _ = crate::warp_masque::save_config(data_dir, &cfg);
         }
         append_log(
             data_dir,
             &format!(
-                "preflight ok: MASQUE (HTTP/2 CONNECT-IP) endpoint={} warp_ip={}",
-                endpoint, warp_ip
+                "preflight ok: MASQUE {} endpoint={} warp_ip={}",
+                transport, endpoint, warp_ip
             ),
         );
         let filter = format!(
-            "outbound and (tcp.DstPort != 0 or udp.DstPort != 0) and (ip.DstAddr != {} or tcp.DstPort != 443)",
+            "outbound and (tcp.DstPort != 0 or udp.DstPort != 0) and ip.DstAddr != {}",
             endpoint.ip()
         );
         let outer = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind: {}", e))?;
@@ -1575,6 +1609,11 @@ impl WarpTunnel {
             wg_buf: vec![0u8; 65535 + 64],
             udp_buf: vec![0u8; 65535],
             masque: Some(tun),
+            proto_label: if transport.starts_with("HTTP/3") {
+                "MASQUE (HTTP/3)"
+            } else {
+                "MASQUE (HTTP/2)"
+            },
             ready: true,
             ready_logged: true,
             fail_open: false,
@@ -1598,6 +1637,82 @@ impl WarpTunnel {
             tcp_reset: 0,
         };
         Ok((wt, filter))
+    }
+
+    fn connect_masque_transport(
+        data_dir: &Path,
+        cancel: Option<&Arc<AtomicBool>>,
+        cfg: &crate::warp_masque::MasqueConfig,
+        probe: &[u8],
+        h3: bool,
+    ) -> Result<crate::warp_masque::MasqueTunnel, String> {
+        // Cloudflare за одним anycast IP иногда отдаёт разные сертификаты
+        // (ключ не совпадает с запиненным в конфиге) — как и usque, пробуем
+        // переподключиться, пока не попадём на нужный backend.
+        let mut last_err = String::new();
+        for attempt in 0..8 {
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                return Err("preflight cancelled".into());
+            }
+            let res = if h3 {
+                crate::warp_masque::connect_h3(data_dir, cfg)
+            } else {
+                crate::warp_masque::connect_h2(data_dir, cfg)
+            };
+            match res {
+                Ok(t) => match Self::masque_probe(&t, probe, cancel) {
+                    Ok(()) => return Ok(t),
+                    Err(e) => return Err(format!("данные: {}", e)),
+                },
+                Err(e) => {
+                    append_log(
+                        data_dir,
+                        &format!(
+                            "masque {} attempt {} failed: {}",
+                            if h3 { "h3" } else { "h2" },
+                            attempt + 1,
+                            e
+                        ),
+                    );
+                    let retryable = e.contains("UnknownIssuer")
+                        || e.contains("certificate")
+                        || e.contains("BadEncoding");
+                    last_err = e;
+                    if !retryable {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn masque_probe(
+        tun: &crate::warp_masque::MasqueTunnel,
+        probe: &[u8],
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), String> {
+        if !tun.send(probe.to_vec()) {
+            return Err("не удалось отправить проверочный пакет".into());
+        }
+        let deadline = Instant::now() + DATA_PROBE_TIMEOUT;
+        while Instant::now() < deadline {
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                return Err("preflight cancelled".into());
+            }
+            if !tun.is_alive() {
+                return Err(format!(
+                    "соединение закрыто ({})",
+                    tun.close_reason().unwrap_or_else(|| "нет данных".into())
+                ));
+            }
+            if tun.try_recv().is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err("handshake есть, но данные через WARP не идут".into())
     }
 
     pub fn is_masque(&self) -> bool {
@@ -2193,11 +2308,7 @@ pub fn check_connection(data_dir: &Path) -> Result<String, String> {
     let (tunnel, _filter) = WarpTunnel::start_cancellable(data_dir, cancel)?;
     Ok(format!(
         "{} · endpoint {} · WARP IP {}",
-        if tunnel.is_masque() {
-            "MASQUE (HTTP/2)"
-        } else {
-            "WireGuard"
-        },
+        tunnel.proto_label,
         tunnel.endpoint(),
         tunnel.warp_ip()
     ))
@@ -2365,6 +2476,7 @@ mod tests {
             token: String::new(),
             created: 0,
             alt_endpoints: vec!["162.159.192.7:500".into()],
+            fail_count: 0,
         };
         let c = endpoint_candidates(&cfg);
         assert_eq!(c[0], "162.159.192.7:2408");
