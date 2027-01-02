@@ -1,8 +1,8 @@
 {
-    "version":  "1.2.4",
-    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.4/Prosvet.exe",
-    "sha256":  "8238b9d2b88d23f2b6e0542e2c1a73f61d262ea131dc050206f89dbed6f69834",
-    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.4/Prosvet-cli.exe",
-    "sha256_cli":  "73b544aca469815deff6707a3ff0810b7ab8e7db705c5493fd8dfdc87e611118",
-    "notes":  "Prosvet 1.2.4: TCP reassembly for split ClientHello/HTTP, IPv6 DNS ::1 in DoH, TG probe uses actual default domain list, i18n notes/units"
+    "version":  "1.2.5",
+    "url":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.5/Prosvet.exe",
+    "sha256":  "f4ad54f02b4e173cb4edfb52ea40db97bd0f1ae865f7fa31fe7a7bd2f1010f4a",
+    "url_cli":  "https://github.com/myachinfedor/prosvet/releases/download/v1.2.5/Prosvet-cli.exe",
+    "sha256_cli":  "a61c66cba621cd2552b85bdd7724f7e177e03272899600d9ac9340f563f35f92",
+    "notes":  "Prosvet 1.2.5: fix Meta services (autottl None no longer disables desync; fake_ttl=1 fallback)"
 }

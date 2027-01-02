@@ -839,49 +839,43 @@ pub fn run_intercept(
                 let src_exe = proc_info.as_ref().map(|p| p.exe_lower());
                 // autottl: TTL фейка по последнему входящему TTL от этого IP
                 let mut ttl_opts: Option<crate::planner::PlanOpts> = None;
-                let mut disable_desync = false;
                 if let Some((delta, mn, mx)) = opts.autottl {
                     if key.proto == 6 {
                         let inc = ttl_map.lock().ok().and_then(|g| g.get(&key.dst).copied());
                         if let Some(inc) = inc {
-                            match crate::native::autottl_value(inc, delta, mn, mx) {
-                                Some(t) => {
-                                    let mut o = opts.clone();
-                                    o.fake_ttl = t;
-                                    ttl_opts = Some(o);
-                                    stats.autottl_flows += 1;
-                                    stats.autottl_last_ttl = t;
-                                }
+                            let t = match crate::native::autottl_value(inc, delta, mn, mx) {
+                                Some(t) => t,
                                 None => {
-                                    // Безопасный TTL фейка подобрать нельзя
-                                    // (например, сервер в 0-1 хопе) — не шлём фейки,
-                                    // иначе они дойдут до сервера и сломают поток.
-                                    disable_desync = true;
+                                    // hops==0 (TTL сервера совпал с исходным): надёжно
+                                    // спрятать фейк по TTL нельзя, но и полностью
+                                    // отключать desync нельзя (Meta/DPI). Минимальный
+                                    // TTL=1 умирает на первом же маршрутизаторе.
+                                    1
                                 }
-                            }
+                            };
+                            let mut o = opts.clone();
+                            o.fake_ttl = t;
+                            ttl_opts = Some(o);
+                            stats.autottl_flows += 1;
+                            stats.autottl_last_ttl = t;
                         }
                     }
                 }
                 let eff_opts: &crate::planner::PlanOpts = ttl_opts.as_ref().unwrap_or(opts);
-                if disable_desync {
+                let ctx = PacketCtx {
+                    routing,
+                    blobs,
+                    opts: eff_opts,
+                    src_exe: src_exe.as_deref(),
+                    protected,
+                };
+                let res = plan_packet(pkt, &mut table, &ctx, now_ms);
+                if protected {
+                    // поток защищённого процесса — больше не проверяем до истечения TTL
                     table.mark_desync_done(&key);
-                    (crate::planner::Plan::Pass, crate::flow::Profile::None)
-                } else {
-                    let ctx = PacketCtx {
-                        routing,
-                        blobs,
-                        opts: eff_opts,
-                        src_exe: src_exe.as_deref(),
-                        protected,
-                    };
-                    let res = plan_packet(pkt, &mut table, &ctx, now_ms);
-                    if protected {
-                        // поток защищённого процесса — больше не проверяем до истечения TTL
-                        table.mark_desync_done(&key);
-                        stats.protected_skipped += 1;
-                    }
-                    res
+                    stats.protected_skipped += 1;
                 }
+                res
             }
         } else {
             (Plan::Pass, crate::flow::Profile::None)
