@@ -135,7 +135,7 @@ pub fn card_fill(ui: &mut Ui, p: &Palette, pad: f32, fill: Color32, add: impl Fn
     egui::Frame::none()
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, p.stroke))
-        .rounding(Rounding::same(16.0_f32))
+        .rounding(Rounding::same(15.0_f32))
         .inner_margin(egui::Margin::same(pad))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -203,20 +203,25 @@ pub fn switch(ui: &mut Ui, p: &Palette, value: &mut bool) -> bool {
     ui.painter().circle_filled(rect.center(), 0.0, Color32::TRANSPARENT);
     let bg = if on {
         if resp.hovered() {
-            lerp(p.accent, Color32::WHITE, 0.14)
+            lerp(p.accent, p.bg, 0.14)
         } else {
             p.accent
         }
     } else if resp.hovered() {
-        p.w16
+        p.w06
     } else {
-        p.w12
+        p.input_bg
     };
     painter.rect_filled(rect, Rounding::same(12.0_f32), bg);
+    if !on {
+        painter.rect_stroke(
+            rect,
+            Rounding::same(12.0_f32),
+            Stroke::new(1.0_f32, p.stroke2),
+        );
+    }
     let (kx, kc) = if on {
-        (rect.right() - 12.0, Color32::WHITE)
-    } else if p.light {
-        (rect.left() + 12.0, Color32::WHITE)
+        (rect.right() - 12.0, p.bg)
     } else {
         (rect.left() + 12.0, p.muted)
     };
@@ -269,16 +274,16 @@ pub fn btn_sized(
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), sense);
     let (bg, fg, stroke) = if !enabled {
-        (p.w05, p.dim, p.stroke)
+        (p.w04, p.dim, p.stroke)
     } else if primary {
         (
-            if resp.hovered() { lerp(p.accent, Color32::WHITE, 0.14) } else { p.accent },
-            Color32::from_rgb(7, 17, 26),
+            if resp.hovered() { lerp(p.accent, p.bg, 0.16) } else { p.accent },
+            p.bg,
             Color32::TRANSPARENT,
         )
     } else {
         (
-            if resp.hovered() { p.w10 } else { p.w05 },
+            if resp.hovered() { p.w06 } else { p.input_bg },
             p.text,
             p.stroke2,
         )
@@ -314,8 +319,8 @@ pub fn segmented(ui: &mut Ui, p: &Palette, options: &[&str], selected: usize, mi
     let total_w: f32 = widths.iter().sum::<f32>() + 6.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 34.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::same(10.0_f32), p.w05);
-    painter.rect_stroke(rect, Rounding::same(10.0_f32), Stroke::new(1.0_f32, p.stroke));
+    painter.rect_filled(rect, Rounding::same(10.0_f32), p.input_bg);
+    painter.rect_stroke(rect, Rounding::same(10.0_f32), Stroke::new(1.0_f32, p.stroke2));
     let mut clicked = None;
     let mut x = rect.left() + 3.0;
     for (i, o) in options.iter().enumerate() {
@@ -323,16 +328,16 @@ pub fn segmented(ui: &mut Ui, p: &Palette, options: &[&str], selected: usize, mi
         let resp = ui.interact(r, ui.id().with(("seg", rect.left() as i32, rect.top() as i32, i)), Sense::click());
         let sel = i == selected;
         if sel {
-            painter.rect_filled(r, Rounding::same(8.0_f32), p.w12);
+            painter.rect_filled(r, Rounding::same(8.0_f32), p.accent);
         } else if resp.hovered() {
-            painter.rect_filled(r, Rounding::same(8.0_f32), p.w08);
+            painter.rect_filled(r, Rounding::same(8.0_f32), p.w06);
         }
         painter.text(
             r.center(),
             Align2::CENTER_CENTER,
             *o,
             FontId::new(font_size, fam_sb()),
-            if sel { p.strong } else { p.muted },
+            if sel { p.bg } else { p.muted },
         );
         if resp.has_focus() {
             painter.rect_stroke(r, Rounding::same(8.0_f32), Stroke::new(1.5_f32, p.accent));
@@ -354,13 +359,13 @@ pub fn segmented(ui: &mut Ui, p: &Palette, options: &[&str], selected: usize, mi
 /// Icon buttons (theme toggle etc.). Returns Response.
 pub fn icon_btn(ui: &mut Ui, p: &Palette, kind: IconKind, size: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let bg = if resp.hovered() { p.w10 } else { p.w04 };
+    let bg = if resp.hovered() { p.w06 } else { p.input_bg };
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(10.0_f32), bg);
     painter.rect_stroke(
         rect,
         Rounding::same(10.0_f32),
-        Stroke::new(1.0_f32, if resp.hovered() { p.stroke2 } else { p.stroke }),
+        Stroke::new(1.0_f32, p.stroke2),
     );
     let inner = Rect::from_center_size(rect.center(), Vec2::splat(size * 0.46));
     draw_icon(painter, inner, kind, if resp.hovered() { p.text } else { p.muted }, 1.8);
@@ -413,7 +418,7 @@ pub fn power_orb(painter: &egui::Painter, center: Pos2, size: f32, active: bool,
             c = lerp(c, Color32::WHITE, hi);
             // лёгкое затемнение к краю
             let edge = ((rn - 0.72) / 0.28).clamp(0.0, 1.0);
-            c = lerp(c, Color32::from_rgb(0x1e, 0x2a, 0x5c), edge * 0.18);
+            c = lerp(c, p.w12, edge * 0.28);
             c
         });
         // тонкий светлый кант внутри и тёмная окантовка снаружи
@@ -423,7 +428,7 @@ pub fn power_orb(painter: &egui::Painter, center: Pos2, size: f32, active: bool,
             painter,
             egui::Rect::from_center_size(center, Vec2::splat(23.0 * unit)),
             IconKind::Power,
-            Color32::from_rgb(7, 17, 26),
+            p.bg,
             2.5,
         );
     } else {
@@ -802,7 +807,7 @@ pub fn icon_tile(ui: &mut Ui, id: &str, tile: f32) -> Response {
     );
     if known {
         ui.painter()
-            .rect_filled(rect, Rounding::same(tile * 0.28), Color32::from_rgb(0x1b, 0x22, 0x33));
+            .rect_filled(rect, Rounding::same(tile * 0.28), Color32::from_rgb(0x26, 0x26, 0x26));
         let inner = Rect::from_center_size(rect.center(), Vec2::splat(tile * 0.52));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         service_icon(&mut child, id, tile * 0.52);
